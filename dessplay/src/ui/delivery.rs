@@ -45,6 +45,7 @@ impl UiInput {
             | Self::Event(_)
             | Self::Subtitle { .. }
             | Self::Hashing { finished: true, .. }
+            | Self::PlaylistAdded(_)
             | Self::System { .. }
             | Self::ChatImage { .. }
             | Self::Irc { .. }
@@ -398,6 +399,7 @@ mod tests {
                 total_bytes: 0,
                 finished: true,
             },
+            UiInput::PlaylistAdded(Ed2kHash([2; 16])),
             notice(999),
             UiInput::ChatImage {
                 url: "image".into(),

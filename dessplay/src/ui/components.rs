@@ -2879,6 +2879,22 @@ static USERS_KEYMAP: Keymap<UsersPane, Msg> = Keymap(&[
 
 // ---- Playlist pane -----------------------------------------------------
 
+/// Cursor-following state for locally-initiated playlist adds (drag-and-drop
+/// and file-browser adds). Advances the cursor onto the added entry once it
+/// lands so repeated drops stay in order instead of reversing; cleared by any
+/// manual playlist cursor movement so we never yank the user away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FollowAdd {
+    /// A local add is in flight; follow the hash(es) reported by
+    /// [`PlaylistPane::on_local_add`].
+    Armed,
+    /// Waiting for `hash` to land at its new position in `props.rows`.
+    Pending(dessplay_core::types::Ed2kHash),
+    /// `hash` is in `props.rows`; keep the cursor on it until the user moves
+    /// the cursor or the entry is removed from the playlist.
+    Tracking(dessplay_core::types::Ed2kHash),
+}
+
 /// Shared playlist; trailing `[Add New]` row.
 #[derive(Default)]
 pub struct PlaylistPane {
@@ -2891,6 +2907,8 @@ pub struct PlaylistPane {
     center: Option<usize>,
     /// A held mouse drag reordering one entry (design.md, Mouse support).
     drag: Option<DragReorder<dessplay_core::types::Ed2kHash>>,
+    /// Follow a locally-added entry once it appears in the playlist.
+    follow_add: Option<FollowAdd>,
 }
 
 impl PlaylistPane {
@@ -2909,13 +2927,53 @@ impl PlaylistPane {
     pub(crate) fn select_search(&mut self, hash: dessplay_core::types::Ed2kHash) {
         if let Some(i) = self.props.rows.iter().position(|row| row.hash == hash) {
             self.cursor.set(i);
+            self.follow_add = None;
         }
     }
 
-    /// Replace props, clamping the selection (rows + the Add New row).
+    /// Arm cursor following for a locally-initiated playlist add (drag-and-drop
+    /// or file browser). Preserves an existing tracked/pending target until
+    /// the new add finishes hashing.
+    pub(crate) fn arm_follow_add(&mut self) {
+        if self.follow_add.is_none() {
+            self.follow_add = Some(FollowAdd::Armed);
+        }
+    }
+
+    /// A locally-initiated add published `hash`: follow it once the snapshot
+    /// arrives (or immediately if it is already present), unless the user
+    /// moved the playlist cursor manually since initiating the add.
+    pub(crate) fn on_local_add(&mut self, hash: dessplay_core::types::Ed2kHash) {
+        if self.follow_add.is_none() {
+            return;
+        }
+        if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+            self.cursor.set(index);
+        }
+        self.follow_add = Some(FollowAdd::Pending(hash));
+    }
+
+    /// Replace props, clamping the selection (rows + the Add New row) and
+    /// advancing the cursor onto any followed local add.
     pub fn set_props(&mut self, props: PlaylistProps) {
         self.props = props;
         self.cursor.clamp(self.props.rows.len() + 1);
+        match self.follow_add {
+            Some(FollowAdd::Pending(hash)) => {
+                if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+                    self.cursor.set(index);
+                    self.follow_add = Some(FollowAdd::Tracking(hash));
+                }
+            }
+            Some(FollowAdd::Tracking(hash)) => {
+                if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+                    self.cursor.set(index);
+                } else {
+                    self.follow_add = None;
+                }
+            }
+            Some(FollowAdd::Armed) | None => {}
+        }
     }
 
     /// The hash under the cursor, if it's a real row. `pub(crate)` so
@@ -2947,7 +3005,9 @@ impl PlaylistPane {
     }
 
     fn act_remove(&mut self) -> Option<Msg> {
-        self.selected_hash().map(Msg::RemoveEntry)
+        let hash = self.selected_hash()?;
+        self.follow_add = None;
+        Some(Msg::RemoveEntry(hash))
     }
 
     /// `w`: cycle the entry's series watch state: Maybe -> Watching ->
@@ -2964,6 +3024,7 @@ impl PlaylistPane {
         let hash = self.selected_hash()?;
         let index = self.cursor.index();
         let after = self.props.rows.get(index + 1)?.hash; // None: the bottom row
+        self.follow_add = None;
         self.cursor.set(index + 1);
         Some(Msg::MoveEntry {
             hash,
@@ -2976,6 +3037,7 @@ impl PlaylistPane {
         let hash = self.selected_hash()?;
         let index = self.cursor.index().checked_sub(1)?; // None: the top row
         let after = index.checked_sub(1).map(|i| self.props.rows[i].hash);
+        self.follow_add = None;
         self.cursor.set(index);
         Some(Msg::MoveEntry { hash, after })
     }
@@ -3005,6 +3067,7 @@ impl PlaylistPane {
             .get(index)
             .and_then(|hash| self.props.rows.iter().position(|row| row.hash == *hash))
             .unwrap_or(index); // [Add New]
+        self.follow_add = None;
         self.cursor.set(index);
     }
 
@@ -3030,6 +3093,7 @@ impl PlaylistPane {
         let mut order: Vec<_> = self.props.rows.iter().map(|row| row.hash).collect();
         let landed = drag.preview(&mut order, |hash| *hash);
         let Move { key, after } = drag.release(&self.props.rows, |row| row.hash)?;
+        self.follow_add = None;
         if let Some(index) = landed {
             self.cursor.set(index);
         }
@@ -3046,6 +3110,7 @@ impl PlaylistPane {
     /// A mouse-wheel tick over the pane: move the selection like Up/Down.
     pub(crate) fn scroll_wheel(&mut self, up: bool) {
         let key = if up { Key::Up } else { Key::Down };
+        self.follow_add = None;
         self.cursor.nav(key, self.props.rows.len() + 1);
     }
 
@@ -3160,6 +3225,7 @@ impl AppComponent<Msg, NoUserEvent> for PlaylistPane {
                 .cursor
                 .nav_visible(key, self.props.rows.len() + 1, self.rendered.hidden())
         {
+            self.follow_add = None;
             return Some(Msg::None);
         }
         PLAYLIST_KEYMAP.dispatch(self, ev)
@@ -4877,6 +4943,84 @@ mod playlist_pane_tests {
         apply_reorder(&mut p, h[0], 2); // -> [1,2,0]
         assert_eq!(p.cursor.index(), 2);
         assert_eq!(p.selected_hash(), Some(h[0]));
+    }
+
+    #[test]
+    fn follow_add_advances_cursor_and_respects_manual_navigation() {
+        let (mut p, h) = pane_with_rows(2); // [h[0], h[1]], sel=0 (h[0])
+        let added = Ed2kHash([99; 16]);
+        let peer_added = Ed2kHash([88; 16]);
+
+        // Unarmed: a peer add does not move the cursor.
+        p.set_props(PlaylistProps {
+            rows: vec![row(h[0]), row(peer_added), row(h[1])],
+            ..Default::default()
+        });
+        assert_eq!(p.selected_hash(), Some(h[0]));
+
+        // Armed: local add lands -> cursor moves to `added`.
+        p.arm_follow_add();
+        p.on_local_add(added);
+        p.set_props(PlaylistProps {
+            rows: vec![row(h[0]), row(added), row(peer_added), row(h[1])],
+            ..Default::default()
+        });
+        assert_eq!(p.selected_hash(), Some(added));
+
+        // Manual cursor move while another add is in flight cancels follow-add.
+        let added2 = Ed2kHash([100; 16]);
+        p.arm_follow_add();
+        p.on(&Event::Keyboard(KeyEvent {
+            code: Key::Down,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(p.selected_hash(), Some(peer_added));
+        p.on_local_add(added2);
+        p.set_props(PlaylistProps {
+            rows: vec![
+                row(h[0]),
+                row(added),
+                row(added2),
+                row(peer_added),
+                row(h[1]),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            p.selected_hash(),
+            Some(added2),
+            "index stays at 2 because user navigated to index 2 before the insert shifted rows"
+        );
+        // More importantly, if the user navigated to h[1] (index 4), `added3` at
+        // index 1 must NOT yank the cursor back to index 1.
+        p.on(&Event::Keyboard(KeyEvent {
+            code: Key::Down,
+            modifiers: KeyModifiers::NONE,
+        }));
+        p.on(&Event::Keyboard(KeyEvent {
+            code: Key::Down,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(p.selected_hash(), Some(h[1]));
+        let added3 = Ed2kHash([101; 16]);
+        p.arm_follow_add();
+        p.on(&Event::Keyboard(KeyEvent {
+            code: Key::Up,
+            modifiers: KeyModifiers::NONE,
+        })); // cancels follow_add; now on peer_added (index 3)
+        p.on_local_add(added3);
+        p.set_props(PlaylistProps {
+            rows: vec![
+                row(h[0]),
+                row(added3),
+                row(added),
+                row(added2),
+                row(peer_added),
+                row(h[1]),
+            ],
+            ..Default::default()
+        });
+        assert_ne!(p.selected_hash(), Some(added3));
     }
 }
 

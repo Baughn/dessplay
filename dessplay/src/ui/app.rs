@@ -113,8 +113,8 @@ fn log_action(action: &UserAction) {
         UserAction::Mutate(mutation) => {
             tracing::debug!(mutation = mutation.name(), "user action: Mutate");
         }
-        UserAction::HashAndAdd { path, .. } => {
-            tracing::debug!(path = %path.display(), "user action: HashAndAdd");
+        UserAction::HashAndAdd { paths, .. } => {
+            tracing::debug!(count = paths.len(), "user action: HashAndAdd");
         }
         UserAction::AddByHash { hash, .. } => {
             tracing::debug!(%hash, "user action: AddByHash");
@@ -1002,6 +1002,13 @@ impl Ui {
             }
             None => self.hashing.push((filename, done, total)),
         }
+    }
+
+    /// A locally-initiated playlist add published `hash`: move the playlist
+    /// cursor onto it once it appears in the playlist, unless the user has
+    /// manually navigated the playlist in the meantime.
+    pub fn on_playlist_added(&mut self, hash: Ed2kHash) {
+        self.playlist.on_local_add(hash);
     }
 
     /// Deliver AniDB search results to the search modal, if it's open
@@ -1921,28 +1928,28 @@ impl Ui {
             self.refresh_keybar();
             return Vec::new();
         }
-        // Bracketed paste (design.md #33). A pasted single existing-file
-        // path — dragged in from anywhere, whichever pane is focused —
-        // becomes a playlist add, exactly like picking it in the file
-        // browser (there is no use for posting a file path to chat); any
-        // other paste (not a real file, multi-line) lands in the chat
-        // input as plain text, as if typed. While a modal is open the
-        // event falls through to the modal, whose active text editor
-        // accepts it (LineBuffer::edit handles Event::Paste).
+        // Bracketed paste (design.md, Adding Files to the Playlist). One or
+        // more pasted existing-file paths — dragged in from anywhere,
+        // whichever pane is focused — become a playlist add in order after
+        // the current cursor, and the cursor follows the last added entry so
+        // repeated drops don't land reversed; any other paste (anything
+        // containing a non-file token) lands in the chat input as plain text,
+        // as if typed. While a modal is open the event falls through to the
+        // modal, whose active text editor accepts it (LineBuffer::edit
+        // handles Event::Paste).
         if let Event::Paste(text) = &ev
             && self.modals.is_empty()
         {
-            if let Some(path) = pasted_file_path(text) {
-                let msg = Msg::FileChosen {
-                    path,
-                    after: self.playlist.selected_hash(),
-                };
-                let action = self.update(msg);
-                if let Some(action) = &action {
-                    log_action(action);
-                }
+            if let Some(paths) = pasted_file_paths(text) {
+                let after = self
+                    .playlist
+                    .selected_hash()
+                    .or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.hash));
+                self.playlist.arm_follow_add();
+                let action = UserAction::HashAndAdd { paths, after };
+                log_action(&action);
                 self.refresh_keybar();
-                return action.into_iter().collect();
+                return vec![action];
             }
             self.chat.insert_text(text);
             self.refresh_keybar();
@@ -2615,8 +2622,9 @@ impl Ui {
                 // `None` (from [Add New]) appends.
                 let after =
                     after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.hash));
+                self.playlist.arm_follow_add();
                 Some(UserAction::HashAndAdd {
-                    path: canonical_or_original(path),
+                    paths: vec![canonical_or_original(path)],
                     after,
                 })
             }
@@ -3471,18 +3479,66 @@ impl Ui {
     }
 }
 
-/// Interpret pasted text as a dragged-in file path. Terminals hand a
-/// drag to the app as pasted text in one of a few shapes — the bare
-/// path, a shell-escaped path (`/a/My\ Show/ep.mkv`), a quoted path, or
-/// a `file://` URL — so each reading is tried against the filesystem
-/// and the first that names an existing file wins (design.md #33).
-/// Multi-line pastes and anything that names no existing file are not
-/// paths (the caller sends those to the chat input instead). Existence
-/// is the arbiter, so text that merely *looks* escaped or quoted still
-/// adds fine when the literal path exists.
-fn pasted_file_path(text: &str) -> Option<PathBuf> {
+/// Interpret pasted text as one or more dragged-in file paths.
+///
+/// Terminals hand a drag to the app as pasted text in one of several shapes —
+/// bare path(s), shell-escaped (`/a/My\ Show/ep.mkv /a/ep2.mkv`), quoted
+/// (`'/a/My Show/ep 1.mkv' '/a/ep 2.mkv'`, including POSIX `'\''` escapes), or
+/// percent-encoded `file://` URLs (space- or newline-separated) — so each
+/// reading is tried against the filesystem and the first whose every entry
+/// names an existing regular file wins (design.md, Adding Files to the
+/// Playlist). Any paste containing a non-file token (chat text, a directory, a
+/// missing file, an unclosed quote) is rejected so it lands in the chat input
+/// instead. Existence is the arbiter, so text that merely *looks* escaped or
+/// quoted still adds fine when the literal path exists.
+fn pasted_file_paths(text: &str) -> Option<Vec<PathBuf>> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Single path first so a bare path containing spaces resolves intact.
+    if let Some(path) = resolve_single_path(trimmed) {
+        return Some(vec![path]);
+    }
+    // 2. Newline-separated paths (bare paths with spaces, `text/uri-list`,
+    //    quoted or escaped paths, one per line).
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !lines.is_empty()
+            && let Some(paths) = lines
+                .iter()
+                .map(|line| resolve_line_path(line))
+                .collect::<Option<Vec<_>>>()
+        {
+            return Some(dedup_paths(paths));
+        }
+    }
+    // 3. Whitespace-separated shell words: first with POSIX backslash escapes
+    //    (macOS Terminal, iTerm2, Ghostty, Kitty, WezTerm, Alacritty, GNOME
+    //    Terminal, Konsole), then quote-only without backslash unescaping
+    //    (Windows paths like `C:\a\b.mkv` or `"C:\a\b c.mkv"`).
+    for backslash_escapes in [true, false] {
+        if let Some(tokens) = shell_split(trimmed, backslash_escapes)
+            && let Some(paths) = tokens
+                .iter()
+                .map(|token| resolve_token(token))
+                .collect::<Option<Vec<_>>>()
+        {
+            return Some(dedup_paths(paths));
+        }
+    }
+    None
+}
+
+/// Resolve a single non-multiline path in any of the single-file drag shapes:
+/// bare, outer-quoted, backslash-escaped, or `file://` URL.
+fn resolve_single_path(text: &str) -> Option<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
     }
     let mut candidates: Vec<String> = vec![trimmed.to_string()];
@@ -3511,22 +3567,131 @@ fn pasted_file_path(text: &str) -> Option<PathBuf> {
     // file:// URLs (percent-encoded), with an optional host part
     // (`file:///path` or `file://localhost/path`).
     if let Some(rest) = trimmed.strip_prefix("file://") {
-        let path = if rest.starts_with('/') {
-            rest
-        } else {
-            rest.find('/').map(|i| &rest[i..]).unwrap_or(rest)
-        };
-        candidates.push(
-            percent_encoding::percent_decode_str(path)
-                .decode_utf8_lossy()
-                .into_owned(),
-        );
+        candidates.push(decode_file_url(rest));
     }
     candidates
         .into_iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
         .map(canonical_or_original)
+}
+
+/// Resolve one line of a newline-separated paste: handles bare, quoted,
+/// escaped, `file://`, and POSIX `'\''`-quoted single-token paths.
+fn resolve_line_path(line: &str) -> Option<PathBuf> {
+    if let Some(path) = resolve_single_path(line) {
+        return Some(path);
+    }
+    let tokens = shell_split(line, true)?;
+    if tokens.len() == 1 {
+        resolve_token(&tokens[0])
+    } else {
+        None
+    }
+}
+
+/// Resolve an already-tokenized word from [`shell_split`] as a bare path or a
+/// `file://` URL.
+fn resolve_token(token: &str) -> Option<PathBuf> {
+    if token.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(token);
+    if direct.is_file() {
+        return Some(canonical_or_original(direct));
+    }
+    if let Some(rest) = token.strip_prefix("file://") {
+        let decoded = PathBuf::from(decode_file_url(rest));
+        if decoded.is_file() {
+            return Some(canonical_or_original(decoded));
+        }
+    }
+    None
+}
+
+fn decode_file_url(rest: &str) -> String {
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or(rest)
+    };
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// Split shell-formatted drag text into words. Supports single quotes (no
+/// escaping inside, adjacent segments concatenate so POSIX `'\''` works),
+/// double quotes (with POSIX escapes when `backslash_escapes` is true), and
+/// unquoted backslash escapes (when `backslash_escapes` is true). Unclosed
+/// quotes or empty input return `None`.
+fn shell_split(text: &str, backslash_escapes: bool) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(inner) => current.push(inner),
+                        None => return None,
+                    }
+                }
+            }
+            '"' => {
+                in_token = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') if backslash_escapes => match chars.next() {
+                            Some(next @ ('"' | '\\' | '$' | '`' | '\n')) => current.push(next),
+                            Some(next) => {
+                                current.push('\\');
+                                current.push(next);
+                            }
+                            None => return None,
+                        },
+                        Some(inner) => current.push(inner),
+                        None => return None,
+                    }
+                }
+            }
+            '\\' if backslash_escapes => {
+                in_token = true;
+                match chars.next() {
+                    Some(next) => current.push(next),
+                    None => current.push('\\'),
+                }
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Remove duplicate canonical paths while preserving first-seen order.
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
 }
 
 /// Canonicalize a user-supplied file path at the boundary. Paths picked
@@ -6218,7 +6383,7 @@ mod tests {
         assert!(!actions.iter().any(|a| matches!(a, UserAction::Quit)));
     }
 
-    // ---- pasted_file_path: the drag-in normalization (Phase 31).
+    // ---- pasted_file_paths: single- and multi-file drag-in normalization.
 
     /// A temp dir holding `My Show/ep 1.mkv` — a path with spaces, the
     /// case every terminal escapes or quotes on drag. The base is
@@ -6234,17 +6399,34 @@ mod tests {
         (dir, path)
     }
 
+    fn multi_spaced_files() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sub = base.join("My Show");
+        std::fs::create_dir(&sub).unwrap();
+        let names = ["[Sub] Ep 01.mkv", "JoJo's Ep 02.mkv", "plain_ep03.mkv"];
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = sub.join(name);
+                std::fs::write(&path, b"x").unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
     #[test]
     fn pasted_bare_path_is_accepted() {
         let (_dir, path) = spaced_file();
         assert_eq!(
-            pasted_file_path(&path.display().to_string()),
-            Some(path.clone())
+            pasted_file_paths(&path.display().to_string()),
+            Some(vec![path.clone()])
         );
         // Terminals often append a trailing newline to a drag.
         assert_eq!(
-            pasted_file_path(&format!("{}\n", path.display())),
-            Some(path)
+            pasted_file_paths(&format!("{}\n", path.display())),
+            Some(vec![path])
         );
     }
 
@@ -6253,19 +6435,19 @@ mod tests {
         let (_dir, path) = spaced_file();
         let escaped = path.display().to_string().replace(' ', "\\ ");
         assert_ne!(escaped, path.display().to_string());
-        assert_eq!(pasted_file_path(&escaped), Some(path));
+        assert_eq!(pasted_file_paths(&escaped), Some(vec![path]));
     }
 
     #[test]
     fn pasted_quoted_paths_are_unquoted() {
         let (_dir, path) = spaced_file();
         assert_eq!(
-            pasted_file_path(&format!("'{}'", path.display())),
-            Some(path.clone())
+            pasted_file_paths(&format!("'{}'", path.display())),
+            Some(vec![path.clone()])
         );
         assert_eq!(
-            pasted_file_path(&format!("\"{}\"", path.display())),
-            Some(path)
+            pasted_file_paths(&format!("\"{}\"", path.display())),
+            Some(vec![path])
         );
     }
 
@@ -6273,13 +6455,13 @@ mod tests {
     fn pasted_file_url_is_decoded() {
         let (_dir, path) = spaced_file();
         let url = format!("file://{}", path.display().to_string().replace(' ', "%20"));
-        assert_eq!(pasted_file_path(&url), Some(path.clone()));
+        assert_eq!(pasted_file_paths(&url), Some(vec![path.clone()]));
         // With a host part, as some platforms produce.
         let url = format!(
             "file://localhost{}",
             path.display().to_string().replace(' ', "%20")
         );
-        assert_eq!(pasted_file_path(&url), Some(path));
+        assert_eq!(pasted_file_paths(&url), Some(vec![path]));
     }
 
     #[test]
@@ -6287,16 +6469,211 @@ mod tests {
         let (_dir, path) = spaced_file();
         // A directory is not an addable file.
         assert_eq!(
-            pasted_file_path(&path.parent().unwrap().display().to_string()),
+            pasted_file_paths(&path.parent().unwrap().display().to_string()),
             None
         );
-        // Multi-line text is never a path, even when one line is real.
+        // Multi-line text with any non-file line is rejected.
         assert_eq!(
-            pasted_file_path(&format!("{}\nand more", path.display())),
+            pasted_file_paths(&format!("{}\nand more", path.display())),
             None
         );
-        assert_eq!(pasted_file_path("no-such-file.mkv"), None);
-        assert_eq!(pasted_file_path(""), None);
+        // Space-separated real file + non-existent token is rejected.
+        assert_eq!(
+            pasted_file_paths(&format!("'{}' /no/such/file.mkv", path.display())),
+            None
+        );
+        // Real file + directory is rejected.
+        assert_eq!(
+            pasted_file_paths(&format!(
+                "'{}' '{}'",
+                path.display(),
+                path.parent().unwrap().display()
+            )),
+            None
+        );
+        // Unclosed quote is rejected.
+        assert_eq!(pasted_file_paths(&format!("'{}", path.display())), None);
+        assert_eq!(pasted_file_paths("no-such-file.mkv"), None);
+        assert_eq!(pasted_file_paths(""), None);
+    }
+
+    #[test]
+    fn pasted_multiple_files_in_common_terminal_formats_are_accepted_in_order() {
+        let (_dir, paths) = multi_spaced_files();
+
+        // 1. macOS Terminal / iTerm2: backslash-escaped, space-separated, trailing space.
+        let escape_shell = |p: &PathBuf| {
+            let mut out = String::new();
+            for c in p.display().to_string().chars() {
+                if matches!(c, ' ' | '[' | ']' | '\'' | '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let mac_drag = format!(
+            "{} ",
+            paths.iter().map(escape_shell).collect::<Vec<_>>().join(" ")
+        );
+        assert_eq!(pasted_file_paths(&mac_drag), Some(paths.clone()));
+
+        // 2. Ghostty / Kitty / Alacritty / WezTerm / GNOME Terminal: POSIX single-quoted
+        //    (including `'\''` for embedded apostrophes).
+        let posix_quote =
+            |p: &PathBuf| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        let quoted_drag = paths.iter().map(posix_quote).collect::<Vec<_>>().join(" ");
+        assert_eq!(pasted_file_paths(&quoted_drag), Some(paths.clone()));
+
+        // 3. Double-quoted (Windows Terminal, etc.).
+        let double_quoted = paths
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(pasted_file_paths(&double_quoted), Some(paths.clone()));
+
+        // 4. Mixed quoted + unquoted/escaped.
+        let mixed = format!(
+            "{} \"{}\" {}",
+            posix_quote(&paths[0]),
+            paths[1].display(),
+            escape_shell(&paths[2]),
+        );
+        assert_eq!(pasted_file_paths(&mixed), Some(paths.clone()));
+
+        // 5. Newline-separated bare paths (with spaces!) and CRLF `file://` URI list.
+        let newline_bare = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(pasted_file_paths(&newline_bare), Some(paths.clone()));
+
+        let uri_list = paths
+            .iter()
+            .map(|p| {
+                format!(
+                    "file://{}",
+                    p.display()
+                        .to_string()
+                        .replace(' ', "%20")
+                        .replace('[', "%5B")
+                        .replace(']', "%5D")
+                        .replace('\'', "%27")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(
+            pasted_file_paths(&format!("{uri_list}\r\n")),
+            Some(paths.clone())
+        );
+
+        // 6. Space-separated `file://` URLs.
+        let uri_spaced = uri_list.replace("\r\n", " ");
+        assert_eq!(pasted_file_paths(&uri_spaced), Some(paths.clone()));
+
+        // 7. Duplicate path in one drag is deduplicated while preserving first-seen order.
+        let dup = format!(
+            "{} {} {}",
+            posix_quote(&paths[0]),
+            posix_quote(&paths[1]),
+            posix_quote(&paths[0])
+        );
+        assert_eq!(
+            pasted_file_paths(&dup),
+            Some(vec![paths[0].clone(), paths[1].clone()])
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+            dessplay_core::test_support::proptest_cases(64)
+        ))]
+
+        /// Any sequence of existing files (with spaces, brackets, apostrophes)
+        /// formatted in any terminal drag convention round-trips through
+        /// `pasted_file_paths` in exact order.
+        #[test]
+        fn pasted_file_paths_round_trips_terminal_drag_formats(
+            names in proptest::collection::vec(
+                "[A-Za-z0-9 \\[\\]'_-]{1,12}\\.mkv",
+                1..=6,
+            ),
+            format_kind in 0u8..5,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let mut expected = Vec::new();
+            for (i, raw) in names.iter().enumerate() {
+                let name = format!("{i:02}_{raw}");
+                let path = base.join(&name);
+                std::fs::write(&path, b"x").unwrap();
+                expected.push(path);
+            }
+            let pasted = match format_kind {
+                0 => {
+                    // Backslash-escaped, space-separated (macOS Terminal).
+                    expected
+                        .iter()
+                        .map(|p| {
+                            let mut out = String::new();
+                            for c in p.display().to_string().chars() {
+                                if matches!(c, ' ' | '[' | ']' | '\'' | '"' | '\\') {
+                                    out.push('\\');
+                                }
+                                out.push(c);
+                            }
+                            out
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+                1 => {
+                    // POSIX single-quoted, space-separated.
+                    expected
+                        .iter()
+                        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "'\\''")))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+                2 => {
+                    // Double-quoted, space-separated.
+                    expected
+                        .iter()
+                        .map(|p| format!("\"{}\"", p.display()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+                3 => {
+                    // Newline-separated bare paths.
+                    expected
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                _ => {
+                    // Percent-encoded `file://` URLs, CRLF-separated.
+                    expected
+                        .iter()
+                        .map(|p| {
+                            let s = p.display().to_string();
+                            format!(
+                                "file://{}",
+                                s.replace(' ', "%20")
+                                    .replace('[', "%5B")
+                                    .replace(']', "%5D")
+                                    .replace('\'', "%27")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                }
+            };
+            proptest::prop_assert_eq!(pasted_file_paths(&pasted), Some(expected));
+        }
     }
 
     /// Regression (2026-08-20 review): a pasted *relative* path was
@@ -6324,14 +6701,15 @@ mod tests {
         assert!(relative.is_relative());
         assert!(relative.is_file(), "test setup: relative path must exist");
 
-        let accepted = pasted_file_path(&relative.display().to_string())
+        let accepted = pasted_file_paths(&relative.display().to_string())
             .expect("an existing relative path must be accepted");
+        assert_eq!(accepted.len(), 1);
         assert!(
-            accepted.is_absolute(),
+            accepted[0].is_absolute(),
             "a pasted relative path must come back absolute, got: {}",
-            accepted.display()
+            accepted[0].display()
         );
-        assert_eq!(accepted, path);
+        assert_eq!(accepted[0], path);
     }
 
     // ---- Chat drag-selection hold timer (design.md, Mouse support) ----

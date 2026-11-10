@@ -255,7 +255,7 @@ async fn quit_is_processed_while_a_hash_is_stuck() {
     mkfifo(&fifo);
     rig.actions
         .send(UserAction::HashAndAdd {
-            path: fifo.clone(),
+            paths: vec![fifo.clone()],
             after: None,
         })
         .await
@@ -290,7 +290,7 @@ async fn adds_keep_flowing_while_a_hash_is_stuck() {
 
     rig.actions
         .send(UserAction::HashAndAdd {
-            path: fifo.clone(),
+            paths: vec![fifo.clone()],
             after: None,
         })
         .await
@@ -298,7 +298,7 @@ async fn adds_keep_flowing_while_a_hash_is_stuck() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     rig.actions
         .send(UserAction::HashAndAdd {
-            path: real,
+            paths: vec![real],
             after: None,
         })
         .await

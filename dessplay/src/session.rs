@@ -22,8 +22,8 @@
 //! - Files are verified (ed2k) before they can play: now-playing is
 //!   only loaded once the matcher returns [`Resolution::Verified`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use dessplay_core::derive;
 use dessplay_core::net::PeerInfo;
@@ -2691,6 +2691,129 @@ impl PlayerWiring {
     }
 }
 
+/// Orders concurrent playlist-add hashes within each drop batch so files
+/// dropped together always publish in the order requested, each chained after
+/// the previous entry's hash. Separate `HashAndAdd` requests keep independent
+/// chains so a stuck hash on one file can never block later adds.
+#[derive(Default)]
+struct PendingHashAdds {
+    chains: Vec<AddChain>,
+}
+
+struct AddChain {
+    /// Anchor for the next item at the front of `items`; starts at the
+    /// requested `after` and advances to each successfully published entry's
+    /// hash.
+    cursor: Option<Ed2kHash>,
+    items: VecDeque<PendingAddItem>,
+}
+
+struct PendingAddItem {
+    path: PathBuf,
+    /// `None` while the file actor is hashing; `Some` once finished and
+    /// buffered behind earlier items in the same batch.
+    done: Option<std::io::Result<dessplay_core::hash::Ed2kFileHash>>,
+}
+
+struct ReadyAdd {
+    path: PathBuf,
+    after: Option<Ed2kHash>,
+    result: std::io::Result<dessplay_core::hash::Ed2kFileHash>,
+}
+
+impl PendingHashAdds {
+    fn len(&self) -> usize {
+        self.chains.iter().map(|chain| chain.items.len()).sum()
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.chains
+            .iter()
+            .any(|chain| chain.items.iter().any(|item| item.path == path))
+    }
+
+    /// Enqueue a batch of files against `after`, skipping paths already in
+    /// flight or duplicated in `paths`. Each batch gets its own independent
+    /// chain so a stuck hash cannot stall separate subsequent adds. Returns
+    /// the newly accepted paths in order.
+    fn enqueue(&mut self, paths: Vec<PathBuf>, after: Option<Ed2kHash>) -> Vec<PathBuf> {
+        let mut accepted = Vec::new();
+        for path in paths {
+            if self.contains(&path) || accepted.contains(&path) {
+                tracing::debug!(path = %path.display(), "already hashing; ignoring re-add");
+                continue;
+            }
+            accepted.push(path);
+        }
+        if accepted.is_empty() {
+            return accepted;
+        }
+        let items = accepted
+            .iter()
+            .map(|path| PendingAddItem {
+                path: path.clone(),
+                done: None,
+            })
+            .collect();
+        self.chains.push(AddChain {
+            cursor: after,
+            items,
+        });
+        accepted
+    }
+
+    /// Remove a path whose dispatch to the file actor failed.
+    fn cancel(&mut self, path: &Path) {
+        for chain in &mut self.chains {
+            chain.items.retain(|item| item.path != path);
+        }
+        self.chains.retain(|chain| !chain.items.is_empty());
+    }
+
+    /// Record a finished hash and drain every contiguous ready item from the
+    /// front of its chain, chaining each entry's anchor onto the previous
+    /// published hash.
+    fn complete(&mut self, done: HashedAdd) -> Vec<ReadyAdd> {
+        let Some(chain_idx) = self
+            .chains
+            .iter()
+            .position(|chain| chain.items.iter().any(|item| item.path == done.path))
+        else {
+            return vec![ReadyAdd {
+                path: done.path,
+                after: done.after,
+                result: done.result,
+            }];
+        };
+        let chain = &mut self.chains[chain_idx];
+        if let Some(item) = chain.items.iter_mut().find(|item| item.path == done.path) {
+            item.done = Some(done.result);
+        }
+        let mut ready = Vec::new();
+        while chain.items.front().is_some_and(|item| item.done.is_some()) {
+            let Some(item) = chain.items.pop_front() else {
+                break;
+            };
+            let Some(result) = item.done else {
+                break;
+            };
+            let anchor = chain.cursor;
+            if let Ok(hashed) = &result {
+                chain.cursor = Some(hashed.root);
+            }
+            ready.push(ReadyAdd {
+                path: item.path,
+                after: anchor,
+                result,
+            });
+        }
+        if chain.items.is_empty() {
+            self.chains.remove(chain_idx);
+        }
+        ready
+    }
+}
+
 /// The async half of the session: owns the channels around
 /// [`PlayerWiring`] and executes its [`Directive`]s. Shared between
 /// `run_interactive` and the multi-client harness — the caller runs the
@@ -2710,9 +2833,10 @@ pub struct SessionShell<F: crate::player::PlayerFactory> {
     file: tokio::sync::mpsc::Sender<FileCommand>,
     /// File-actor outputs; feed each into [`Self::on_file_output`].
     pub file_outputs: tokio::sync::mpsc::Receiver<FileOutput>,
-    /// Paths whose playlist-add hash is still running (the quit-time
-    /// warning; the file actor does its own re-add dedup).
-    hashing: HashSet<PathBuf>,
+    /// In-flight playlist-add hashes, ordered per anchor chain so multi-file
+    /// and rapid drops never land out of order (and counted for the
+    /// quit-time warning).
+    pending_adds: PendingHashAdds,
     sync: tokio::sync::mpsc::Sender<crate::actors::sync::SyncCommand>,
     network: tokio::sync::mpsc::Sender<crate::actors::network::NetworkCommand>,
 }
@@ -2744,30 +2868,32 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
             player_outputs,
             file: file_tx,
             file_outputs,
-            hashing: HashSet::new(),
+            pending_adds: PendingHashAdds::default(),
             sync,
             network,
         }
     }
 
-    /// Hash a local file (in the file actor) and add it to the playlist
-    /// when done. Progress and completion arrive on
+    /// Hash one or more local files (in the file actor) and add them to the
+    /// playlist in order after `after`. Progress and completion arrive on
     /// [`Self::file_outputs`] as [`FileOutput::Hash`] events. Hashing is
     /// around a second per gigabyte, so it must never run inline in the
-    /// bridge loop — a stuck hash must not stop the UI or a quit. The
-    /// file actor dedups re-adds; this just tracks the in-flight count.
-    pub async fn hash_and_add(&mut self, path: PathBuf, after: Option<Ed2kHash>) {
-        if !self.hashing.insert(path.clone()) {
-            tracing::debug!(path = %path.display(), "already hashing; ignoring re-add");
-            return;
-        }
-        if self
-            .file
-            .send(FileCommand::HashAdd { path, after })
-            .await
-            .is_err()
-        {
-            tracing::warn!("hash-add dropped: file actor is gone");
+    /// bridge loop — a stuck hash must not stop the UI or a quit.
+    pub async fn hash_and_add(&mut self, paths: Vec<PathBuf>, after: Option<Ed2kHash>) {
+        let to_hash = self.pending_adds.enqueue(paths, after);
+        for path in to_hash {
+            if self
+                .file
+                .send(FileCommand::HashAdd {
+                    path: path.clone(),
+                    after,
+                })
+                .await
+                .is_err()
+            {
+                tracing::warn!("hash-add dropped: file actor is gone");
+                self.pending_adds.cancel(&path);
+            }
         }
     }
 
@@ -2797,45 +2923,66 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
         let _ = self.file.send(FileCommand::CancelNyaaImport { id }).await;
     }
 
-    /// A background hash finished: add the file to the playlist.
-    pub async fn on_hashed(&mut self, done: HashedAdd) -> UiLines {
-        self.hashing.remove(&done.path);
-        let hashed = match done.result {
-            Ok(hashed) => hashed,
-            Err(e) => {
-                tracing::error!(path = %done.path.display(), "hashing failed: {e}");
-                return UiLines::default();
+    /// A background hash finished: publish it (and any followers unblocked
+    /// behind it in the same drop chain) to the playlist in order. Returns
+    /// the published hashes in insertion order.
+    pub async fn on_hashed(&mut self, done: HashedAdd) -> Vec<Ed2kHash> {
+        let ready = self.pending_adds.complete(done);
+        let mut added = Vec::new();
+        for item in ready {
+            let hashed = match item.result {
+                Ok(hashed) => hashed,
+                Err(e) => {
+                    tracing::error!(path = %item.path.display(), "hashing failed: {e}");
+                    continue;
+                }
+            };
+            // Avoid self-anchoring (`AddPlaylistAfter { anchor: Some(h), new: h }`
+            // treats `h` as absent after filtering itself out and would push it to
+            // the end of the playlist — e.g. dropping two copies of the same file
+            // or dropping the already-selected file).
+            if item.after == Some(hashed.root) {
+                tracing::debug!(
+                    file = %hashed.root,
+                    path = %item.path.display(),
+                    "hash-add: already at anchor; skipping self-anchored move"
+                );
+                added.push(hashed.root);
+                let _ = self.note_local_file(hashed.root, item.path).await;
+                continue;
             }
-        };
-        let filename = done
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| done.path.display().to_string());
-        tracing::debug!(
-            file = %hashed.root,
-            filename = %filename,
-            "hash-add: publishing playlist entry and Ready availability"
-        );
-        let _ = self
-            .sync
-            .send(crate::actors::sync::SyncCommand::Mutate(Box::new(
-                Mutation::AddPlaylistAfter {
-                    anchor: done.after,
-                    new: dessplay_core::playlist::NewPlaylistEntry {
-                        hash: hashed.root,
-                        added_by: self.me.clone(),
-                        filename,
-                        size_bytes: hashed.size_bytes,
-                        // Backfilled by the player's duration probe on
-                        // first load.
-                        duration_millis: None,
+            let filename = item
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.display().to_string());
+            tracing::debug!(
+                file = %hashed.root,
+                filename = %filename,
+                "hash-add: publishing playlist entry and Ready availability"
+            );
+            let _ = self
+                .sync
+                .send(crate::actors::sync::SyncCommand::Mutate(Box::new(
+                    Mutation::AddPlaylistAfter {
+                        anchor: item.after,
+                        new: dessplay_core::playlist::NewPlaylistEntry {
+                            hash: hashed.root,
+                            added_by: self.me.clone(),
+                            filename,
+                            size_bytes: hashed.size_bytes,
+                            // Backfilled by the player's duration probe on
+                            // first load.
+                            duration_millis: None,
+                        },
                     },
-                },
-            )))
-            .await;
-        // We picked this file: it is its own verified local copy.
-        self.note_local_file(hashed.root, done.path).await
+                )))
+                .await;
+            added.push(hashed.root);
+            // We picked this file: it is its own verified local copy.
+            let _ = self.note_local_file(hashed.root, item.path).await;
+        }
+        added
     }
 
     /// Add a file to the playlist by hash, taking its identity from the
@@ -2952,7 +3099,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
     /// How many playlist-add hashes are still running (logged at quit —
     /// their adds are dropped).
     pub fn hashes_in_flight(&self) -> usize {
-        self.hashing.len()
+        self.pending_adds.len()
     }
 
     /// A fresh state view arrived. `state_adopted` samples the sync
@@ -3344,8 +3491,8 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
             },
             FileOutput::Hash(HashEvent::Done(done)) => {
                 let path = done.path.clone();
-                self.on_hashed(done).await;
-                FileEffect::HashDone { path }
+                let added = self.on_hashed(done).await;
+                FileEffect::HashDone { path, added }
             }
             FileOutput::NyaaSearchProgress {
                 request_id,
@@ -3619,10 +3766,14 @@ pub enum FileEffect {
         /// Total size (0 when unknowable).
         total_bytes: u64,
     },
-    /// A hash finished; clear its overlay row.
+    /// A hash finished; clear its overlay row and report any entries
+    /// published to the playlist (in insertion order).
     HashDone {
         /// The file that finished.
         path: PathBuf,
+        /// Entries published to the playlist as a result (empty on error or
+        /// while buffered behind an earlier file in the same drop).
+        added: Vec<Ed2kHash>,
     },
     /// Live work for a locally requested Nyaa search.
     NyaaSearchProgress {
@@ -8106,5 +8257,136 @@ mod tests {
                 (ListEntryId(2), SeriesWatchState::NotWatching),
             ]
         );
+    }
+
+    fn fake_file_hash(id: u8) -> dessplay_core::hash::Ed2kFileHash {
+        dessplay_core::hash::Ed2kFileHash {
+            root: hash(id),
+            blocks: vec![dessplay_core::hash::Ed2kBlockHash([id; 16])],
+            size_bytes: 1_000,
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+            dessplay_core::test_support::proptest_cases(128)
+        ))]
+
+        /// For any multi-file drop (with optional hash failures) and any
+        /// completion order from the blocking pool, `PendingHashAdds` always
+        /// publishes the succeeding files in exact requested order right after
+        /// the anchor — never reversed or scrambled.
+        #[test]
+        fn pending_hash_adds_preserves_order_under_arbitrary_completion_order(
+            outcomes in proptest::collection::vec(proptest::bool::ANY, 1..=8),
+            order_keys in proptest::collection::vec(0u32..10_000, 8),
+            anchor_at_start in proptest::bool::ANY,
+        ) {
+            let mut state = CrdtState::new();
+            let existing = [hash(100), hash(101)];
+            state.push_playlist_entry(
+                A,
+                ts(1),
+                dessplay_core::playlist::NewPlaylistEntry {
+                    hash: existing[0],
+                    added_by: me(),
+                    filename: "existing-0.mkv".into(),
+                    size_bytes: 1,
+                    duration_millis: None,
+                },
+            );
+            state.push_playlist_entry(
+                A,
+                ts(2),
+                dessplay_core::playlist::NewPlaylistEntry {
+                    hash: existing[1],
+                    added_by: me(),
+                    filename: "existing-1.mkv".into(),
+                    size_bytes: 1,
+                    duration_millis: None,
+                },
+            );
+            let anchor = if anchor_at_start { Some(existing[0]) } else { Some(existing[1]) };
+
+            let paths: Vec<PathBuf> = (0..outcomes.len())
+                .map(|i| PathBuf::from(format!("/tmp/ep{i:02}.mkv")))
+                .collect();
+            let mut queue = PendingHashAdds::default();
+            let accepted = queue.enqueue(paths.clone(), anchor);
+            proptest::prop_assert_eq!(accepted, paths.clone());
+            proptest::prop_assert_eq!(queue.len(), paths.len());
+
+            // Complete hashes in an arbitrary permutation determined by `order_keys`.
+            let mut completion_order: Vec<usize> = (0..outcomes.len()).collect();
+            completion_order.sort_by_key(|&i| order_keys[i]);
+
+            let mut next_ts = 10u64;
+            for idx in completion_order {
+                let result = if outcomes[idx] {
+                    Ok(fake_file_hash((idx + 1) as u8))
+                } else {
+                    Err(std::io::Error::other("copy in progress"))
+                };
+                for ready in queue.complete(HashedAdd {
+                    path: paths[idx].clone(),
+                    after: anchor,
+                    result,
+                }) {
+                    if let Ok(hashed) = ready.result {
+                        next_ts += 1;
+                        state.add_playlist_entry_after(
+                            A,
+                            ts(next_ts),
+                            ready.after.as_ref(),
+                            dessplay_core::playlist::NewPlaylistEntry {
+                                hash: hashed.root,
+                                added_by: me(),
+                                filename: ready.path.display().to_string(),
+                                size_bytes: hashed.size_bytes,
+                                duration_millis: None,
+                            },
+                        );
+                    }
+                }
+            }
+            proptest::prop_assert_eq!(queue.len(), 0);
+
+            let expected_added: Vec<Ed2kHash> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &ok)| ok.then_some(hash((i + 1) as u8)))
+                .collect();
+            let mut expected = vec![existing[0]];
+            if anchor_at_start {
+                expected.extend(expected_added);
+                expected.push(existing[1]);
+            } else {
+                expected.push(existing[1]);
+                expected.extend(expected_added);
+            }
+            let actual: Vec<Ed2kHash> = state.playlist_entries().into_iter().map(|e| e.hash).collect();
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn separate_add_is_not_blocked_by_a_stuck_hash_at_the_same_anchor() {
+        let mut queue = PendingHashAdds::default();
+        let stuck = PathBuf::from("/tmp/stuck.mkv");
+        let real = PathBuf::from("/tmp/real.mkv");
+        assert_eq!(queue.enqueue(vec![stuck.clone()], None), vec![stuck]);
+        assert_eq!(queue.enqueue(vec![real.clone()], None), vec![real.clone()]);
+
+        // The second independent add finishes and drains immediately even
+        // while the first hash never completes.
+        let ready = queue.complete(HashedAdd {
+            path: real,
+            after: None,
+            result: Ok(fake_file_hash(2)),
+        });
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].after, None);
+        assert_eq!(ready[0].result.as_ref().unwrap().root, hash(2));
+        assert_eq!(queue.len(), 1);
     }
 }

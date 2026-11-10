@@ -1333,7 +1333,7 @@ fn add_file_via_browser_produces_hash_and_add() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: dir_path.join("ep1.mkv"),
+            paths: vec![dir_path.join("ep1.mkv")],
             after: None,
         }]
     );
@@ -1401,7 +1401,7 @@ fn paste_existing_file_path_on_playlist_focus_adds_it() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: file,
+            paths: vec![file],
             after: None,
         }]
     );
@@ -1426,7 +1426,7 @@ fn paste_existing_file_path_adds_from_any_pane() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: file,
+            paths: vec![file],
             after: None,
         }]
     );
@@ -1451,9 +1451,179 @@ fn paste_escaped_path_normalizes_and_adds() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: file,
+            paths: vec![file],
             after: None,
         }]
+    );
+}
+
+/// Sequential single-file drags advance the playlist cursor onto each newly
+/// added entry so repeated drops land in forward order instead of reversing.
+#[test]
+fn sequential_drags_advance_cursor_and_preserve_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().canonicalize().unwrap();
+    let ep1 = dir_path.join("ep1.mkv");
+    let ep2 = dir_path.join("ep2.mkv");
+    let ep3 = dir_path.join("ep3.mkv");
+    std::fs::write(&ep1, b"one").unwrap();
+    std::fs::write(&ep2, b"two").unwrap();
+    std::fs::write(&ep3, b"three").unwrap();
+
+    let mut state = CrdtState::new();
+    state.push_playlist_entry(A, ts(1), entry(1, "existing-1.mkv"));
+    state.push_playlist_entry(A, ts(2), entry(2, "existing-2.mkv"));
+
+    let mut ui = ui();
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    // Drop ep1 with cursor on existing-1 (hash(1)).
+    let actions1 = ui.handle(paste(&ep1.display().to_string()));
+    assert_eq!(
+        actions1,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep1],
+            after: Some(hash(1)),
+        }]
+    );
+    // Simulate session publishing ep1 right after existing-1 and notifying UI.
+    ui.on_playlist_added(hash(3));
+    state.add_playlist_entry_after(A, ts(3), Some(&hash(1)), entry(3, "ep1.mkv"));
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    // Drop ep2: cursor moved down to ep1 (hash(3)), so ep2 anchors after ep1.
+    let actions2 = ui.handle(paste(&ep2.display().to_string()));
+    assert_eq!(
+        actions2,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep2],
+            after: Some(hash(3)),
+        }]
+    );
+    ui.on_playlist_added(hash(4));
+    state.add_playlist_entry_after(A, ts(4), Some(&hash(3)), entry(4, "ep2.mkv"));
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    // Drop ep3: cursor moved down to ep2 (hash(4)), so ep3 anchors after ep2.
+    let actions3 = ui.handle(paste(&ep3.display().to_string()));
+    assert_eq!(
+        actions3,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep3],
+            after: Some(hash(4)),
+        }]
+    );
+    state.add_playlist_entry_after(A, ts(5), Some(&hash(4)), entry(5, "ep3.mkv"));
+    let order: Vec<_> = state
+        .playlist_entries()
+        .into_iter()
+        .map(|e| e.hash)
+        .collect();
+    assert_eq!(order, vec![hash(1), hash(3), hash(4), hash(5), hash(2)]);
+}
+
+/// Dragging multiple files in one bracketed paste adds all of them in order
+/// in a single batch and advances the cursor onto the last added entry so a
+/// subsequent drop continues right after the batch.
+#[test]
+fn paste_multiple_files_adds_all_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().canonicalize().unwrap();
+    let ep1 = dir_path.join("ep 1.mkv");
+    let ep2 = dir_path.join("ep 2.mkv");
+    let ep3 = dir_path.join("ep 3.mkv");
+    std::fs::write(&ep1, b"one").unwrap();
+    std::fs::write(&ep2, b"two").unwrap();
+    std::fs::write(&ep3, b"three").unwrap();
+
+    let mut state = CrdtState::new();
+    state.push_playlist_entry(A, ts(1), entry(1, "existing.mkv"));
+    let mut ui = ui();
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    let multi = format!(
+        "{} {}",
+        ep1.display().to_string().replace(' ', "\\ "),
+        ep2.display().to_string().replace(' ', "\\ ")
+    );
+    let actions = ui.handle(paste(&multi));
+    assert_eq!(
+        actions,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep1, ep2],
+            after: Some(hash(1)),
+        }]
+    );
+    // Simulate batch finishing and notifying UI with the last entry (hash(3)).
+    ui.on_playlist_added(hash(3));
+    state.add_playlist_entry_after(A, ts(2), Some(&hash(1)), entry(2, "ep 1.mkv"));
+    state.add_playlist_entry_after(A, ts(3), Some(&hash(2)), entry(3, "ep 2.mkv"));
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    // A follow-up single drop anchors right after ep2 (hash(3)).
+    let follow_up = ui.handle(paste(&ep3.display().to_string()));
+    assert_eq!(
+        follow_up,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep3],
+            after: Some(hash(3)),
+        }]
+    );
+}
+
+/// Picking a file from the `a` file browser advances the cursor the same way
+/// drag-and-drop does, so repeated `a` adds land in order too.
+#[test]
+fn file_browser_add_advances_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().canonicalize().unwrap();
+    let ep1 = dir_path.join("ep1.mkv");
+    std::fs::write(&ep1, b"one").unwrap();
+
+    let mut state = CrdtState::new();
+    state.push_playlist_entry(A, ts(1), entry(1, "existing-1.mkv"));
+    state.push_playlist_entry(A, ts(2), entry(2, "existing-2.mkv"));
+    let mut ui = Ui::new(
+        UserId::new("kim"),
+        Settings {
+            username: Some("kim".into()),
+            password: Some("x".into()),
+            ..Settings::default()
+        },
+        vec![dir_path.clone()],
+    );
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+    for _ in 0..3 {
+        ui.handle(key(Key::Tab)); // focus Playlist (cursor on existing-1)
+    }
+    ui.open_file_browser(
+        BrowseRequest::Add {
+            after: Some(hash(1)),
+        },
+        vec![],
+        Default::default(),
+        None,
+    );
+    assert!(ui.handle(key(Key::Enter)).is_empty()); // enter root
+    let actions = ui.handle(key(Key::Enter)); // pick ep1.mkv
+    assert_eq!(
+        actions,
+        vec![UserAction::HashAndAdd {
+            paths: vec![ep1],
+            after: Some(hash(1)),
+        }]
+    );
+    ui.on_playlist_added(hash(3));
+    state.add_playlist_entry_after(A, ts(3), Some(&hash(1)), entry(3, "ep1.mkv"));
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+
+    // Pressing `a` again anchors after the newly added ep1 (hash(3)).
+    let next_browse = ui.handle(key(Key::Char('a')));
+    assert_eq!(
+        next_browse,
+        vec![UserAction::Browse(BrowseRequest::Add {
+            after: Some(hash(3))
+        })]
     );
 }
 
@@ -1551,7 +1721,7 @@ fn add_browser_opens_at_the_selected_entry() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: root.join("Frieren").join("ep2.mkv"),
+            paths: vec![root.join("Frieren").join("ep2.mkv")],
             after: Some(hash(1)),
         }]
     );
@@ -1605,7 +1775,7 @@ fn add_browser_type_to_search_finds_deep_directories() {
     assert_eq!(
         actions,
         vec![UserAction::HashAndAdd {
-            path: deep.join("ep1.mkv"),
+            paths: vec![deep.join("ep1.mkv")],
             after: None,
         }]
     );

@@ -9,6 +9,14 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-11-26
+
+- Added: You can now drag multiple files into the terminal at once to add
+  them all to the playlist in order.
+- Changed: Adding a file by drag-and-drop (or the file browser) now moves
+  the playlist cursor onto the added entry, so dragging files in one by one
+  keeps them in order instead of reversing them.
+
 ## 2026-11-05
 
 - Changed: If someone's connection drops mid-episode, the video no longer

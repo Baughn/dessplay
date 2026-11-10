@@ -558,7 +558,10 @@ async fn ui_responsive_during_playback_and_download() {
         let path = rig.media_root.join(format!("dl{i}.mkv"));
         std::fs::write(&path, vec![i; 8 * 1024 * 1024]).expect("write file");
         rig.actions
-            .send(UserAction::HashAndAdd { path, after: None })
+            .send(UserAction::HashAndAdd {
+                paths: vec![path],
+                after: None,
+            })
             .await
             .expect("loop gone");
     }

@@ -324,20 +324,29 @@ for it -- `Tab` still switches it to newest-mtime-first. The choice is
 persisted, like the All Series sort
 (why: [decisions](decisions.md#browser-sort-by-newest-mtime)).
 
-**Or paste it in:** pasting (terminal paste, bracketed) a single path
-to a file that exists adds it — same as picking it in the browser,
-anchored after the playlist's currently selected entry, whichever pane
-is focused. The path may arrive in any of the shapes terminals produce
-on drag — bare, shell-escaped (`My\ Show/ep.mkv`), quoted, or a
-percent-encoded `file://` URL — each reading is tried and the first that
-names an existing file wins. The path is canonicalized, so a relative or
-symlinked form never becomes a cwd-dependent registration. The file may
-live anywhere, including outside every media root: an out-of-root add is
-registered **in place** as a manual-mapping row (no copy into the cache),
-which also makes it servable across restarts. Moving the file afterwards
-breaks it exactly like a moved manual mapping. Any other paste (multiple
-lines, nothing that names a real file) is treated as ordinary text and
-lands in the chat input instead, exactly as if typed
+**Or paste it in:** pasting (terminal paste, bracketed) one or more paths
+to files that exist adds them in order — same as picking them in the
+browser, anchored after the playlist's currently selected entry, whichever
+pane is focused. Paths may arrive in any of the shapes terminals produce
+on drag — bare, shell-escaped (`My\ Show/ep.mkv`), quoted (single or double,
+including POSIX `'\''` apostrophe escapes), space- or newline-separated,
+or percent-encoded `file://` URLs — each reading is tried and the first
+whose every entry names an existing regular file wins. Each path is
+canonicalized, so a relative or symlinked form never becomes a
+cwd-dependent registration. Files may live anywhere, including outside
+every media root: an out-of-root add is registered **in place** as a
+manual-mapping row (no copy into the cache), which also makes it servable
+across restarts. Moving the file afterwards breaks it exactly like a moved
+manual mapping. As added files land in the playlist, the playlist cursor
+advances onto the last added entry (unless the user manually moves the
+playlist cursor in the meantime), so sequential drops land in order rather
+than reversed; the file browser (`a`) advances the cursor the same way.
+Concurrent hashes from a multi-file drop publish in the order dropped,
+chained one after another regardless of hash completion timing, while
+separate adds remain independent so a stuck hash never stalls later ones.
+Any other paste (anything containing a non-file token, a directory, or
+ordinary text) is treated as ordinary text and lands in the chat input
+instead, exactly as if typed
 (why: [decisions](decisions.md#paste-to-add-anchoring-and-in-place-registration)).
 While a modal is open, a paste goes to its active text editor (e.g. the
 settings screen's token field) as if typed. Either way control

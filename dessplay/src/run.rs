@@ -1648,14 +1648,17 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                                 start,
                             });
                         }
-                        Some(UserAction::HashAndAdd { path, after }) => {
+                        Some(UserAction::HashAndAdd { paths, after }) => {
                             // Hashing is seconds per gigabyte: background
                             // work in the file actor, completed in the
                             // `file_outputs` arm below. Inline hashing
                             // here once starved this loop — frozen UI,
                             // unprocessable Quit (2026-06-12).
-                            tracing::debug!(path = %path.display(), "session loop: HashAndAdd received");
-                            self.shell.hash_and_add(path, after).await;
+                            tracing::debug!(
+                                count = paths.len(),
+                                "session loop: HashAndAdd received"
+                            );
+                            self.shell.hash_and_add(paths, after).await;
                         }
                         Some(UserAction::SearchNyaa { request_id, query }) => {
                             if let Err(e) = self.storage.remember_nyaa_search(&query) {
@@ -2364,13 +2367,16 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                                 finished: false,
                             });
                         }
-                        crate::session::FileEffect::HashDone { path } => {
+                        crate::session::FileEffect::HashDone { path, added } => {
                             let _ = self.ui.send(UiInput::Hashing {
                                 filename: display_name(&path),
                                 done_bytes: 0,
                                 total_bytes: 0,
                                 finished: true,
                             });
+                            if let Some(&last) = added.last() {
+                                let _ = self.ui.send(UiInput::PlaylistAdded(last));
+                            }
                         }
                         crate::session::FileEffect::NyaaSearchProgress { request_id, progress } => {
                             let _ = self.ui.send(UiInput::NyaaSearchProgress { request_id, progress });

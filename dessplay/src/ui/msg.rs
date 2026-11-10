@@ -295,12 +295,13 @@ pub enum UserAction {
     /// mapping browser's start directory) and answers with
     /// [`crate::ui::shell::UiInput::Browse`].
     Browse(BrowseRequest),
-    /// Hash this file (blocking work) and add it to the playlist after
-    /// the anchor.
+    /// Hash these files (blocking work) and add them to the playlist in
+    /// order after the anchor.
     HashAndAdd {
-        /// File path.
-        path: PathBuf,
-        /// Anchor entry; `None` = append at the end.
+        /// File paths, in insertion order (always non-empty).
+        paths: Vec<PathBuf>,
+        /// Anchor entry; `None` = append at the end (or front when the
+        /// playlist is empty).
         after: Option<Ed2kHash>,
     },
     /// Add a file to the playlist by hash, using the synced file catalog

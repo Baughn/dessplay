@@ -60,7 +60,7 @@ async fn dragged_in_out_of_root_file_serves_the_group_and_survives_restart() {
     rig_a
         .actions
         .send(UserAction::HashAndAdd {
-            path: path.clone(),
+            paths: vec![path.clone()],
             after: None,
         })
         .await
