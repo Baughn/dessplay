@@ -27,6 +27,9 @@ Add new days at the top. Add new entries at the bottom of existing days.
   file browser. Existing AniDB-linked playlist entries are collapsed into series
   entries once when the server upgrades (unlinked files stay as individual
   entries).
+- Changed: Pressing `A` (Archive) on a series entry in the playlist now
+  archives every downloaded cached episode queued in that series entry, not
+  just its head episode.
 
 ## 2026-11-26
 

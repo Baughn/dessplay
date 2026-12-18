@@ -144,8 +144,10 @@ pub enum Msg {
     RemoveEntry(PlaylistEntryId),
     /// Open the manual-mapping browser for a playlist entry (`M`).
     MapFile(Ed2kHash),
-    /// Archive the selected cached file into the library (`A`).
-    ArchiveFile(Ed2kHash),
+    /// Archive the selected cached file(s) into the library (`A`): one hash
+    /// for a standalone file, or every downloaded cached episode queued in a
+    /// series entry.
+    ArchiveFiles(Vec<Ed2kHash>),
     /// Cycle this entry's series watch state (`w`): Maybe -> Watching ->
     /// NotWatching -> ...
     CycleSeriesWatch(PlaylistEntryId),
@@ -270,7 +272,7 @@ impl Msg {
             Msg::MoveEntry { .. } => "MoveEntry",
             Msg::RemoveEntry(_) => "RemoveEntry",
             Msg::MapFile(_) => "MapFile",
-            Msg::ArchiveFile(_) => "ArchiveFile",
+            Msg::ArchiveFiles(_) => "ArchiveFiles",
             Msg::CycleSeriesWatch(_) => "CycleSeriesWatch",
             Msg::FileMapped { .. } => "FileMapped",
             Msg::LocalCopyOfferDismissed(_) => "LocalCopyOfferDismissed",

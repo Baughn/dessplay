@@ -7682,6 +7682,73 @@ mod tests {
         assert!(!library.path().join("Frieren/ep2.mkv").exists());
     }
 
+    /// Back-to-back `FileCommand::Archive` requests (as emitted by pressing `A`
+    /// on a series entry with multiple cached episodes) archive every file
+    /// cleanly and independently report each result.
+    #[tokio::test]
+    async fn back_to_back_archives_move_every_cached_episode() {
+        let cache = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let contents1 = b"episode one cached".as_slice();
+        let contents2 = b"episode two cached".as_slice();
+        let path1 = write(cache.path(), "ep1.mkv", contents1);
+        let path2 = write(cache.path(), "ep2.mkv", contents2);
+        let h1 = ed2k_hash_bytes(contents1);
+        let h2 = ed2k_hash_bytes(contents2);
+
+        let storage = Storage::open_in_memory().unwrap();
+        for (h, path, len) in [
+            (h1.root, &path1, contents1.len() as u64),
+            (h2.root, &path2, contents2.len() as u64),
+        ] {
+            storage
+                .upsert_cache_entry(&CacheEntry {
+                    hash: h,
+                    path: path.clone(),
+                    size_bytes: len,
+                    last_access: 1,
+                })
+                .unwrap();
+        }
+
+        let mut rig = spawn_rig(
+            storage,
+            vec![library.path().to_path_buf()],
+            CacheRetention::default(),
+        );
+        for (file, filename) in [(h1.root, "ep1.mkv"), (h2.root, "ep2.mkv")] {
+            rig.commands
+                .send(FileCommand::Archive {
+                    file,
+                    series_name: Some("Frieren".into()),
+                    filename: filename.into(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let dest1 = library.path().join("Frieren/ep1.mkv");
+        let dest2 = library.path().join("Frieren/ep2.mkv");
+        match next_output(&mut rig).await {
+            FileOutput::Archived { file, result } => {
+                assert_eq!(file, h1.root);
+                assert_eq!(result.unwrap(), dest1);
+            }
+            other => panic!("unexpected output 1: {other:?}"),
+        }
+        match next_output(&mut rig).await {
+            FileOutput::Archived { file, result } => {
+                assert_eq!(file, h2.root);
+                assert_eq!(result.unwrap(), dest2);
+            }
+            other => panic!("unexpected output 2: {other:?}"),
+        }
+        assert!(dest1.is_file());
+        assert!(dest2.is_file());
+        assert!(!path1.exists());
+        assert!(!path2.exists());
+    }
+
     /// Regression: archiving a cached download must keep it servable. The
     /// file is still held (now at its library path), so a peer that picked
     /// us as a source must still get its block hashes -- and we must NOT

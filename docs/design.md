@@ -4085,7 +4085,7 @@ send only changed cells.
 | `d` | Playlist | Remove selected entry |
 | `w` | Playlist | Cycle the selected entry's series watch state: Maybe -> Watching -> NotWatching (commit first: the common press happens mid-show; works on Series entries even at `N = 0`) |
 | `J` / `K` (or `j` / `k`) | Playlist | Move selected entry down/up (cursor follows the entry) |
-| `A` | Playlist | Archive selected cached file (or Series head file) into the download root |
+| `A` | Playlist | Archive selected cached file (or every downloaded cached episode in the selected Series entry) into the download root |
 | `M` | Playlist | Manually map selected file (or Series head file) to a local file |
 
 Note: there is no `q` to quit -- too easy to hit while typing in chat.
@@ -4454,7 +4454,8 @@ root) are flagged in the playlist pane with a dim **`temp`** marker in its
 own table column (reserved only while some row is cache-only; the playlist
 renders as a table — filename, `temp`, watch state — so an over-long
 filename truncates rather than pushing the tag columns off the pane); `A`
-only acts on such rows. Archiving moves the file into the library, so the
+only acts on such rows (on a Series entry, `A` archives every queued episode
+with a `temp` marker). Archiving moves the file into the library, so the
 marker clears — that is the success feedback. Both success and failure
 also post a local-only system line to the chat pane ("Archived …" / "Archive
 failed (…): …"); these notices are local, not synced.

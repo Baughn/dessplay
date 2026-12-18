@@ -3143,11 +3143,12 @@ impl PlaylistPane {
         self.cursor.nav(key, self.props.rows.len() + 1);
     }
 
-    /// `A`: archive — only cache-only ("temporary") active/head files.
+    /// `A`: archive — every cache-only ("temporary") file on the selected
+    /// entry (the standalone file, or every queued cached episode of a series
+    /// entry).
     fn act_archive(&mut self) -> Option<Msg> {
-        self.selected_row()?
-            .active_temporary_hash()
-            .map(Msg::ArchiveFile)
+        let hashes = self.selected_row()?.temporary_hashes();
+        (!hashes.is_empty()).then_some(Msg::ArchiveFiles(hashes))
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -5298,7 +5299,7 @@ mod playlist_pane_tests {
             Some(Msg::AdjustSeriesCount { id: sid, delta: -1 })
         );
         assert_eq!(p.on(&typed_char('M')), Some(Msg::MapFile(head)));
-        assert_eq!(p.on(&typed_char('A')), Some(Msg::ArchiveFile(head)));
+        assert_eq!(p.on(&typed_char('A')), Some(Msg::ArchiveFiles(vec![head])));
 
         // When already playing, Enter opens the episode picker instead of PlaySelected.
         let mut playing = s;
@@ -5318,6 +5319,81 @@ mod playlist_pane_tests {
         assert_eq!(p.on(&typed_char('+')), None);
         assert_eq!(p.on(&typed_char('=')), None);
         assert_eq!(p.on(&typed_char('-')), None);
+        // Non-temporary File declines A; temporary File emits ArchiveFiles([hash]).
+        assert_eq!(p.on(&typed_char('A')), None);
+        let mut temp_file = row(file_hash);
+        temp_file.temporary = true;
+        p.set_props(PlaylistProps {
+            rows: vec![temp_file],
+            now_index: None,
+        });
+        p.cursor.set(0);
+        assert_eq!(
+            p.on(&typed_char('A')),
+            Some(Msg::ArchiveFiles(vec![file_hash]))
+        );
+    }
+
+    #[test]
+    fn playlist_archive_on_series_group_archives_all_temporary_episodes() {
+        let sid = SeriesPlaylistId(8);
+        let h1 = Ed2kHash([1; 16]);
+        let h2 = Ed2kHash([2; 16]);
+        let h3 = Ed2kHash([3; 16]);
+        let ep = |hash, tag: &str, temporary| PlaylistEpisodeRow {
+            hash,
+            episode: Some(tag.into()),
+            title: format!("{tag}.mkv"),
+            tone: Tone::Normal,
+            is_now: false,
+            temporary,
+            download: None,
+        };
+
+        let mut p = PlaylistPane {
+            focused: true,
+            ..Default::default()
+        };
+
+        // Multiple temporary episodes with a permanent one in between.
+        p.set_props(PlaylistProps {
+            rows: vec![series_row(
+                sid,
+                3,
+                vec![
+                    ep(h1, "E01", true),
+                    ep(h2, "E02", false),
+                    ep(h3, "E03", true),
+                ],
+            )],
+            now_index: None,
+        });
+        assert_eq!(
+            p.on(&typed_char('A')),
+            Some(Msg::ArchiveFiles(vec![h1, h3]))
+        );
+
+        // Head episode NOT temporary, second episode IS temporary.
+        p.set_props(PlaylistProps {
+            rows: vec![series_row(
+                sid,
+                2,
+                vec![ep(h1, "E01", false), ep(h2, "E02", true)],
+            )],
+            now_index: None,
+        });
+        assert_eq!(p.on(&typed_char('A')), Some(Msg::ArchiveFiles(vec![h2])));
+
+        // No temporary episodes -> declines cleanly.
+        p.set_props(PlaylistProps {
+            rows: vec![series_row(
+                sid,
+                2,
+                vec![ep(h1, "E01", false), ep(h2, "E02", false)],
+            )],
+            now_index: None,
+        });
+        assert_eq!(p.on(&typed_char('A')), None);
     }
 
     #[test]

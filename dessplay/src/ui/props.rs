@@ -329,16 +329,17 @@ impl PlaylistRow {
         }
     }
 
-    /// The cache-only file hash eligible for `A` (Archive), if any.
-    pub fn active_temporary_hash(&self) -> Option<Ed2kHash> {
+    /// Every cache-only file hash eligible for `A` (Archive) on this row, in
+    /// playlist order: the standalone file (if temporary), or every queued
+    /// temporary episode of a `Series` entry.
+    pub fn temporary_hashes(&self) -> Vec<Ed2kHash> {
         match &self.kind {
-            PlaylistRowKind::File { hash } => self.temporary.then_some(*hash),
+            PlaylistRowKind::File { hash } => self.temporary.then_some(*hash).into_iter().collect(),
             PlaylistRowKind::Series { episodes, .. } => episodes
                 .iter()
-                .find(|ep| ep.is_now)
-                .or_else(|| episodes.first())
                 .filter(|ep| ep.temporary)
-                .map(|ep| ep.hash),
+                .map(|ep| ep.hash)
+                .collect(),
         }
     }
 
@@ -5509,7 +5510,7 @@ mod tests {
         let row1 = &props1.rows[0];
         assert!(!row1.is_expanded());
         assert_eq!(row1.active_hash(), Some(hash(1)));
-        assert_eq!(row1.active_temporary_hash(), Some(hash(1)));
+        assert_eq!(row1.temporary_hashes(), vec![hash(1)]);
         assert!(row1.temporary);
         assert_eq!(row1.download, Some(4200));
         assert!(
@@ -5542,7 +5543,7 @@ mod tests {
             "missing sub-row bubbles Blocked to header"
         );
         assert_eq!(row3.active_hash(), Some(hash(1)));
-        assert_eq!(row3.active_temporary_hash(), Some(hash(1)));
+        assert_eq!(row3.temporary_hashes(), vec![hash(1)]);
         let PlaylistRowKind::Series {
             count, episodes, ..
         } = &row3.kind
@@ -5554,5 +5555,19 @@ mod tests {
         assert!(episodes[0].is_now && episodes[0].tone == Tone::Good && episodes[0].temporary);
         assert!(!episodes[1].is_now && episodes[1].tone == Tone::Blocked);
         assert_eq!(episodes[2].download, Some(5000));
+
+        // Multiple cached episodes — including when episode 0 is NOT cached —
+        // are all returned in episode order, skipping missing/non-cached ones.
+        let cached_multi: BTreeSet<_> = [hash(1), hash(2), hash(3)].into_iter().collect();
+        let props_multi = playlist_props(&view3, &me, &cached_multi, cache.get(&view3));
+        // hash(2) is Missing, so only hash(1) and hash(3) are temporary.
+        assert_eq!(
+            props_multi.rows[0].temporary_hashes(),
+            vec![hash(1), hash(3)]
+        );
+
+        let cached_non_head: BTreeSet<_> = [hash(3)].into_iter().collect();
+        let props_non_head = playlist_props(&view3, &me, &cached_non_head, cache.get(&view3));
+        assert_eq!(props_non_head.rows[0].temporary_hashes(), vec![hash(3)]);
     }
 }

@@ -2173,6 +2173,14 @@ impl Ui {
                 self.refresh_keybar();
                 return actions;
             }
+            Some(Msg::ArchiveFiles(hashes)) => {
+                let actions = self.archive_files(hashes);
+                for action in &actions {
+                    log_action(action);
+                }
+                self.refresh_keybar();
+                return actions;
+            }
             _ => {}
         }
         let action = msg.and_then(|msg| self.update(msg));
@@ -2548,6 +2556,29 @@ impl Ui {
         actions
     }
 
+    /// Build `UserAction::Archive` actions for every archivable hash in order
+    /// (standalone file or all downloaded cached episodes of a series entry).
+    fn archive_files(&self, hashes: &[Ed2kHash]) -> Vec<UserAction> {
+        hashes
+            .iter()
+            .filter_map(|&hash| {
+                let filename = self.snapshot.view.filename_of(hash)?.to_owned();
+                let series_name = self
+                    .snapshot
+                    .view
+                    .anidb_metadata
+                    .get(&hash)
+                    .and_then(|m| m.as_ref())
+                    .map(|m| m.series_name.clone());
+                Some(UserAction::Archive {
+                    file: hash,
+                    series_name,
+                    filename,
+                })
+            })
+            .collect()
+    }
+
     /// Tests outside this module: [`Ui::update`], to stage a modal the
     /// keys would take long to reach (the shell's exit-save table).
     #[cfg(test)]
@@ -2595,7 +2626,8 @@ impl Ui {
             }
             // `Msg::SendChat`, `Msg::Command`, `Msg::PlaySelected`,
             // `Msg::ListEntrySaved`, `Msg::CycleSeriesWatch`,
-            // `Msg::SetNotWatching`, and `Msg::ToggleEpisodeWatched` are
+            // `Msg::SetNotWatching`, `Msg::ToggleEpisodeWatched`,
+            // `Msg::SetEpisodesWatched`, and `Msg::ArchiveFiles` are
             // intercepted in `handle()` (they can each yield several
             // actions); they never reach `update()`.
             Msg::SendChat(_)
@@ -2608,6 +2640,7 @@ impl Ui {
             | Msg::SetNotWatching(_)
             | Msg::ToggleEpisodeWatched { .. }
             | Msg::SetEpisodesWatched { .. }
+            | Msg::ArchiveFiles(_)
             | Msg::Confirmed(_) => None,
             Msg::Confirm { prompt, then } => {
                 self.push_modal(Modal::Confirm(ConfirmModal::new(prompt, *then)));
@@ -2900,21 +2933,6 @@ impl Ui {
             Msg::NyaaResultsChosen { .. } => None, // Handled by the multi-action dispatcher.
             Msg::CancelNyaaImport(id) => Some(UserAction::CancelNyaaImport { id }),
             Msg::NewNyaaSearch => None,
-            Msg::ArchiveFile(hash) => {
-                let filename = self.snapshot.view.filename_of(hash)?.to_owned();
-                let series_name = self
-                    .snapshot
-                    .view
-                    .anidb_metadata
-                    .get(&hash)
-                    .and_then(|m| m.as_ref())
-                    .map(|m| m.series_name.clone());
-                Some(UserAction::Archive {
-                    file: hash,
-                    series_name,
-                    filename,
-                })
-            }
             Msg::CloseModal => {
                 self.pop_modal();
                 self.sync_focus_attr();
@@ -8166,5 +8184,157 @@ mod tests {
             )),
             "expected first `w` from Maybe to commit Watching, got {muts:?}"
         );
+    }
+
+    #[test]
+    fn archive_key_on_series_entry_archives_every_downloaded_episode() {
+        use dessplay_core::{FileAvailability, RelationKind, SeriesRelation, SeriesRelations};
+        let (mut state, h1, h2, h3) = franchise_series_state();
+        // Mark S1 as a 2-episode season so N = 3 crosses cleanly into sequel S2 (h3).
+        state.set_series_relations(
+            A,
+            SharedTimestamp(3),
+            AniDbSeriesId(100),
+            SeriesRelations {
+                title: "Frieren".into(),
+                short_titles: vec![],
+                year: Some(2023),
+                episode_count: Some(2),
+                relations: [SeriesRelation {
+                    target: AniDbSeriesId(200),
+                    kind: RelationKind::Sequel,
+                }]
+                .into_iter()
+                .collect(),
+            },
+        );
+        // Give S2 its own series_name so we verify per-episode metadata resolution.
+        state.set_anidb_metadata(
+            A,
+            SharedTimestamp(3),
+            h3,
+            Some(AniDbMetadata {
+                source: MetadataSource::AniDb,
+                series_name: "Frieren S2".into(),
+                series_id: Some(AniDbSeriesId(200)),
+                episode_number: Some("1".into()),
+            }),
+        );
+        let sid = SeriesPlaylistId(88);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: Some("Frieren - 01.mkv".into()),
+            },
+            3,
+        );
+        // Standalone file row after the series entry to verify standalone behavior.
+        let standalone = Ed2kHash([99; 16]);
+        state.push_playlist_entry(
+            A,
+            SharedTimestamp(30),
+            dessplay_core::playlist::NewPlaylistEntry {
+                hash: standalone,
+                added_by: me(),
+                filename: "movie.mkv".into(),
+                size_bytes: 2000,
+                duration_millis: None,
+            },
+        );
+        state.set_file_availability(A, SharedTimestamp(31), me(), h1, FileAvailability::Ready);
+        state.set_file_availability(A, SharedTimestamp(32), me(), h2, FileAvailability::Ready);
+        state.set_file_availability(A, SharedTimestamp(33), me(), h3, FileAvailability::Ready);
+        state.set_file_availability(
+            A,
+            SharedTimestamp(34),
+            me(),
+            standalone,
+            FileAvailability::Ready,
+        );
+
+        let ui_with_cache = |view: StateView, cached: &[Ed2kHash]| {
+            let mut ui = Ui::with_setup(me(), Settings::default(), vec![], false);
+            ui.apply_snapshot(UiSnapshot {
+                view: std::sync::Arc::new(view),
+                cache_hashes: cached.iter().copied().collect(),
+                ..Default::default()
+            });
+            ui.focus = Focus::Playlist;
+            ui.sync_focus_attr();
+            ui
+        };
+
+        // 1. Multiple cached episodes (h1 and h3 cached, h2 already in library):
+        //    archives h1 and h3 in order, skipping h2.
+        let mut ui = ui_with_cache(state.view(), &[h1, h3, standalone]);
+        assert_eq!(
+            ui.handle(key(Key::Char('A'))),
+            vec![
+                UserAction::Archive {
+                    file: h1,
+                    series_name: Some("Frieren".into()),
+                    filename: "Frieren - 01.mkv".into(),
+                },
+                UserAction::Archive {
+                    file: h3,
+                    series_name: Some("Frieren S2".into()),
+                    filename: "Frieren S2 - 01.mkv".into(),
+                },
+            ]
+        );
+
+        // Standalone file still archives its single file identically.
+        ui.handle(key(Key::Down));
+        assert_eq!(
+            ui.handle(key(Key::Char('A'))),
+            vec![UserAction::Archive {
+                file: standalone,
+                series_name: None,
+                filename: "movie.mkv".into(),
+            }]
+        );
+
+        // 2. Episode 0 is NOT cached (already in library), episode 1 IS cached:
+        //    `A` still activates and archives episode 1.
+        let mut ui = ui_with_cache(state.view(), &[h2]);
+        assert_eq!(
+            ui.handle(key(Key::Char('A'))),
+            vec![UserAction::Archive {
+                file: h2,
+                series_name: Some("Frieren".into()),
+                filename: "Frieren - 02.mkv".into(),
+            }]
+        );
+
+        // 3. Episode 0 is Missing and episode 1 is cached: `A` skips Missing and archives h2.
+        state.set_file_availability(A, SharedTimestamp(40), me(), h1, FileAvailability::Missing);
+        let mut ui = ui_with_cache(state.view(), &[h1, h2]);
+        assert_eq!(
+            ui.handle(key(Key::Char('A'))),
+            vec![UserAction::Archive {
+                file: h2,
+                series_name: Some("Frieren".into()),
+                filename: "Frieren - 02.mkv".into(),
+            }]
+        );
+
+        // 4. No cached episodes in the series entry -> declines with no actions.
+        let mut ui = ui_with_cache(state.view(), &[]);
+        assert!(ui.handle(key(Key::Char('A'))).is_empty());
+
+        // Standalone file not cached -> declines with no actions.
+        ui.handle(key(Key::Down));
+        assert!(ui.handle(key(Key::Char('A'))).is_empty());
     }
 }
