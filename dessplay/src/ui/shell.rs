@@ -99,10 +99,10 @@ pub enum UiInput {
         /// True when this file is done (row removed).
         finished: bool,
     },
-    /// A locally-initiated hash-add published this entry to the playlist, so
+    /// A locally-initiated add published this entry to the playlist, so
     /// the playlist cursor can follow it once it arrives in a snapshot (if
     /// the user hasn't manually moved the cursor in the meantime).
-    PlaylistAdded(dessplay_core::types::Ed2kHash),
+    PlaylistAdded(dessplay_core::types::PlaylistEntryId),
     /// A local-only system message for the chat log (e.g. an archive
     /// result). Not synced — it appears only in this client's chat.
     System {
@@ -600,7 +600,7 @@ where
                     total_bytes,
                     finished,
                 } => ui.set_hash_progress(filename, done_bytes, total_bytes, finished),
-                UiInput::PlaylistAdded(hash) => ui.on_playlist_added(hash),
+                UiInput::PlaylistAdded(id) => ui.on_playlist_added(id),
                 UiInput::System { timestamp, text } => ui.push_system(timestamp, text),
                 UiInput::ChatImage { url, result } => {
                     ui.set_chat_image(&url, result.map(|img| *img))

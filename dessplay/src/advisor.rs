@@ -335,9 +335,10 @@ impl Advisor {
         torrent_active: bool,
         transfer_link_down: bool,
     ) -> AdvisorContext {
-        let entry = view
+        let filename = view
             .now_playing
-            .and_then(|hash| view.playlist.iter().find(|entry| entry.hash == hash));
+            .and_then(|hash| view.filename_of(hash))
+            .map(str::to_owned);
         let metadata = view
             .now_playing
             .and_then(|hash| view.anidb_metadata.get(&hash))
@@ -345,7 +346,7 @@ impl Advisor {
         AdvisorContext {
             series_name: metadata.map(|m| m.series_name.clone()),
             episode: metadata.and_then(|m| m.episode_number.clone()),
-            filename: entry.map(|entry| entry.state.filename.clone()),
+            filename,
             subtitles: self.subtitles.iter().cloned().collect(),
             link,
             level,

@@ -189,9 +189,8 @@ impl Epoch {
     }
 }
 
-/// A playlist entry's replicated state. Stored under the file's
-/// [`Ed2kHash`] in the playlist map; the watched flag deliberately lives in
-/// a separate map (see docs/sync-state.md).
+/// A playlist entry's replicated state (v6–v15 standalone file shape).
+/// Retained for frozen snapshot migration (`CrdtStateV15` and earlier).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct PlaylistFileState {
     /// Dense ordering position. Rebalanced by the server at compaction.
@@ -209,6 +208,210 @@ pub struct PlaylistFileState {
     /// the wire or on disk reads back as `None` and gets backfilled.
     #[serde(with = "zero_is_none")]
     pub duration_millis: Option<NonZeroU64>,
+}
+
+/// Stable 128-bit identity for a series entry in the playlist (random on
+/// user creation, deterministic MD4 during one-time server migration).
+/// Decoupled from `ListEntryId` (a show added from Recent/All may have no
+/// List entry) and from `AniDbSeriesId` franchise roots (which shift when
+/// a lower-id prequel's relations land later).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct SeriesPlaylistId(pub u128);
+
+impl SeriesPlaylistId {
+    /// Construct from 16 caller-provided bytes.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_le_bytes(bytes))
+    }
+}
+
+impl fmt::Display for SeriesPlaylistId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// Key for an entry in [`CrdtState::playlist`](crate::state::CrdtState::playlist):
+/// either a standalone file (preserving per-hash uniqueness) or a series
+/// entry tracking a season/episode cursor and evening count.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub enum PlaylistEntryId {
+    /// A standalone file entry, keyed by its ed2k root hash.
+    File(Ed2kHash),
+    /// An AniDB-linked series entry, keyed by its stable 128-bit id.
+    Series(SeriesPlaylistId),
+}
+
+impl PlaylistEntryId {
+    /// The file hash, if this is a standalone [`File`](Self::File) entry.
+    pub fn as_file(self) -> Option<Ed2kHash> {
+        match self {
+            PlaylistEntryId::File(hash) => Some(hash),
+            PlaylistEntryId::Series(_) => None,
+        }
+    }
+
+    /// The series entry id, if this is a [`Series`](Self::Series) entry.
+    pub fn as_series(self) -> Option<SeriesPlaylistId> {
+        match self {
+            PlaylistEntryId::File(_) => None,
+            PlaylistEntryId::Series(id) => Some(id),
+        }
+    }
+}
+
+/// The payload specific to a playlist entry's variant.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub enum PlaylistEntryKind {
+    /// A standalone file entry.
+    File {
+        /// Original filename, for display and local matching.
+        filename: String,
+        /// File size in bytes (downloaders need it for chunk counts).
+        size_bytes: u64,
+        /// Duration if known at add time; canonical backfill store is
+        /// [`CrdtState::file_duration`](crate::state::CrdtState::file_duration).
+        #[serde(with = "zero_is_none")]
+        duration_millis: Option<NonZeroU64>,
+    },
+    /// An AniDB-linked series entry. Its fast-changing cursor and evening
+    /// count live in separate CRDT maps (`series_cursor`, `series_count`)
+    /// so user moves, `+/-` edits, and server EOF advances never clobber
+    /// each other via whole-struct LWW.
+    Series {
+        /// Fallback AniDB season id for display if the companion
+        /// `series_cursor` op has not landed yet.
+        anchor_series: AniDbSeriesId,
+    },
+}
+
+/// A playlist entry's replicated structural state. Stored under
+/// [`PlaylistEntryId`] in `CrdtState::playlist`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct PlaylistEntryState {
+    /// Dense ordering position. Rebalanced by the server at compaction.
+    pub position: Identifier<ActorId>,
+    /// Who added this entry.
+    pub added_by: UserId,
+    /// Standalone file vs series entry payload.
+    pub kind: PlaylistEntryKind,
+}
+
+/// Canonical AniDB episode identity `(category, number)` parsed via
+/// [`crate::episode_parse::parse_anidb_epno`]:
+/// `0` = Regular, `1` = Special (`S`), `2` = Credit (`C`),
+/// `3` = Trailer (`T`), `4` = Parody/Promo (`P`), `5` = Other.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct EpisodeKey {
+    /// Episode category (0=Regular, 1=Special, 2=Credit, 3=Trailer, 4=Parody, 5=Other).
+    pub category: u8,
+    /// Numeric episode number within the category.
+    pub number: u64,
+}
+
+impl EpisodeKey {
+    /// Regular episode category (`""` prefix).
+    pub const REGULAR: u8 = 0;
+    /// Special episode category (`"S"` prefix).
+    pub const SPECIAL: u8 = 1;
+
+    /// Construct a regular episode key.
+    pub const fn regular(number: u64) -> Self {
+        Self {
+            category: Self::REGULAR,
+            number,
+        }
+    }
+
+    /// Construct a special (`S`) episode key.
+    pub const fn special(number: u64) -> Self {
+        Self {
+            category: Self::SPECIAL,
+            number,
+        }
+    }
+
+    /// Parse an AniDB `episode_number` string ("03", "S1", "C1", ...).
+    pub fn from_anidb_epno(episode_number: Option<&str>) -> Option<Self> {
+        let (category, number) = crate::episode_parse::parse_anidb_epno(episode_number)?;
+        Some(Self { category, number })
+    }
+
+    /// Whether this is a regular episode.
+    pub const fn is_regular(self) -> bool {
+        self.category == Self::REGULAR
+    }
+
+    /// Whether this is a special (`S`) episode.
+    pub const fn is_special(self) -> bool {
+        self.category == Self::SPECIAL
+    }
+
+    /// Whether auto-advance walks through this category (regulars and `S`
+    /// specials only; credits/trailers/parodies/others are manual-only).
+    pub const fn is_auto_advanceable(self) -> bool {
+        self.category == Self::REGULAR || self.category == Self::SPECIAL
+    }
+
+    /// Short human-readable episode tag ("E03", "S1", "C1", ...).
+    pub fn short_label(self) -> String {
+        match self.category {
+            0 => format!("E{:02}", self.number),
+            1 => format!("S{}", self.number),
+            2 => format!("C{}", self.number),
+            3 => format!("T{}", self.number),
+            4 => format!("P{}", self.number),
+            _ => format!("#{}", self.number),
+        }
+    }
+}
+
+/// Where a playlist [`Series`](PlaylistEntryId::Series) entry currently points.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct SeriesCursor {
+    /// The AniDB season (anime id) of the head episode.
+    pub season: AniDbSeriesId,
+    /// Canonical episode identity within `season`. `None` only when parked
+    /// after a manually picked unnumbered/extra file or unnumbered selection.
+    pub episode: Option<EpisodeKey>,
+    /// Pinned head-episode file hash, preventing late-scanned duplicate
+    /// encodes from silently hijacking the active slot. `None` when parked
+    /// waiting for an unreleased/unindexed episode.
+    pub selected_file: Option<Ed2kHash>,
+    /// Filename of the last chosen/played file variant, retained even when
+    /// `selected_file` is `None` so newly arriving episodes still
+    /// Levenshtein-match the group's release group.
+    pub reference_filename: Option<String>,
+}
+
+/// Replicated now-playing identity: pairs the concrete [`Ed2kHash`] with
+/// the owning [`PlaylistEntryId`] so EOF transitions and UI highlighting
+/// stay unambiguous even if the same hash appears in a standalone file and
+/// a series window, or if `series_count` is dropped to 0 mid-episode.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct NowPlaying {
+    /// The playlist entry currently playing.
+    pub entry: PlaylistEntryId,
+    /// The concrete file currently playing.
+    pub file: Ed2kHash,
+}
+
+impl NowPlaying {
+    /// Shorthand for playing a standalone file entry.
+    pub const fn file(hash: Ed2kHash) -> Self {
+        Self {
+            entry: PlaylistEntryId::File(hash),
+            file: hash,
+        }
+    }
+
+    /// Shorthand for playing a concrete episode of a series entry.
+    pub const fn series(id: SeriesPlaylistId, hash: Ed2kHash) -> Self {
+        Self {
+            entry: PlaylistEntryId::Series(id),
+            file: hash,
+        }
+    }
 }
 
 /// Per-user, per-series watch preference: a user's commitment to a series.

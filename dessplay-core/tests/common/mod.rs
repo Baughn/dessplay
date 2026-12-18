@@ -72,6 +72,64 @@ pub fn arb_script_op() -> impl Strategy<Value = ScriptOp> {
             .prop_map(|(user, millis)| ScriptOp::SetPosition { user, millis }),
         (any::<u8>(), 0u32..4)
             .prop_map(|(file, millis)| ScriptOp::SetSavedPosition { file, millis }),
+        (
+            any::<u8>(),
+            any::<u8>(),
+            proptest::option::of(any::<u8>()),
+            any::<bool>(),
+        )
+            .prop_map(|(series_entry, anchor_series, after, after_is_series)| {
+                ScriptOp::AddSeries {
+                    series_entry,
+                    anchor_series,
+                    after,
+                    after_is_series,
+                }
+            },),
+        (
+            any::<u8>(),
+            proptest::option::of(any::<u8>()),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(series_entry, after, after_is_series)| ScriptOp::MoveSeries {
+                    series_entry,
+                    after,
+                    after_is_series,
+                }
+            ),
+        any::<u8>().prop_map(|series_entry| ScriptOp::RemoveSeries { series_entry }),
+        (any::<u8>(), any::<u8>()).prop_map(|(series_entry, file)| {
+            ScriptOp::SetNowPlayingSeries { series_entry, file }
+        }),
+        (
+            any::<u8>(),
+            any::<u8>(),
+            any::<u8>(),
+            any::<u8>(),
+            proptest::option::of(any::<u8>()),
+        )
+            .prop_map(
+                |(series_entry, season, ep_category, ep_num, selected_file)| {
+                    ScriptOp::SetSeriesCursor {
+                        series_entry,
+                        season,
+                        ep_category,
+                        ep_num,
+                        selected_file,
+                    }
+                },
+            ),
+        (any::<u8>(), any::<u8>()).prop_map(|(series_entry, count)| ScriptOp::SetSeriesCount {
+            series_entry,
+            count,
+        }),
+        (any::<u8>(), any::<u32>()).prop_map(|(file, duration_millis)| {
+            ScriptOp::SetFileDuration {
+                file,
+                duration_millis,
+            }
+        }),
     ]
 }
 

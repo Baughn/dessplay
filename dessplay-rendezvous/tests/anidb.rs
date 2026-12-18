@@ -309,7 +309,7 @@ async fn eof_advances_a_linked_list_entry() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;

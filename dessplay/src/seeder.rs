@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use dessplay_core::net::{PeerId, PeerInfo, PeerMessage, Presence};
+use dessplay_core::series_order::{self, CatalogEpisodeIndexCache, ResolvedPlaylistFile};
 use dessplay_core::state::StateView;
-use dessplay_core::types::{Ed2kHash, FileAvailability, UserId};
+use dessplay_core::types::{Ed2kHash, FileAvailability, PlaylistEntryId, UserId};
 use tokio::sync::mpsc;
 
 use crate::actors::file::{
@@ -40,6 +41,8 @@ pub struct SeederTransfer {
     /// seeder contributes its library to the group's catalog; dedup so
     /// each hash is requested once per session).
     lookups_requested: HashSet<Ed2kHash>,
+    /// Memoized season/episode catalog index for projecting series entries.
+    index_cache: CatalogEpisodeIndexCache,
 }
 
 impl SeederTransfer {
@@ -64,6 +67,7 @@ impl SeederTransfer {
             resolve_kicked: HashSet::new(),
             have: HashMap::new(),
             lookups_requested: HashSet::new(),
+            index_cache: CatalogEpisodeIndexCache::new(),
         };
         (transfer, file_outputs)
     }
@@ -71,32 +75,52 @@ impl SeederTransfer {
     /// React to a fresh playlist/peer view: resolve new entries, and
     /// (re)start downloads for everything still missing that a peer has.
     pub async fn on_state(&mut self, view: &StateView, peers: &[PeerInfo]) {
-        // Resolve each entry once, in playlist order, to learn whether we
-        // already hold it (media roots incl. the cache); the file actor
-        // caches the result.
-        for entry in &view.playlist {
+        let index = self.index_cache.get(view);
+        let mut resolved = series_order::resolve_playlist_files(view, index);
+        // Keep an actively playing file (even if its series was lowered to
+        // N=0 or its entry was removed mid-episode) servable and fetchable.
+        if let Some(np) = view.now_playing
+            && !resolved.iter().any(|r| r.hash == np)
+            && let Some(info) = view.file_info(np)
+        {
+            resolved.insert(
+                0,
+                ResolvedPlaylistFile {
+                    entry_id: view.now_playing_entry.unwrap_or(PlaylistEntryId::File(np)),
+                    hash: np,
+                    filename: info.filename,
+                    size_bytes: info.size_bytes,
+                    duration_millis: info.duration_millis,
+                    slot_index: 0,
+                },
+            );
+        }
+        // Resolve each projected entry once, in playlist order, to learn
+        // whether we already hold it (media roots incl. the cache); the file
+        // actor caches the result.
+        for entry in &resolved {
             let file = entry.hash;
             if self.resolve_kicked.insert(file) {
                 let _ = self
                     .file
                     .send(FileCommand::Resolve {
                         file,
-                        filename: entry.state.filename.clone(),
+                        filename: entry.filename.clone(),
                     })
                     .await;
             }
         }
-        // The want-set is every playlist entry, in [`download_order`]
+        // The want-set is every projected tonight entry, in [`download_order`]
         // (unwatched first, anchored at now-playing): under bandwidth
         // saturation the seeder must finish the next episode the group
         // needs before its watched back-catalog. The same ranking is the
         // chunk scheduler's cross-file fill order (shared per-source
         // budget). Declarative and re-sent every plan: an entry removed
-        // from the playlist cancels its download, and a refresh with a
-        // smaller (even empty) source set drops departed peers — the
-        // 2026-10-14 hot loop was a departed sole source kept because an
-        // empty refresh was skipped.
-        let wanted = download_order(view)
+        // from the playlist (or dropped when N decreases) cancels its
+        // download, and a refresh with a smaller (even empty) source set
+        // drops departed peers — the 2026-10-14 hot loop was a departed
+        // sole source kept because an empty refresh was skipped.
+        let wanted = download_order(&resolved, view)
             .into_iter()
             .map(|entry| {
                 let file = entry.hash;
@@ -104,7 +128,7 @@ impl SeederTransfer {
                 // torrent path (a torrentable file makes the seeder
                 // redundant — design.md, BitTorrent Downloads).
                 let fetch = (self.have.get(&file) == Some(&false)).then(|| DownloadFetch {
-                    size_bytes: entry.state.size_bytes,
+                    size_bytes: entry.size_bytes,
                     sources: self.sources(view, peers, file),
                     play_chunk: 0,
                 });
@@ -263,9 +287,15 @@ impl SeederTransfer {
 /// The *stable* sort on the group watched flag (`false` < `true`) keeps
 /// the anchored order within each group; with nothing playing it
 /// degrades to plain playlist order.
-fn download_order(view: &StateView) -> Vec<&dessplay_core::playlist::PlaylistEntry> {
-    let mut ordered =
-        dessplay_core::derive::anchored_download_order(&view.playlist, view.now_playing);
+fn download_order<'a>(
+    resolved: &'a [ResolvedPlaylistFile],
+    view: &StateView,
+) -> Vec<&'a ResolvedPlaylistFile> {
+    let mut ordered = dessplay_core::derive::anchored_download_order_for_entry(
+        resolved,
+        view.now_playing_entry,
+        view.now_playing,
+    );
     ordered.sort_by_key(|entry| view.watched.get(&entry.hash).copied().unwrap_or(false));
     ordered
 }
@@ -374,13 +404,17 @@ mod tests {
         let view = state.view();
 
         // Sanity: the raw playlist is watched-history-first (1,2,3,4).
-        let raw: Vec<u8> = view.playlist.iter().map(|e| e.hash.0[0]).collect();
+        let resolved = series_order::resolve_playlist_files_uncached(&view);
+        let raw: Vec<u8> = resolved.iter().map(|e| e.hash.0[0]).collect();
         assert_eq!(raw, vec![1, 2, 3, 4]);
 
         // download_order: unwatched (2,4) first, then watched (1,3), each
         // preserving playlist order (no now-playing → anchored order
         // degrades to playlist order).
-        let order: Vec<u8> = download_order(&view).iter().map(|e| e.hash.0[0]).collect();
+        let order: Vec<u8> = download_order(&resolved, &view)
+            .iter()
+            .map(|e| e.hash.0[0])
+            .collect();
         assert_eq!(order, vec![2, 4, 1, 3]);
     }
 
@@ -410,18 +444,27 @@ mod tests {
         }
         state.set_watched(A, SharedTimestamp(10), hash(1), true);
         state.set_watched(A, SharedTimestamp(11), hash(2), true);
-        state.set_now_playing(A, SharedTimestamp(12), Some(hash(3)));
+        use dessplay_core::types::NowPlaying;
+        state.set_now_playing(A, SharedTimestamp(12), Some(NowPlaying::file(hash(3))));
         let view = state.view();
-        let order: Vec<u8> = download_order(&view).iter().map(|e| e.hash.0[0]).collect();
+        let resolved = series_order::resolve_playlist_files_uncached(&view);
+        let order: Vec<u8> = download_order(&resolved, &view)
+            .iter()
+            .map(|e| e.hash.0[0])
+            .collect();
         // Unwatched anchored [3,4,5], then watched behind-anchor
         // nearest-first [2,1].
         assert_eq!(order, vec![3, 4, 5, 2, 1]);
 
         // Now-playing advances into the middle: the unwatched group
         // re-anchors ([4,5,3]); the watched tail is unchanged.
-        state.set_now_playing(A, SharedTimestamp(13), Some(hash(4)));
+        state.set_now_playing(A, SharedTimestamp(13), Some(NowPlaying::file(hash(4))));
         let view = state.view();
-        let order: Vec<u8> = download_order(&view).iter().map(|e| e.hash.0[0]).collect();
+        let resolved = series_order::resolve_playlist_files_uncached(&view);
+        let order: Vec<u8> = download_order(&resolved, &view)
+            .iter()
+            .map(|e| e.hash.0[0])
+            .collect();
         assert_eq!(order, vec![4, 5, 3, 2, 1]);
     }
 }

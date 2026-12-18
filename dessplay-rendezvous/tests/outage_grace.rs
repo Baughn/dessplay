@@ -34,7 +34,7 @@ async fn playing(harness: &Harness, names: &[&str]) -> Vec<dessplay::client::Cli
     mutate(
         first,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;
@@ -348,9 +348,9 @@ async fn pause_seek_and_file_changes_are_refused_inside_the_window() {
             authority: user_seek_authority("baughn", 7),
         },
         Mutation::SetNowPlaying {
-            file: Some(hash(2)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(2))),
         },
-        Mutation::SetNowPlaying { file: None },
+        Mutation::SetNowPlaying { now_playing: None },
     ] {
         mutate(baughn, mutation).await;
     }
@@ -358,7 +358,7 @@ async fn pause_seek_and_file_changes_are_refused_inside_the_window() {
     mutate(
         baughn,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;
@@ -523,7 +523,7 @@ async fn dropped_player_pauses_after_grace(seed: u64, played_for: Duration, pres
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -667,7 +667,7 @@ async fn rejoin_follows_the_laggard(skew: i64) {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -771,5 +771,118 @@ async fn rejoin_follows_the_laggard(skew: i64) {
     assert!(
         anchored_at.abs_diff(behind_at) < 3_000,
         "skew {skew}: anchored on {user} at {anchored_at}, not near {behind}'s {behind_at}"
+    );
+}
+
+/// During an outage grace window, retargeting the *currently-playing*
+/// series (`SetSeriesCursor`) is refused so cursor and `now_playing`
+/// cannot desync, while retargeting a non-playing series is allowed.
+#[tokio::test(start_paused = true)]
+async fn outage_grace_refuses_retargeting_playing_series_only() {
+    use dessplay_core::types::{
+        EpisodeKey, NowPlaying, PlaylistEntryId, SeriesCursor, SeriesPlaylistId,
+    };
+
+    let harness = Harness::new(0x6ACE);
+    let kim = harness.client("kim", 1);
+    let baughn = harness.client("baughn", 2);
+    let s1 = SeriesPlaylistId(1);
+    let s2 = SeriesPlaylistId(2);
+    mutate(
+        &kim,
+        Mutation::AddSeriesAfter {
+            anchor: None,
+            id: s1,
+            cursor: SeriesCursor {
+                season: AniDbSeriesId(10),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(hash(1)),
+                reference_filename: None,
+            },
+            count: 1,
+        },
+    )
+    .await;
+    mutate(
+        &kim,
+        Mutation::AddSeriesAfter {
+            anchor: Some(PlaylistEntryId::Series(s1)),
+            id: s2,
+            cursor: SeriesCursor {
+                season: AniDbSeriesId(20),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(hash(2)),
+                reference_filename: None,
+            },
+            count: 1,
+        },
+    )
+    .await;
+    mutate(
+        &kim,
+        Mutation::SetNowPlaying {
+            now_playing: Some(NowPlaying::series(s1, hash(1))),
+        },
+    )
+    .await;
+    mutate(
+        &kim,
+        Mutation::SetPlaybackIntent {
+            intent: PlaybackIntent::Playing,
+        },
+    )
+    .await;
+    eventually(&[&kim, &baughn], Duration::from_secs(30), |snaps| {
+        snaps
+            .iter()
+            .all(|s| s.playing() && s.view.playlist.len() == 2)
+    })
+    .await;
+
+    // Isolate kim -> outage grace opens.
+    harness.isolate("kim");
+    eventually(&[&baughn], Duration::from_secs(30), |snaps| {
+        snaps[0]
+            .peer("kim")
+            .is_some_and(|p| p.grace_until.is_some())
+    })
+    .await;
+
+    // Retargeting playing series s1 must be refused; retargeting s2 succeeds.
+    mutate(
+        &baughn,
+        Mutation::SetSeriesCursor {
+            id: s1,
+            cursor: SeriesCursor {
+                season: AniDbSeriesId(10),
+                episode: Some(EpisodeKey::regular(5)),
+                selected_file: Some(hash(5)),
+                reference_filename: None,
+            },
+        },
+    )
+    .await;
+    mutate(
+        &baughn,
+        Mutation::SetSeriesCursor {
+            id: s2,
+            cursor: SeriesCursor {
+                season: AniDbSeriesId(20),
+                episode: Some(EpisodeKey::regular(3)),
+                selected_file: Some(hash(3)),
+                reference_filename: None,
+            },
+        },
+    )
+    .await;
+
+    let snap = eventually(&[&baughn], Duration::from_secs(10), |snaps| {
+        snaps[0].view.series_cursor_of(s2).and_then(|c| c.episode) == Some(EpisodeKey::regular(3))
+    })
+    .await;
+    assert_eq!(
+        snap[0].view.series_cursor_of(s1).and_then(|c| c.episode),
+        Some(EpisodeKey::regular(1)),
+        "playing series cursor must not change during outage grace"
     );
 }

@@ -70,12 +70,27 @@
     <scroll id="playlist-frame" title="title"><repeat id="playlist-items" bind="rows" virtual="true"><use template="playlist-row"/></repeat></scroll>
   </template>
   <template name="playlist-row">
-    <row id="playlist-row">
-      <text class="playlist-marker" bind="marker" />
-      <text class="playlist-title" bind="title" />
+    <column id="playlist-row">
+      <row class="playlist-main">
+        <text class="playlist-marker" bind="marker" />
+        <text class="playlist-title" bind="title" />
+        <text class="playlist-count" bind="count" if="series" />
+        <text class="playlist-download" bind="download" if="show-download" />
+        <text class="playlist-temporary" bind="temporary" if="show-temporary" />
+        <text class="playlist-watch" bind="watch" if="entry" />
+      </row>
+      <repeat bind="episodes" if="expanded">
+        <use template="playlist-episode-row" />
+      </repeat>
+    </column>
+  </template>
+  <template name="playlist-episode-row">
+    <row class="playlist-episode">
+      <text class="playlist-episode-marker" bind="marker" />
+      <text class="playlist-episode-number" bind="episode" if="has-episode" />
+      <text class="playlist-episode-title" bind="title" />
       <text class="playlist-download" bind="download" if="show-download" />
       <text class="playlist-temporary" bind="temporary" if="show-temporary" />
-      <text class="playlist-watch" bind="watch" if="entry" />
     </row>
   </template>
   <template name="users">

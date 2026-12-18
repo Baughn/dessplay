@@ -431,8 +431,21 @@ impl Default for TemplateSchema {
             (
                 "playlist-row",
                 &[][..],
-                &["marker", "title", "download", "temporary", "watch"][..],
-                &["entry", "show-download", "show-temporary"][..],
+                &["marker", "title", "count", "download", "temporary", "watch"][..],
+                &[
+                    "entry",
+                    "series",
+                    "expanded",
+                    "empty-series",
+                    "show-download",
+                    "show-temporary",
+                ][..],
+            ),
+            (
+                "playlist-episode-row",
+                &[][..],
+                &["marker", "episode", "title", "download", "temporary"][..],
+                &["has-episode", "show-download", "show-temporary"][..],
             ),
             (
                 "user-row",
@@ -592,6 +605,10 @@ impl Default for TemplateSchema {
                 .or_default()
                 .insert("rows".into(), BindingType::List(item));
         }
+        templates
+            .entry("playlist-row".into())
+            .or_default()
+            .insert("episodes".into(), BindingType::List("playlist-episode-row"));
         Self { templates }
     }
 }

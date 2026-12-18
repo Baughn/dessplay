@@ -249,7 +249,11 @@ fn houseguest_json(guest: &Houseguest) -> Result<Value, serde_json::Error> {
 fn state_json(view: &StateView, sel: &Selection) -> Result<Value, serde_json::Error> {
     let mut m = Map::new();
     if sel.wants("playlist") {
-        let entries: Vec<Value> = view.playlist.iter().map(playlist_entry_json).collect();
+        let entries: Vec<Value> = view
+            .playlist
+            .iter()
+            .map(|entry| playlist_entry_json(entry, view))
+            .collect();
         m.insert("playlist".into(), Value::Array(entries));
     }
     if sel.wants("watched") {
@@ -364,14 +368,36 @@ fn state_json(view: &StateView, sel: &Selection) -> Result<Value, serde_json::Er
     Ok(Value::Object(m))
 }
 
-fn playlist_entry_json(entry: &PlaylistEntry) -> Value {
-    json!({
-        "hash": entry.hash.to_string(),
-        "filename": entry.state.filename,
-        "added_by": entry.state.added_by.0,
-        "size_bytes": entry.state.size_bytes,
-        "duration_millis": entry.state.duration_millis,
-    })
+fn playlist_entry_json(entry: &PlaylistEntry, view: &StateView) -> Value {
+    match (entry.id, &entry.state.kind) {
+        (
+            dessplay_core::types::PlaylistEntryId::File(hash),
+            dessplay_core::types::PlaylistEntryKind::File {
+                filename,
+                size_bytes,
+                ..
+            },
+        ) => json!({
+            "kind": "file",
+            "hash": hash.to_string(),
+            "filename": filename,
+            "added_by": entry.state.added_by.0,
+            "size_bytes": size_bytes,
+            "duration_millis": view.duration_of(hash),
+        }),
+        (
+            dessplay_core::types::PlaylistEntryId::Series(id),
+            dessplay_core::types::PlaylistEntryKind::Series { anchor_series },
+        ) => json!({
+            "kind": "series",
+            "id": id.0.to_string(),
+            "anchor_series": anchor_series.0,
+            "added_by": entry.state.added_by.0,
+            "count": view.series_count_of(id),
+            "cursor": view.series_cursor_of(id),
+        }),
+        _ => json!({ "added_by": entry.state.added_by.0 }),
+    }
 }
 
 fn file_hash_info_json(info: &FileHashInfo) -> Value {

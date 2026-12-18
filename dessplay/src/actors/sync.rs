@@ -28,9 +28,9 @@ use dessplay_core::net::{PeerInfo, ServerControl};
 use dessplay_core::playlist::NewPlaylistEntry;
 use dessplay_core::types::{
     ActorId, AniDbMetadata, AniDbSeriesId, Ed2kHash, Epoch, FileAvailability, FileCatalogEntry,
-    FileHashInfo, ListEntryId, ManualState, MarqueeMessage, NextEpState, PlaybackIntent,
-    PlaybackPosition, SeekAuthority, SeriesListEntry, SeriesRelations, SeriesWatchState,
-    SharedTimestamp, UserId,
+    FileHashInfo, ListEntryId, ManualState, MarqueeMessage, NextEpState, NowPlaying,
+    PlaybackIntent, PlaybackPosition, PlaylistEntryId, SeekAuthority, SeriesCursor,
+    SeriesListEntry, SeriesPlaylistId, SeriesRelations, SeriesWatchState, SharedTimestamp, UserId,
 };
 use dessplay_core::{ChatMessage, CrdtOp, CrdtState, StateSnapshot, StateView};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -42,29 +42,43 @@ use crate::sync_storage::SyncStorage;
 /// actor supplies identity (actor, user) and timestamps.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mutation {
-    /// Add a file after `anchor` (`None` = front).
+    /// Add a standalone file after `anchor` (`None` = front). Also
+    /// writes `FileDuration` if `new.duration_millis` is known.
     AddPlaylistAfter {
         /// Anchor entry, if any.
-        anchor: Option<Ed2kHash>,
+        anchor: Option<PlaylistEntryId>,
         /// The new entry.
         new: NewPlaylistEntry,
     },
-    /// Append a file at the end of the playlist.
+    /// Append a standalone file at the end of the playlist. Also writes
+    /// `FileDuration` if `new.duration_millis` is known.
     PushPlaylist {
         /// The new entry.
         new: NewPlaylistEntry,
     },
-    /// Move an entry after `anchor` (`None` = front).
+    /// Add a series entry after `anchor` (`None` = front), writing its
+    /// cursor, count, and structural playlist row in FIFO order.
+    AddSeriesAfter {
+        /// Anchor entry, if any.
+        anchor: Option<PlaylistEntryId>,
+        /// Fresh series playlist entry id.
+        id: SeriesPlaylistId,
+        /// Initial season / episode / pinned file cursor.
+        cursor: SeriesCursor,
+        /// Number of consecutive episodes queued for tonight (`>= 0`).
+        count: u16,
+    },
+    /// Move an entry (file or series) after `anchor` (`None` = front).
     MovePlaylistAfter {
         /// The entry to move.
-        hash: Ed2kHash,
+        id: PlaylistEntryId,
         /// Anchor entry, if any.
-        anchor: Option<Ed2kHash>,
+        anchor: Option<PlaylistEntryId>,
     },
-    /// Tombstone an entry.
+    /// Tombstone an entry (file or series).
     RemovePlaylist {
         /// The entry to remove.
-        hash: Ed2kHash,
+        id: PlaylistEntryId,
     },
     /// Set a watched flag (server-side use).
     SetWatched {
@@ -73,10 +87,24 @@ pub enum Mutation {
         /// The flag.
         watched: bool,
     },
-    /// Set now-playing.
+    /// Set now-playing (owning playlist entry + concrete file hash).
     SetNowPlaying {
-        /// The file, or `None` to clear.
-        file: Option<Ed2kHash>,
+        /// The now-playing pair, or `None` to clear.
+        now_playing: Option<NowPlaying>,
+    },
+    /// Update a series entry's season / episode / variant cursor.
+    SetSeriesCursor {
+        /// The series playlist entry.
+        id: SeriesPlaylistId,
+        /// The new cursor.
+        cursor: SeriesCursor,
+    },
+    /// Update a series entry's queued episode count `N` (`>= 0`).
+    SetSeriesCount {
+        /// The series playlist entry.
+        id: SeriesPlaylistId,
+        /// The new count.
+        count: u16,
     },
     /// Take or assign seek authority.
     SetSeekAuthority {
@@ -188,10 +216,9 @@ pub enum Mutation {
         /// a now-playing transition).
         file: Ed2kHash,
     },
-    /// Backfill a playlist entry's duration (probed by the player when
-    /// the adder didn't provide one).
-    SetPlaylistDuration {
-        /// The entry.
+    /// Backfill a file's duration (probed by the player when unknown).
+    SetFileDuration {
+        /// The file.
         hash: Ed2kHash,
         /// Probed duration, milliseconds.
         duration_millis: NonZeroU64,
@@ -219,10 +246,13 @@ impl Mutation {
         match self {
             Mutation::AddPlaylistAfter { .. } => "AddPlaylistAfter",
             Mutation::PushPlaylist { .. } => "PushPlaylist",
+            Mutation::AddSeriesAfter { .. } => "AddSeriesAfter",
             Mutation::MovePlaylistAfter { .. } => "MovePlaylistAfter",
             Mutation::RemovePlaylist { .. } => "RemovePlaylist",
             Mutation::SetWatched { .. } => "SetWatched",
             Mutation::SetNowPlaying { .. } => "SetNowPlaying",
+            Mutation::SetSeriesCursor { .. } => "SetSeriesCursor",
+            Mutation::SetSeriesCount { .. } => "SetSeriesCount",
             Mutation::SetSeekAuthority { .. } => "SetSeekAuthority",
             Mutation::SetUserSeek { .. } => "SetUserSeek",
             Mutation::SetPlaybackIntent { .. } => "SetPlaybackIntent",
@@ -238,7 +268,7 @@ impl Mutation {
             Mutation::Chat { .. } => "Chat",
             Mutation::LocalReport { .. } => "LocalReport",
             Mutation::SetPlaybackPosition { .. } => "SetPlaybackPosition",
-            Mutation::SetPlaylistDuration { .. } => "SetPlaylistDuration",
+            Mutation::SetFileDuration { .. } => "SetFileDuration",
             Mutation::AcknowledgeAbsent { .. } => "AcknowledgeAbsent",
             Mutation::SetMarquee { .. } => "SetMarquee",
         }
@@ -341,7 +371,7 @@ pub enum GraceRefusal {
 /// now-playing file is not a change. Every local write passes through
 /// here (the sync actor's write path), so no UI, IRC or player path can
 /// bypass the lock.
-pub fn grace_refusal(mutation: &Mutation, now_playing: Option<Ed2kHash>) -> Option<GraceRefusal> {
+pub fn grace_refusal(mutation: &Mutation, now_playing: Option<NowPlaying>) -> Option<GraceRefusal> {
     match mutation {
         Mutation::SetPlaybackIntent {
             intent: PlaybackIntent::Paused,
@@ -353,7 +383,14 @@ pub fn grace_refusal(mutation: &Mutation, now_playing: Option<Ed2kHash>) -> Opti
         Mutation::SetUserSeek { .. } | Mutation::SetSeekAuthority { .. } => {
             Some(GraceRefusal::Seek)
         }
-        Mutation::SetNowPlaying { file } if *file != now_playing => Some(GraceRefusal::FileChange),
+        Mutation::SetNowPlaying { now_playing: next } if *next != now_playing => {
+            Some(GraceRefusal::FileChange)
+        }
+        Mutation::SetSeriesCursor { id, .. }
+            if now_playing.is_some_and(|np| np.entry == PlaylistEntryId::Series(*id)) =>
+        {
+            Some(GraceRefusal::FileChange)
+        }
         _ => None,
     }
 }
@@ -736,34 +773,89 @@ impl SyncActor {
             tracing::debug!(mutation = mutation.name(), ts = ts.0, "local mutation");
         }
 
-        let op = match mutation {
+        let ops: Vec<CrdtOp> = match mutation {
             Mutation::AddPlaylistAfter { anchor, new } => {
-                self.state
-                    .add_playlist_entry_after(actor, ts, anchor.as_ref(), new)
+                let dur = new.duration_millis.map(|d| (new.hash, d));
+                let mut ops =
+                    vec![
+                        self.state
+                            .add_playlist_entry_after(actor, ts, anchor.as_ref(), new),
+                    ];
+                if let Some((hash, duration_millis)) = dur {
+                    let dur_ts = self.stamp();
+                    ops.push(
+                        self.state
+                            .set_file_duration(actor, dur_ts, hash, duration_millis),
+                    );
+                }
+                ops
             }
-            Mutation::PushPlaylist { new } => self.state.push_playlist_entry(actor, ts, new),
-            Mutation::MovePlaylistAfter { hash, anchor } => {
+            Mutation::PushPlaylist { new } => {
+                let dur = new.duration_millis.map(|d| (new.hash, d));
+                let mut ops = vec![self.state.push_playlist_entry(actor, ts, new)];
+                if let Some((hash, duration_millis)) = dur {
+                    let dur_ts = self.stamp();
+                    ops.push(
+                        self.state
+                            .set_file_duration(actor, dur_ts, hash, duration_millis),
+                    );
+                }
+                ops
+            }
+            Mutation::AddSeriesAfter {
+                anchor,
+                id,
+                cursor,
+                count,
+            } => {
+                let ts2 = self.stamp();
+                let ts3 = self.stamp();
+                let mut stamps = [ts, ts2, ts3].into_iter();
+                self.state
+                    .add_series_after(
+                        actor,
+                        || stamps.next().unwrap_or(ts3),
+                        anchor.as_ref(),
+                        id,
+                        user,
+                        cursor,
+                        count,
+                    )
+                    .into_iter()
+                    .collect()
+            }
+            Mutation::MovePlaylistAfter { id, anchor } => {
                 match self
                     .state
-                    .move_playlist_entry_after(actor, ts, hash, anchor.as_ref())
+                    .move_playlist_entry_after(actor, ts, id, anchor.as_ref())
                 {
-                    Some(op) => op,
+                    Some(op) => vec![op],
                     None => return, // entry vanished; nothing to do
                 }
             }
-            Mutation::RemovePlaylist { hash } => self.state.remove_playlist_entry(actor, ts, hash),
-            Mutation::SetWatched { hash, watched } => {
-                self.state.set_watched(actor, ts, hash, watched)
+            Mutation::RemovePlaylist { id } => {
+                vec![self.state.remove_playlist_entry(actor, ts, id)]
             }
-            Mutation::SetNowPlaying { file } => self.state.set_now_playing(actor, ts, file),
+            Mutation::SetWatched { hash, watched } => {
+                vec![self.state.set_watched(actor, ts, hash, watched)]
+            }
+            Mutation::SetNowPlaying { now_playing } => {
+                vec![self.state.set_now_playing(actor, ts, now_playing)]
+            }
+            Mutation::SetSeriesCursor { id, cursor } => {
+                vec![self.state.set_series_cursor(actor, ts, id, cursor)]
+            }
+            Mutation::SetSeriesCount { id, count } => {
+                vec![self.state.set_series_count(actor, ts, id, count)]
+            }
             Mutation::SetSeekAuthority { authority } => {
-                self.state.set_seek_authority(actor, ts, authority)
+                vec![self.state.set_seek_authority(actor, ts, authority)]
             }
             Mutation::SetUserSeek {
                 file,
                 from_millis,
                 to_millis,
-            } => self.state.set_seek_authority(
+            } => vec![self.state.set_seek_authority(
                 actor,
                 ts,
                 SeekAuthority::User(dessplay_core::types::UserSeek {
@@ -773,36 +865,43 @@ impl SyncActor {
                     from_millis,
                     to_millis,
                 }),
-            ),
+            )],
             Mutation::SetPlaybackIntent { intent } => {
-                self.state.set_playback_intent(actor, ts, intent)
+                vec![self.state.set_playback_intent(actor, ts, intent)]
             }
             Mutation::SetSeriesPreference {
                 user,
                 entry,
                 pref,
                 set_by,
-            } => self
-                .state
-                .set_series_preference(actor, ts, user, entry, pref, set_by),
+            } => vec![
+                self.state
+                    .set_series_preference(actor, ts, user, entry, pref, set_by),
+            ],
             Mutation::SetManualOverride { user, state } => {
-                self.state.set_manual_override(actor, ts, user, state)
+                vec![self.state.set_manual_override(actor, ts, user, state)]
             }
-            Mutation::SetFileAvailability { file, availability } => self
-                .state
-                .set_file_availability(actor, ts, user, file, availability),
+            Mutation::SetFileAvailability { file, availability } => vec![
+                self.state
+                    .set_file_availability(actor, ts, user, file, availability),
+            ],
             Mutation::SetAniDbMetadata { hash, metadata } => {
-                self.state.set_anidb_metadata(actor, ts, hash, metadata)
+                vec![self.state.set_anidb_metadata(actor, ts, hash, metadata)]
             }
-            Mutation::SetSeriesRelations { series, relations } => self
-                .state
-                .set_series_relations(actor, ts, series, relations),
+            Mutation::SetSeriesRelations { series, relations } => vec![
+                self.state
+                    .set_series_relations(actor, ts, series, relations),
+            ],
             Mutation::SetFileCatalog { hash, entry } => {
-                self.state.set_file_catalog(actor, ts, hash, entry)
+                vec![self.state.set_file_catalog(actor, ts, hash, entry)]
             }
-            Mutation::PutListEntry { id, entry } => self.state.put_list_entry(actor, ts, id, entry),
-            Mutation::SetNextEp { id, next_ep } => self.state.set_next_ep(actor, ts, id, next_ep),
-            Mutation::RequestLookup { info } => self.state.request_lookup(info),
+            Mutation::PutListEntry { id, entry } => {
+                vec![self.state.put_list_entry(actor, ts, id, entry)]
+            }
+            Mutation::SetNextEp { id, next_ep } => {
+                vec![self.state.set_next_ep(actor, ts, id, next_ep)]
+            }
+            Mutation::RequestLookup { info } => vec![self.state.request_lookup(info)],
             Mutation::LocalReport { text, timestamp } => {
                 let message = ChatMessage {
                     timestamp,
@@ -818,17 +917,17 @@ impl SyncActor {
                     return;
                 }
                 self.observe(Some(timestamp));
-                self.state.append_chat(message)
+                vec![self.state.append_chat(message)]
             }
-            Mutation::Chat { text } => self.state.append_chat(ChatMessage {
+            Mutation::Chat { text } => vec![self.state.append_chat(ChatMessage {
                 timestamp: ts,
                 sender: user,
                 text,
-            }),
+            })],
             Mutation::SetPlaybackPosition {
                 position_millis,
                 file,
-            } => self.state.set_playback_position(
+            } => vec![self.state.set_playback_position(
                 actor,
                 ts,
                 user,
@@ -837,55 +936,45 @@ impl SyncActor {
                     timestamp: ts,
                     file,
                 },
-            ),
-            Mutation::SetPlaylistDuration {
+            )],
+            Mutation::SetFileDuration {
                 hash,
                 duration_millis,
-            } => {
-                // Whole-entry LWW rewrite: read the winning state, fill
-                // in the duration. (A concurrent move loses its position
-                // to this write — rare and self-healing, the next move
-                // rewrites again.)
-                let Some(entry) = self
-                    .state
-                    .view()
-                    .playlist
-                    .into_iter()
-                    .find(|entry| entry.hash == hash)
-                else {
-                    return; // entry vanished; nothing to backfill
-                };
-                let mut updated = entry.state;
-                updated.duration_millis = Some(duration_millis);
-                self.state.set_playlist_entry(actor, ts, hash, updated)
+            } => vec![
+                self.state
+                    .set_file_duration(actor, ts, hash, duration_millis),
+            ],
+            Mutation::AcknowledgeAbsent { file, user } => {
+                vec![self.state.acknowledge_absent(file, user)]
             }
-            Mutation::AcknowledgeAbsent { file, user } => self.state.acknowledge_absent(file, user),
-            Mutation::SetMarquee { message } => self.state.set_marquee(actor, ts, message),
+            Mutation::SetMarquee { message } => vec![self.state.set_marquee(actor, ts, message)],
         };
 
-        if self.link == Link::Synced {
-            let msg = Box::new(ServerControl::StateOp {
-                epoch: self.epoch(),
-                op,
-            });
-            if is_position {
-                let now = tokio::time::Instant::now();
-                let due_reliable = self
-                    .last_reliable_position
-                    .is_none_or(|last| now.duration_since(last) >= POSITION_RELIABLE_INTERVAL);
-                if due_reliable {
-                    self.last_reliable_position = Some(now);
-                    self.send_out(NetworkCommand::SendEager(msg)).await;
+        for op in ops {
+            if self.link == Link::Synced {
+                let msg = Box::new(ServerControl::StateOp {
+                    epoch: self.epoch(),
+                    op,
+                });
+                if is_position {
+                    let now = tokio::time::Instant::now();
+                    let due_reliable = self
+                        .last_reliable_position
+                        .is_none_or(|last| now.duration_since(last) >= POSITION_RELIABLE_INTERVAL);
+                    if due_reliable {
+                        self.last_reliable_position = Some(now);
+                        self.send_out(NetworkCommand::SendEager(msg)).await;
+                    } else {
+                        self.send_out(NetworkCommand::SendDatagramOnly(msg)).await;
+                    }
                 } else {
-                    self.send_out(NetworkCommand::SendDatagramOnly(msg)).await;
+                    self.send_out(NetworkCommand::SendEager(msg)).await;
                 }
+            } else if is_position {
+                self.offline_position = Some(op);
             } else {
-                self.send_out(NetworkCommand::SendEager(msg)).await;
+                self.offline_buffer.push(op);
             }
-        } else if is_position {
-            self.offline_position = Some(op);
-        } else {
-            self.offline_buffer.push(op);
         }
 
         self.changed();
@@ -1202,7 +1291,7 @@ mod tests {
             .unwrap();
         rig.commands
             .send(SyncCommand::Mutate(Box::new(Mutation::SetNowPlaying {
-                file: Some(hash(1)),
+                now_playing: Some(NowPlaying::file(hash(1))),
             })))
             .await
             .unwrap();
@@ -1214,7 +1303,7 @@ mod tests {
             .unwrap();
         rig.commands
             .send(SyncCommand::Mutate(Box::new(Mutation::SetNowPlaying {
-                file: Some(hash(2)),
+                now_playing: Some(NowPlaying::file(hash(2))),
             })))
             .await
             .unwrap();
@@ -1234,7 +1323,11 @@ mod tests {
 
         // A remote write stamped way in our future.
         let mut origin = CrdtState::new();
-        let op = origin.set_now_playing(ActorId::SERVER, SharedTimestamp(5_000_000), Some(hash(1)));
+        let op = origin.set_now_playing(
+            ActorId::SERVER,
+            SharedTimestamp(5_000_000),
+            Some(NowPlaying::file(hash(1))),
+        );
         rig.commands
             .send(SyncCommand::Server {
                 msg: Box::new(ServerControl::StateOp {
@@ -1250,7 +1343,7 @@ mod tests {
         // 1_000_000.
         rig.commands
             .send(SyncCommand::Mutate(Box::new(Mutation::SetNowPlaying {
-                file: Some(hash(2)),
+                now_playing: Some(NowPlaying::file(hash(2))),
             })))
             .await
             .unwrap();
@@ -1537,7 +1630,11 @@ mod tests {
     async fn snapshot_adoption_updates_epoch() {
         let rig = rig();
         let mut fresh = CrdtState::new();
-        fresh.set_now_playing(ActorId::SERVER, SharedTimestamp(5), Some(hash(7)));
+        fresh.set_now_playing(
+            ActorId::SERVER,
+            SharedTimestamp(5),
+            Some(NowPlaying::file(hash(7))),
+        );
         rig.commands
             .send(SyncCommand::Server {
                 msg: Box::new(ServerControl::StateSnapshot(StateSnapshot {
@@ -1585,7 +1682,11 @@ mod tests {
         // early-returns on Down, so this only seeds self.state — the gates
         // stay closed and nothing is pushed.
         let mut prev = CrdtState::new();
-        prev.set_now_playing(ActorId::SERVER, SharedTimestamp(1), Some(hash(1)));
+        prev.set_now_playing(
+            ActorId::SERVER,
+            SharedTimestamp(1),
+            Some(NowPlaying::file(hash(1))),
+        );
         rig.commands
             .send(SyncCommand::Server {
                 msg: Box::new(ServerControl::StateSnapshot(StateSnapshot {
@@ -1613,7 +1714,11 @@ mod tests {
         // that knows nothing of hash(1) or our offline chat (post-compaction).
         rig.commands.send(SyncCommand::Connected).await.unwrap();
         let mut server = CrdtState::new();
-        server.set_now_playing(ActorId::SERVER, SharedTimestamp(10), Some(hash(2)));
+        server.set_now_playing(
+            ActorId::SERVER,
+            SharedTimestamp(10),
+            Some(NowPlaying::file(hash(2))),
+        );
         rig.commands
             .send(SyncCommand::Server {
                 msg: Box::new(ServerControl::StateSnapshot(StateSnapshot {
@@ -1965,6 +2070,42 @@ mod tests {
     // down", the heal-ladder restart, and the Lamport-floor survival
     // are all properties of a fresh process instead. The restart flow
     // is pinned end-to-end in dessplay-rendezvous/tests/resync.rs.
+
+    /// Retargeting the *currently-playing* series entry during an outage
+    /// grace window is refused as a `FileChange` so `series_cursor` cannot
+    /// desync from a refused `SetNowPlaying`; retargeting a *different*
+    /// series entry is permitted.
+    #[test]
+    fn grace_refusal_blocks_retargeting_playing_series_only() {
+        let s1 = SeriesPlaylistId(1);
+        let s2 = SeriesPlaylistId(2);
+        let playing = Some(NowPlaying::series(s1, hash(1)));
+        let cursor = SeriesCursor {
+            season: AniDbSeriesId(10),
+            episode: Some(dessplay_core::types::EpisodeKey::regular(2)),
+            selected_file: Some(hash(2)),
+            reference_filename: None,
+        };
+        assert_eq!(
+            grace_refusal(
+                &Mutation::SetSeriesCursor {
+                    id: s1,
+                    cursor: cursor.clone(),
+                },
+                playing,
+            ),
+            Some(GraceRefusal::FileChange)
+        );
+        assert_eq!(
+            grace_refusal(&Mutation::SetSeriesCursor { id: s2, cursor }, playing),
+            None
+        );
+        // Adjusting N on the playing series (e.g. N=2 -> 1 or 1 -> 0) is allowed.
+        assert_eq!(
+            grace_refusal(&Mutation::SetSeriesCount { id: s1, count: 0 }, playing),
+            None
+        );
+    }
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig {

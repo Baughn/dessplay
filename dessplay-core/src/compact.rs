@@ -11,9 +11,13 @@
 //! clocks from accumulating forever (see `ActorId::session`): the
 //! fresh state's maps know only the rebuilding actor.
 
+use std::collections::BTreeSet;
+
 use crate::playlist::NewPlaylistEntry;
 use crate::state::{CrdtState, StateView};
-use crate::types::{ActorId, SharedTimestamp};
+use crate::types::{
+    ActorId, PlaylistEntryId, PlaylistEntryKind, SeriesPlaylistId, SharedTimestamp,
+};
 
 /// Rebuild `view` as a fresh state authored entirely by `actor`.
 ///
@@ -24,7 +28,11 @@ use crate::types::{ActorId, SharedTimestamp};
 ///
 /// Reductions, by design:
 /// - playlist tombstones are gone (the view never contained them) and
-///   positions are rebalanced to small flat identifiers;
+///   positions are rebalanced to small flat identifiers; live `Series`
+///   entries with `series_count == 0` are retained (parked/paused shows
+///   keep their slot);
+/// - orphaned `series_cursor` and `series_count` entries for removed
+///   `SeriesPlaylistId`s (not present in `view.playlist`) are dropped;
 /// - watched flags resolving `false` are dropped (an absent entry
 ///   already resolves as unwatched everywhere); `true` flags are kept
 ///   for **all** files, on the playlist or not — they are the group's
@@ -48,25 +56,79 @@ pub fn rebuild(
 ) -> CrdtState {
     let mut fresh = CrdtState::new();
 
+    let mut live_series = BTreeSet::<SeriesPlaylistId>::new();
     for entry in &view.playlist {
-        fresh.push_playlist_entry(
-            actor,
-            stamp(),
-            NewPlaylistEntry {
-                hash: entry.hash,
-                added_by: entry.state.added_by.clone(),
-                filename: entry.state.filename.clone(),
-                size_bytes: entry.state.size_bytes,
-                duration_millis: entry.state.duration_millis,
-            },
-        );
+        match (&entry.id, &entry.state.kind) {
+            (
+                PlaylistEntryId::File(hash),
+                PlaylistEntryKind::File {
+                    filename,
+                    size_bytes,
+                    duration_millis,
+                },
+            ) => {
+                fresh.push_playlist_entry(
+                    actor,
+                    stamp(),
+                    NewPlaylistEntry {
+                        hash: *hash,
+                        added_by: entry.state.added_by.clone(),
+                        filename: filename.clone(),
+                        size_bytes: *size_bytes,
+                        duration_millis: *duration_millis,
+                    },
+                );
+            }
+            (PlaylistEntryId::Series(series_id), PlaylistEntryKind::Series { anchor_series }) => {
+                live_series.insert(*series_id);
+                fresh.push_series_entry(
+                    actor,
+                    stamp(),
+                    *series_id,
+                    entry.state.added_by.clone(),
+                    *anchor_series,
+                );
+            }
+            // Mismatched (id, kind) cannot be produced by the public API,
+            // but preserve the exact key and payload if one ever arrives.
+            (id, kind) => {
+                let anchor = fresh.playlist_entries().last().map(|e| e.id);
+                if let PlaylistEntryId::Series(series_id) = id {
+                    live_series.insert(*series_id);
+                }
+                let position = fresh.position_after(anchor.as_ref(), id, actor);
+                fresh.set_playlist_entry(
+                    actor,
+                    stamp(),
+                    *id,
+                    crate::types::PlaylistEntryState {
+                        position,
+                        added_by: entry.state.added_by.clone(),
+                        kind: kind.clone(),
+                    },
+                );
+            }
+        }
+    }
+    for (id, cursor) in &view.series_cursor {
+        if live_series.contains(id) {
+            fresh.set_series_cursor(actor, stamp(), *id, cursor.clone());
+        }
+    }
+    for (id, count) in &view.series_count {
+        if live_series.contains(id) {
+            fresh.set_series_count(actor, stamp(), *id, *count);
+        }
+    }
+    for (hash, duration) in &view.file_duration {
+        fresh.set_file_duration(actor, stamp(), *hash, *duration);
     }
     for (hash, watched) in &view.watched {
         if *watched {
             fresh.set_watched(actor, stamp(), *hash, true);
         }
     }
-    fresh.set_now_playing(actor, stamp(), view.now_playing);
+    fresh.set_now_playing(actor, stamp(), view.now_playing_pair());
     if let Some(authority) = &view.seek_authority {
         fresh.set_seek_authority(actor, stamp(), authority.clone());
     }

@@ -51,7 +51,7 @@ fn playlist_state(entries: &[u8]) -> CrdtState {
 }
 
 fn playlist_hashes(view: &StateView) -> Vec<Ed2kHash> {
-    view.playlist.iter().map(|e| e.hash).collect()
+    view.playlist.iter().filter_map(|e| e.hash()).collect()
 }
 
 /// The incident proper: the restored backup's epoch is LOWER than what

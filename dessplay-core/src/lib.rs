@@ -22,6 +22,7 @@ pub mod lww;
 pub mod net;
 pub mod playlist;
 pub mod series_identity;
+pub mod series_order;
 pub mod spoiler;
 pub mod state;
 #[cfg(feature = "test-support")]
@@ -31,5 +32,6 @@ pub mod wire;
 
 pub use lww::{Lww, LwwCell, resolve, resolve_value};
 pub use playlist::{NewPlaylistEntry, PlaylistEntry};
+pub use series_order::ResolvedPlaylistFile;
 pub use state::{CrdtOp, CrdtState, LwwMap, StateSnapshot, StateView};
 pub use types::*;

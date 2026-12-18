@@ -1,6 +1,6 @@
 # Sync State Design
 
-Last updated: 2026-11-05
+Last updated: 2026-12-18
 
 DessPlay uses the **`crdts`** crate for state synchronization. All shared state
 is expressed as CRDT types from this library, synced through the server as
@@ -197,9 +197,12 @@ and the wire protocol uniform.
 
 | State | CRDT Type | Owner |
 |---|---|---|
-| Playlist | `Map<Ed2kHash, LwwCell<Option<PlaylistFileState>>, ActorId>` | Any peer |
-| Watched flags | `Map<Ed2kHash, LwwCell<bool>, ActorId>` | Server only (at EOF) |
-| Now Playing | `LwwCell<Option<Ed2kHash>>` | Any peer; server on EOF |
+| Playlist | `Map<PlaylistEntryId, LwwCell<Option<PlaylistEntryState>>, ActorId>` | Any peer (`File(Ed2kHash)` or `Series(SeriesPlaylistId)`) |
+| Watched flags | `Map<Ed2kHash, LwwCell<bool>, ActorId>` | Server only (at EOF / `MarkWatched`) |
+| Now Playing | `LwwCell<Option<NowPlaying>>` (`NowPlaying { entry: PlaylistEntryId, file: Ed2kHash }`) | Any peer; server on EOF |
+| Series cursor | `Map<SeriesPlaylistId, LwwCell<SeriesCursor>, ActorId>` | Any peer (retarget/add); server on EOF |
+| Series count | `Map<SeriesPlaylistId, LwwCell<u16>, ActorId>` | Any peer (`+/-`, add, play `N=0`); server decrements `N >= 2` on EOF (absent defaults to `1`) |
+| File duration | `Map<Ed2kHash, LwwCell<NonZeroU64>, ActorId>` | Any peer (adder / player probe backfill) |
 | Seek Authority | `LwwCell<SeekAuthority>` (`Server \| User(UserSeek) \| Laggard(file) \| Anchor { user, file }`) | Whoever last seeked; the user variant records the explicit scrub for attribution; server on file change or authority departure; Laggard/Anchor after an outage pause |
 | Playback intent | `LwwCell<PlaybackIntent>` (`Playing \| Paused`) | Any user (play/pause); server forces Paused on Lost, graceful quit, and EOF-advance; not on the later timeout promotion to Departed |
 | Series preference | `Map<(UserId, ListEntryId), LwwCell<SeriesPreference>, ActorId>` | Any user (design.md #7/#13: `SeriesPreference { state, set_by }` lets one user write another's) |
@@ -220,78 +223,120 @@ and the wire protocol uniform.
 ### Playlist
 
 The playlist is a
-`Map<Ed2kHash, LwwCell<Option<PlaylistFileState>>, ActorId>`.
-The value is an `Option` because removal is a tombstone write (`None`),
-not a `Map::rm` — see the API notes above.
+`Map<PlaylistEntryId, LwwCell<Option<PlaylistEntryState>>, ActorId>`, where
+`PlaylistEntryId` is either `File(Ed2kHash)` or `Series(SeriesPlaylistId)` (an
+opaque `u128`). The value is an `Option` because removal is a tombstone write
+(`None`), not a `Map::rm` — see the API notes above.
 
-`PlaylistFileState` contains:
+`PlaylistEntryState` contains:
 - `position: Identifier<ActorId>` -- dense ordering via `crdts::Identifier`
-- `added_by: UserId` -- who added this file
-- `filename: String` -- original filename for display and matching
-- `size_bytes: u64` -- filled by the adder; downloaders need it for chunk counts
-- `duration_millis: Option<NonZeroU64>` -- filled by the adder; drives the
-  bitrate unpause rule and watched thresholds for files still downloading.
-  Zero is unrepresentable: a player reports 0 for a file it couldn't open,
-  and a persisted zero used to block the backfill forever (2026-08-30). The
-  wire encoding is still `Option<u64>`; a zero decodes as `None`.
+- `added_by: UserId` -- who added this entry
+- `kind: PlaylistEntryKind`:
+  - `File { filename, size_bytes, duration_millis: Option<NonZeroU64> }` --
+    standalone file payload (zero duration is unrepresentable; a zero on the
+    wire decodes as `None`, fixing the 2026-08-30 backfill bug).
+  - `Series { anchor_series: AniDbSeriesId }` -- franchise anchor kept on the
+    structural row so a series remains linked to its franchise even when
+    `series_cursor` is absent or `series_count == 0`.
 
-**Watched flags live in a separate map** (`Map<Ed2kHash, LwwCell<bool>>`,
-server-only writes at EOF) rather than inside `PlaylistFileState`. Keeping
-them out of the struct avoids a real LWW race: a user moving an entry
-(rewriting the whole struct with a new position) concurrent with the server
-marking it watched would silently drop one of the two writes. With a single
-writer (the server) on its own map, the race cannot occur.
+**Mutable per-entry fields live in separate maps** rather than inside
+`PlaylistEntryState`:
+- **Watched flags** (`Map<Ed2kHash, LwwCell<bool>>`, server-only writes).
+- **Series cursor** (`Map<SeriesPlaylistId, LwwCell<SeriesCursor>>`): holds
+  `{ season: AniDbSeriesId, episode: Option<EpisodeKey>, selected_file: Option<Ed2kHash>, reference_filename: Option<String> }`.
+- **Series count** (`Map<SeriesPlaylistId, LwwCell<u16>>`): tonight's episode
+  count `N` (`0` = paused/parked; UI clamps `+/-` to `0..=20`; absent defaults
+  to `1` via `StateView::series_count_of`).
+- **File duration** (`Map<Ed2kHash, LwwCell<NonZeroU64>>`): probed durations
+  for any file (shared by standalone entries and `Series` episodes;
+  `StateView::duration_of` checks `file_duration`, then standalone
+  `PlaylistEntryKind::File`, then `file_catalog`).
+
+Keeping cursor, count, duration, and watched flags in separate maps avoids
+whole-struct LWW clobbering: a user moving a series entry (`J`/`K`) concurrent
+with the server advancing `series_cursor` on EOF, another user pressing `+`/`-`
+(`series_count`), or a client writing `file_duration` touches disjoint maps so
+no edit is lost. Adding a new series entry (`add_series_after`) emits
+`series_cursor`, `series_count`, and then the structural `playlist` row in
+per-origin FIFO order so peers see cursor and count before the row appears.
+
+**Read-side projection:** download scheduling, prefetching, cache eviction, and
+seeder want-sets consume `dessplay_core::series_order::resolve_playlist_files`
+(backed by a fingerprinted `CatalogEpisodeIndexCache` so 10 Hz position ticks
+do not rescan `file_catalog`). Each `File` entry projects to itself; each
+`Series` entry projects to `0..=N` `ResolvedPlaylistFile`s using only synced
+`StateView` state (honouring `cursor.selected_file` on slot 0, then walking
+`next_episode_cursor` and chaining minimum Levenshtein distance to the previous
+slot's filename, stopping at the first missing episode).
 
 **Ordering:** To display the playlist, collect all entries, resolve each
-`LwwCell` to its winner, sort by `position` (ascending), with `Ed2kHash`
+`LwwCell` to its winner, sort by `position` (ascending), with `PlaylistEntryId`
 as tiebreaker.
 
-**Adding:** To add a file after item X:
+**Adding:** To add an entry after item X:
 `Identifier::between(Some(&x.position), next.map(|n| &n.position), my_actor_id)`.
 If adding at the end, `Identifier::between(Some(&last.position), None, my_actor_id)`.
 
-**Moving:** To move a file to a new position: compute a new `Identifier`
-between the two items it should sit between, write the new `PlaylistFileState`
+**Moving:** To move an entry to a new position: compute a new `Identifier`
+between the two items it should sit between, write the new `PlaylistEntryState`
 with the updated position.
 
 **Removing:** write a `None` tombstone over the entry (plain LWW write).
 A concurrent update and remove resolve by timestamp — whichever was later
 wins, identically on every replica. (`Map::rm`'s observed-remove semantics
 were the original design, but proved non-convergent in `crdts`; see the
-API notes above.) Tombstones are purged at compaction, so they never
-accumulate beyond one epoch.
+API notes above.) Tombstones (and orphaned `series_cursor`/`series_count` rows
+for removed series) are purged at compaction, so they never accumulate beyond
+one epoch.
 
 **Rebalancing:** After many moves, `Identifier` values grow in size (the
 underlying `BigRational` denominators increase). The server rebalances during
 compaction by reassigning fresh `Identifier` values with simple rationals
 while preserving order.
 
-**Conflict resolution:** Concurrent writes to the same key's `PlaylistFileState`
+**Conflict resolution:** Concurrent writes to the same key's `PlaylistEntryState`
 resolve by `LwwCell`'s max-merge (highest timestamp wins, with
 value-based tiebreaking). With ~5 users and manual playlist management, true
 simultaneous conflicts are rare. When they occur, the playlist converges to
 *some* deterministic order and someone fixes it manually.
 
-**Known limitation:** because the playlist is keyed by `Ed2kHash`, the same
-file cannot appear twice (e.g. a same-session rewatch). Re-select the watched
-entry with Enter instead. This is a deliberate consequence of the key choice,
-not an oversight.
+**Known limitation:** because standalone file entries are keyed by `Ed2kHash`,
+the same standalone file cannot appear twice (re-select it with Enter instead),
+though a standalone `File(h)` may coexist with a `Series` entry whose window
+also resolves to `h` (download ordering deduplicates by hash and `NowPlaying`
+tracks the owning entry).
 
 ### Now Playing
 
-`LwwCell<Option<Ed2kHash>>` -- a standalone register.
+`LwwCell<Option<NowPlaying>>` -- a standalone register holding
+`NowPlaying { entry: PlaylistEntryId, file: Ed2kHash }`. (`StateView` exposes
+both `now_playing: Option<Ed2kHash>` and `now_playing_entry: Option<PlaylistEntryId>`
+plus `now_playing_pair()`.)
 
 Any peer can set now-playing by selecting a playlist entry. The server sets
-it on EOF (advancing to next item). Last writer wins via `Lww`.
+it on EOF. Last writer wins via `Lww`.
 
 **EOF transition:** clients report end-of-file to the server via the
 `EofReached { file }` control message (not a CRDT op -- it is a report, not
-state). On the first report matching the current now-playing value from a
-present, watching user, the server: sets the watched flag, advances
-now-playing to the next unwatched playlist entry, takes seek authority, and
-auto-advances the List's `next_ep` if the file's series is linked and
-`next_ep` is numeric. Subsequent reports no longer match now-playing and are
-ignored -- the transition is idempotent without any dedup bookkeeping.
+state). On the first report matching the current `now_playing.file` from a
+present, watching user, the server: writes the saved position (0 past 85%),
+sets the watched flag, auto-advances the List's `next_ep` if linked and
+numeric, sets playback intent to `Paused`, takes seek authority, and advances:
+- If `now_playing.entry` is a **Series** entry: advances `series_cursor` via
+  `series_order::advance_series_cursor` (`Regular -> cataloged S specials ->
+  direct Sequel Regular 1 -> its S specials`, skipping `C`/`T`/`P`/Other and
+  `SideStory`/`Summary`). When `N >= 2`, decrements `series_count` to `N - 1`
+  and moves `now_playing` to the newly resolved head file (or, if missing/parked,
+  moves to `next_playable_after`). When `N <= 1`, keeps `N` unchanged and moves
+  `now_playing` to `next_playable_after` (skipping `N = 0` and parked series,
+  stopping at `None` at the end).
+- If `now_playing.entry` is a **File** entry: moves `now_playing` to
+  `next_playable_after` (or `None` at the end).
+
+The server broadcasts `watched`, `series_cursor`, `series_count`, and `Paused`
+before `now_playing` so clients never briefly see the next episode under stale
+metadata. Subsequent `EofReached` reports no longer match `now_playing.file`
+and are ignored -- the transition is idempotent without dedup bookkeeping.
 
 ### Seek Authority
 
@@ -951,7 +996,10 @@ debt taken on by session-scoped ActorIds). Around it, the server:
 
 1. Takes its current resolved view (one lock).
 2. Rebuilds: playlist tombstones are purged and `Identifier` positions
-   reassigned small and flat; watched flags resolving `false` are
+   reassigned small and flat (live `Series` entries with `series_count == 0`
+   are kept); orphaned `series_cursor` and `series_count` entries for removed
+   `SeriesPlaylistId`s are dropped; `file_duration` entries are kept; watched
+   flags resolving `false` are
    dropped (absent already reads as unwatched) while `true` flags are
    kept for **all** files, playlist or not — the group's durable watch
    record, which The List's unwatched-file detection reads (bounded by
@@ -1087,10 +1135,12 @@ for storage because *blobs outlive deployments*; connections don't.
   of decoding misaligned (postcard is positional; a wrong compat entry
   can otherwise succeed with silently wrong values). Today the list is
   **empty**: v7–v10 left it for the frozen arm below when v11 reshaped
-  `SeriesRelations`, and v11–v12 (with v13) left it when v14 inserted
-  `saved_position`. Policy details in tests/fixtures/README.md.
+  `SeriesRelations`, v11–v13 left it when v14 inserted `saved_position`, and
+  v14–v15 left it when v16 reshaped `playlist` and `now_playing` and appended
+  `series_cursor`, `series_count`, and `file_duration`. Policy details in
+  tests/fixtures/README.md.
 - **Tagged, frozen older layout**
-  (`FROZEN_LAYOUT_SNAPSHOT_VERSIONS`, today v7–v13): decode through a
+  (`FROZEN_LAYOUT_SNAPSHOT_VERSIONS`, today v7–v15): decode through a
   frozen copy of that layout plus an upgrade, flagged. v11 (2026-08-17)
   appended `short_titles` **inside** `SeriesRelations` — postcard is
   positional, so an old body simply ends where the new field would
@@ -1130,11 +1180,30 @@ for storage because *blobs outlive deployments*; connections don't.
   capture the fixture at the bump, or its real bytes are gone.
   A second frozen layout, `CrdtStateV13`, covers v11–v13: v14
   (2026-10-16) inserted the top-level `saved_position` map before
-  `protocol_version`. Nested shapes are unchanged since v11, so its
-  upgrade is a plain field move with `saved_position` empty: no map is
-  rebuilt and no dots are minted, so independently migrated replicas
-  merge exactly as their originals would. `snapshot-v13.bin` was
-  captured before the shape change.
+  `protocol_version`. Nested shapes were unchanged from v11 to v15, so
+  `CrdtStateV13` upgrades through `CrdtStateV15` below (`saved_position`
+  empty). `snapshot-v13.bin` was captured before the shape change.
+  A third frozen layout, `CrdtStateV15`, covers v14–v15: v16 (2026-12-18)
+  re-keyed `playlist` from `Ed2kHash` (`PlaylistFileState`) to
+  `PlaylistEntryId` (`PlaylistEntryState`), changed `now_playing` from
+  `Option<Ed2kHash>` to `Option<NowPlaying>`, and appended `series_cursor`,
+  `series_count`, and `file_duration`. Its upgrade rebuilds `playlist`
+  entry-by-entry under a **key-derived** migration actor
+  (`snapshot_migration_actor_playlist(hash)`), preserving LWW timestamps and
+  satisfying the same merge-homomorphism property
+  (`independently_migrated_playlist_merges_to_the_union` and
+  `migration_commutes_with_playlist_merge` in
+  `dessplay-core/tests/migration.rs`), wraps `now_playing` into
+  `NowPlaying::file`, and leaves the three new maps empty. `snapshot-v15.bin`
+  was captured right before the v16 bump.
+  **One-time server collapse:** after decoding its snapshot at startup, the
+  rendezvous server runs `dessplay_core::playlist::collapse_files_to_series`
+  once (gated by `kv` key `playlist_series_migrated_v1 = "1"` in
+  `rendezvous.db`), collapsing AniDB-linked standalone files into one `Series`
+  entry per franchise (backfilling `file_catalog` and `file_duration`,
+  preserving `watched` and `now_playing`, setting all-watched shows to `N = 0`
+  at their next episode, leaving unlinked files untouched) and bumping the
+  epoch so upgrading clients adopt the collapsed playlist wholesale.
 - **Tagged, any other version**: hard error naming both versions -- the
   refuse-to-start posture. A deliberate migration adds an explicit
   decode arm for that version; nothing is ever guessed from bytes.

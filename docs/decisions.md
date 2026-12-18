@@ -1,6 +1,6 @@
 # DessPlay Decision Log
 
-Last updated: 2026-11-05
+Last updated: 2026-12-18
 
 The reasoning behind the rules in [design.md](design.md): the failure that
 motivated each one, the alternatives that were rejected, and the date it
@@ -15,6 +15,24 @@ and links back to the section that states it; design.md links here with
 remembering (a bug, a review finding, a user decision), the rule goes in
 design.md and the reason goes here, in the same commit. Entries are never
 deleted; a superseded decision gets a note saying what replaced it.
+
+## Playlist series entries: unified enum with split LWW maps (2026-12-18)
+
+**Rule:** (design.md, Adding Files to the Playlist, Playback Rules, Download Cache and Retention; sync-state.md, Playlist, Now Playing) the playlist is keyed by `PlaylistEntryId::{File(Ed2kHash), Series(SeriesPlaylistId)}` with structural state (`position`, `added_by`, `kind`) separated from three independent LWW maps: `series_cursor`, `series_count` (default `1` when absent, `0` explicit), and `file_duration`. `now_playing` carries `NowPlaying { entry, file }`. Downstream download, prefetch, eviction, and seeder consumers read a pure deterministic projection (`resolve_playlist_files`) over `StateView` rather than a second replicated playlist.
+
+**Why (unified enum + split maps + read-side projection vs. a separate adapter CRDT):** compiling a separate synced "series list" down into the existing file-keyed playlist CRDT would turn every peer into a concurrent compiler emitting overlapping `add`/`remove`/`move` ops against the same target map — two peers with slightly staggered catalog or metadata updates would fight over the materialized playlist, and interleaving standalone files with series entries would require two orderings. Putting `File | Series` directly in the single playlist CRDT gives one total ordering (`Identifier<ActorId>`) and zero materialization races. Splitting `series_cursor`, `series_count`, and `file_duration` out of `PlaylistEntryState` follows the same non-clobbering principle as `watched`: a user moving a series row (`J`/`K`) concurrent with the server advancing `series_cursor` on EOF, another user pressing `+`/`-` (`series_count`), or a client probing `file_duration` touches four disjoint maps and never drops an update. A pure read-side projection (`resolve_playlist_files`, backed by a fingerprinted `CatalogEpisodeIndexCache` so 10 Hz position ticks do zero scans) gives downloaders, eviction, and seeders the flat "tonight's window" list for free.
+
+**Why opaque `SeriesPlaylistId(u128)` over `ListEntryId` or `min(AniDbSeriesId)`:** `ListEntryId` is optional (a show in `file_catalog` need not exist on The List) and can be created or merged after a show is queued; `min(AniDbSeriesId)` shifts whenever AniDB relations load an older prequel or merge two previously disconnected seasons into one franchise component, which would orphan any key derived from the minimum id. An opaque random `u128` (and deterministic hash of the franchise root during one-time migration) stays stable across relation-graph enrichment and List edits, while `PlaylistEntryKind::Series { anchor_series }` keeps the franchise link reachable even when `series_cursor` is absent or `N = 0`.
+
+**Why `NowPlaying { entry, file }` and `file_duration`:** a file can appear both as a standalone `File` entry and inside a `Series` entry's window (e.g. a rewatch or an individual file add), so `now_playing` must name *which* playlist entry owns the active playback to run the right EOF transition and anchor download priority. `file_duration` decouples probed durations from standalone `PlaylistFileState` rows so `Series` episodes — which have no per-file playlist row — still feed the 85% `saved_position` and watched-fraction rules and preserve durations when legacy rows collapse.
+
+**Why auto-advance includes cataloged `S` specials and direct `Sequel`s, skipping `C`/`T`/`P` and `SideStory`/`Summary`:** anime franchises routinely place bridging OVAs or between-season specials under AniDB `S` numbers and split cours into `Sequel` series IDs; stepping `Regular -> cataloged S specials -> direct Sequel Regular 1 -> its S specials` matches how groups actually watch through a show without needing manual re-queuing at season boundaries, while `C` (credits/OP/ED), `T` (trailers), `P` (parodies), and `SideStory`/`Summary` branches are optional extras that would derail an evening queue if auto-played. Ongoing shows (`episode_count: None`) wait on `Regular(k + 1)` rather than prematurely jumping to specials or an announced sequel.
+
+**Why variant resolution uses `StateView` only (pinned head + Levenshtein):** if two peers selected variants using local `personal_watched` or transient `ready_holders`, they would project different file hashes for slot `+1` and prefetch different encodes. Pinning `cursor.selected_file` on slot 0 prevents newly cataloged encodes from hijacking an active episode, and chaining minimum Levenshtein distance to the preceding slot's filename (tiebroken by filename, then `Ed2kHash`) keeps a group on the same release group across episodes while guaranteeing identical projection on every replica.
+
+**Why server-side one-time collapse with `N = 0` for all-watched shows:** collapsing legacy AniDB-linked playlist files on every client independently would generate divergent random IDs and duplicate ops; running `collapse_files_to_series` once on the rendezvous server at startup (gated by `playlist_series_migrated_v1` in `rendezvous.db` and bumping the epoch) produces one canonical migrated state that upgrading clients adopt wholesale. Unlinked files stay untouched, `watched` flags and `now_playing` are preserved, `file_catalog` and `file_duration` are backfilled before tombstoning legacy rows, and franchises whose old playlist rows were all watched collapse to their next episode with `N = 0` so old play history doesn't trigger a surprise download storm.
+
+**Why bare-letter `e` and `f` instead of `Shift-Enter`:** [The terminal state prologue](#the-terminal-state-prologue) explicitly disables xterm `modifyOtherKeys` and clears Kitty keyboard flags so legacy key encoding is universal across terminals; under legacy encoding, `Shift-Enter` is indistinguishable from `Enter`. Using bare `e` (Episodes/retarget in the Playlist pane) and `f` (Add file in the Episode Browser) works reliably in every terminal, consistent with [Bare letter keys instead of Ctrl-modified letters](#bare-letter-keys-instead-of-ctrl-modified-letters).
 
 ## One peer never holds up another (2026-10-28)
 

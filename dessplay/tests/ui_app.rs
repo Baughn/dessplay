@@ -16,8 +16,8 @@ use dessplay::ui::msg::{BrowseRequest, UserAction};
 use dessplay_core::net::{PeerInfo, Presence, Role};
 use dessplay_core::playlist::NewPlaylistEntry;
 use dessplay_core::types::{
-    ActorId, Ed2kHash, ListEntryId, ListStatus, ManualState, NextEpState, PlaybackIntent,
-    SeriesListEntry, SharedTimestamp, UserId,
+    ActorId, Ed2kHash, ListEntryId, ListStatus, ManualState, NextEpState, NowPlaying,
+    PlaybackIntent, PlaylistEntryId, SeriesListEntry, SharedTimestamp, UserId,
 };
 use dessplay_core::{CrdtState, StateView};
 use tuirealm::event::{
@@ -36,6 +36,10 @@ fn ts(t: u64) -> SharedTimestamp {
 
 fn hash(i: u8) -> Ed2kHash {
     Ed2kHash([i; 16])
+}
+
+fn file_id(i: u8) -> PlaylistEntryId {
+    PlaylistEntryId::File(hash(i))
 }
 
 fn key(code: Key) -> Event<NoUserEvent> {
@@ -314,7 +318,7 @@ fn progress_bar_truncates_before_the_suggestion_drops() {
     // sample, so the 47-cell progress text renders.
     let mut state = CrdtState::new();
     state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
-    state.set_now_playing(A, ts(2), Some(hash(1)));
+    state.set_now_playing(A, ts(2), Some(NowPlaying::file(hash(1))));
     state.set_playback_position(
         A,
         ts(3),
@@ -781,7 +785,7 @@ fn playlist_actions() {
         ui.handle(key(Key::Enter)),
         vec![
             UserAction::Mutate(Mutation::SetNowPlaying {
-                file: Some(hash(1))
+                now_playing: Some(NowPlaying::file(hash(1))),
             }),
             UserAction::Mutate(Mutation::SetPlaybackIntent {
                 intent: PlaybackIntent::Paused,
@@ -793,7 +797,7 @@ fn playlist_actions() {
     assert_eq!(
         ui.handle(key(Key::Char('K'))),
         vec![UserAction::Mutate(Mutation::MovePlaylistAfter {
-            hash: hash(2),
+            id: file_id(2),
             anchor: None,
         })]
     );
@@ -805,8 +809,8 @@ fn playlist_actions() {
     assert_eq!(
         ui.handle(key(Key::Char('j'))),
         vec![UserAction::Mutate(Mutation::MovePlaylistAfter {
-            hash: hash(2),
-            anchor: Some(hash(3)),
+            id: file_id(2),
+            anchor: Some(file_id(3)),
         })]
     );
     // `J` carried the cursor down to the third row, so step back up to hash 2
@@ -815,7 +819,7 @@ fn playlist_actions() {
     assert_eq!(
         ui.handle(key(Key::Char('d'))),
         vec![UserAction::Mutate(Mutation::RemovePlaylist {
-            hash: hash(2)
+            id: file_id(2),
         })]
     );
 }
@@ -847,7 +851,7 @@ fn click_focuses_pane_and_selects_the_clicked_row() {
     assert_eq!(
         ui.handle(key(Key::Char('d'))),
         vec![UserAction::Mutate(Mutation::RemovePlaylist {
-            hash: hash(2)
+            id: file_id(2),
         })]
     );
 }
@@ -917,7 +921,7 @@ fn wheel_scrolls_only_the_focused_pane() {
     assert_eq!(
         ui.handle(key(Key::Char('d'))),
         vec![UserAction::Mutate(Mutation::RemovePlaylist {
-            hash: hash(1)
+            id: file_id(1),
         })],
         "the ignored wheel ticks left the cursor on the first row"
     );
@@ -928,7 +932,7 @@ fn wheel_scrolls_only_the_focused_pane() {
     assert_eq!(
         ui.handle(key(Key::Char('d'))),
         vec![UserAction::Mutate(Mutation::RemovePlaylist {
-            hash: hash(3)
+            id: file_id(3),
         })]
     );
 }
@@ -981,7 +985,7 @@ fn nyaa_search_select_progress_reopen_and_cancel() {
         vec![UserAction::StartNyaaImport {
             id: TorrentImportId(1),
             result,
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         }]
     );
     ui.set_nyaa_import_progress(
@@ -1251,7 +1255,7 @@ fn reselecting_now_playing_entry_is_a_noop() {
     let mut state = CrdtState::new();
     state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
     state.push_playlist_entry(A, ts(2), entry(2, "ep2.mkv"));
-    state.set_now_playing(A, ts(3), Some(hash(1)));
+    state.set_now_playing(A, ts(3), Some(NowPlaying::file(hash(1))));
     let mut ui = ui();
     ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
 
@@ -1267,7 +1271,7 @@ fn reselecting_now_playing_entry_is_a_noop() {
         ui.handle(key(Key::Enter)),
         vec![
             UserAction::Mutate(Mutation::SetNowPlaying {
-                file: Some(hash(2))
+                now_playing: Some(NowPlaying::file(hash(2))),
             }),
             UserAction::Mutate(Mutation::SetPlaybackIntent {
                 intent: PlaybackIntent::Paused,
@@ -1483,12 +1487,12 @@ fn sequential_drags_advance_cursor_and_preserve_order() {
         actions1,
         vec![UserAction::HashAndAdd {
             paths: vec![ep1],
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         }]
     );
     // Simulate session publishing ep1 right after existing-1 and notifying UI.
-    ui.on_playlist_added(hash(3));
-    state.add_playlist_entry_after(A, ts(3), Some(&hash(1)), entry(3, "ep1.mkv"));
+    ui.on_playlist_added(file_id(3));
+    state.add_playlist_entry_after(A, ts(3), Some(&file_id(1)), entry(3, "ep1.mkv"));
     ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
 
     // Drop ep2: cursor moved down to ep1 (hash(3)), so ep2 anchors after ep1.
@@ -1497,11 +1501,11 @@ fn sequential_drags_advance_cursor_and_preserve_order() {
         actions2,
         vec![UserAction::HashAndAdd {
             paths: vec![ep2],
-            after: Some(hash(3)),
+            after: Some(file_id(3)),
         }]
     );
-    ui.on_playlist_added(hash(4));
-    state.add_playlist_entry_after(A, ts(4), Some(&hash(3)), entry(4, "ep2.mkv"));
+    ui.on_playlist_added(file_id(4));
+    state.add_playlist_entry_after(A, ts(4), Some(&file_id(3)), entry(4, "ep2.mkv"));
     ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
 
     // Drop ep3: cursor moved down to ep2 (hash(4)), so ep3 anchors after ep2.
@@ -1510,14 +1514,14 @@ fn sequential_drags_advance_cursor_and_preserve_order() {
         actions3,
         vec![UserAction::HashAndAdd {
             paths: vec![ep3],
-            after: Some(hash(4)),
+            after: Some(file_id(4)),
         }]
     );
-    state.add_playlist_entry_after(A, ts(5), Some(&hash(4)), entry(5, "ep3.mkv"));
+    state.add_playlist_entry_after(A, ts(5), Some(&file_id(4)), entry(5, "ep3.mkv"));
     let order: Vec<_> = state
         .playlist_entries()
         .into_iter()
-        .map(|e| e.hash)
+        .filter_map(|e| e.hash())
         .collect();
     assert_eq!(order, vec![hash(1), hash(3), hash(4), hash(5), hash(2)]);
 }
@@ -1551,13 +1555,13 @@ fn paste_multiple_files_adds_all_in_order() {
         actions,
         vec![UserAction::HashAndAdd {
             paths: vec![ep1, ep2],
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         }]
     );
     // Simulate batch finishing and notifying UI with the last entry (hash(3)).
-    ui.on_playlist_added(hash(3));
-    state.add_playlist_entry_after(A, ts(2), Some(&hash(1)), entry(2, "ep 1.mkv"));
-    state.add_playlist_entry_after(A, ts(3), Some(&hash(2)), entry(3, "ep 2.mkv"));
+    ui.on_playlist_added(file_id(3));
+    state.add_playlist_entry_after(A, ts(2), Some(&file_id(1)), entry(2, "ep 1.mkv"));
+    state.add_playlist_entry_after(A, ts(3), Some(&file_id(2)), entry(3, "ep 2.mkv"));
     ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
 
     // A follow-up single drop anchors right after ep2 (hash(3)).
@@ -1566,7 +1570,7 @@ fn paste_multiple_files_adds_all_in_order() {
         follow_up,
         vec![UserAction::HashAndAdd {
             paths: vec![ep3],
-            after: Some(hash(3)),
+            after: Some(file_id(3)),
         }]
     );
 }
@@ -1598,7 +1602,7 @@ fn file_browser_add_advances_cursor() {
     }
     ui.open_file_browser(
         BrowseRequest::Add {
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         },
         vec![],
         Default::default(),
@@ -1610,11 +1614,11 @@ fn file_browser_add_advances_cursor() {
         actions,
         vec![UserAction::HashAndAdd {
             paths: vec![ep1],
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         }]
     );
-    ui.on_playlist_added(hash(3));
-    state.add_playlist_entry_after(A, ts(3), Some(&hash(1)), entry(3, "ep1.mkv"));
+    ui.on_playlist_added(file_id(3));
+    state.add_playlist_entry_after(A, ts(3), Some(&file_id(1)), entry(3, "ep1.mkv"));
     ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
 
     // Pressing `a` again anchors after the newly added ep1 (hash(3)).
@@ -1622,7 +1626,7 @@ fn file_browser_add_advances_cursor() {
     assert_eq!(
         next_browse,
         vec![UserAction::Browse(BrowseRequest::Add {
-            after: Some(hash(3))
+            after: Some(file_id(3)),
         })]
     );
 }
@@ -1699,12 +1703,12 @@ fn add_browser_opens_at_the_selected_entry() {
     assert_eq!(
         actions,
         vec![UserAction::Browse(BrowseRequest::Add {
-            after: Some(hash(1))
+            after: Some(file_id(1)),
         })]
     );
     ui.open_file_browser(
         BrowseRequest::Add {
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         },
         vec![
             (root.join("Frieren").join("ep1.mkv"), hash(1), 1_000),
@@ -1722,7 +1726,7 @@ fn add_browser_opens_at_the_selected_entry() {
         actions,
         vec![UserAction::HashAndAdd {
             paths: vec![root.join("Frieren").join("ep2.mkv")],
-            after: Some(hash(1)),
+            after: Some(file_id(1)),
         }]
     );
 }
@@ -2711,7 +2715,7 @@ fn editing_the_search_query_rearms_search() {
 fn status_bar_shows_blockers() {
     let mut state = CrdtState::new();
     state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
-    state.set_now_playing(A, ts(2), Some(hash(1)));
+    state.set_now_playing(A, ts(2), Some(NowPlaying::file(hash(1))));
     state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
     state.set_manual_override(A, ts(4), UserId::new("baughn"), Some(ManualState::Paused));
     let mut ui = ui();
@@ -2728,7 +2732,7 @@ fn status_bar_shows_blockers() {
 fn progress_line_is_on_its_own_row_separate_from_blockers() {
     let mut state = CrdtState::new();
     state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
-    state.set_now_playing(A, ts(2), Some(hash(1)));
+    state.set_now_playing(A, ts(2), Some(NowPlaying::file(hash(1))));
     state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
     state.set_manual_override(A, ts(4), UserId::new("baughn"), Some(ManualState::Paused));
     state.set_playback_position(

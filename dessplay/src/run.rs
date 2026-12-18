@@ -1599,6 +1599,12 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                                     )),
                                 );
                             }
+                            let added_entry = match &mutation {
+                                Mutation::AddSeriesAfter { id, .. } => {
+                                    Some(dessplay_core::types::PlaylistEntryId::Series(*id))
+                                }
+                                _ => None,
+                            };
                             let _ = self
                                 .handle
                                 .sync
@@ -1614,6 +1620,9 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                             // so a Ctrl-R toggle could read its own stale
                             // state and never flip (2026-06-14).
                             self.refresh_ui(&mut last_view).await;
+                            if let Some(entry_id) = added_entry {
+                                let _ = self.ui.send(UiInput::PlaylistAdded(entry_id));
+                            }
                             // The fresh snapshot is FIFO after the
                             // mutation, so it already reflects everything
                             // pending -- no redundant tick flush needed.
@@ -1708,6 +1717,12 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                                     timestamp: (system_clock())(),
                                     text,
                                 });
+                            } else {
+                                self.refresh_ui(&mut last_view).await;
+                                let _ = self.ui.send(UiInput::PlaylistAdded(
+                                    dessplay_core::types::PlaylistEntryId::File(hash),
+                                ));
+                                ui_dirty = false;
                             }
                         }
                         Some(UserAction::AniDbSearch { query }) => {

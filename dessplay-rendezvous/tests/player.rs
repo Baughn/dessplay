@@ -38,7 +38,7 @@ async fn pause_in_one_player_pauses_everyone() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -120,7 +120,7 @@ async fn seek_follows_the_authority() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -212,7 +212,7 @@ async fn eof_advances_and_everyone_loads_the_next_file() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(ep1.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(ep1.hash)),
         },
     )
     .await;
@@ -278,7 +278,7 @@ async fn optimist_is_repaused_while_a_peer_blocks() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -338,7 +338,7 @@ async fn a_missing_file_is_downloaded_from_a_peer() {
     mutate(
         &seed,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -380,7 +380,7 @@ async fn queued_entries_are_prefetched_ahead_of_now_playing() {
     mutate(
         &seed,
         Mutation::SetNowPlaying {
-            file: Some(ep1.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(ep1.hash)),
         },
     )
     .await;
@@ -448,7 +448,7 @@ async fn missing_unknown_series_auto_not_watching_lets_the_group_play() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -526,7 +526,7 @@ async fn placeholder_client_cannot_take_seek_authority() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -607,7 +607,7 @@ async fn dragging_the_right_file_clears_missing() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -675,7 +675,7 @@ async fn duration_backfills_from_the_holders_player_probe() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(file.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
         },
     )
     .await;
@@ -684,12 +684,9 @@ async fn duration_backfills_from_the_holders_player_probe() {
     // reports the duration, which must land in the shared playlist.
     kim.expect_load(BUDGET).await;
     eventually_views(&[&kim], BUDGET, |views| {
-        views.iter().all(|v| {
-            v.playlist.iter().any(|e| {
-                e.hash == file.hash
-                    && e.state.duration_millis == Some(dessplay::player::mock::AUTO_DURATION_MILLIS)
-            })
-        })
+        views
+            .iter()
+            .all(|v| v.duration_of(file.hash) == Some(dessplay::player::mock::AUTO_DURATION_MILLIS))
     })
     .await;
 }

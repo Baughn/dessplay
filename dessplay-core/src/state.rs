@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::num::NonZeroU64;
 
 use crdts::{CmRDT, CvRDT, GList, GSet, Map, glist};
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,10 @@ use crate::lww::{Lww, LwwCell, resolve_value};
 use crate::types::{
     ActorId, AniDbMetadata, AniDbSeriesId, ChatMessage, Ed2kHash, Epoch, FileAvailability,
     FileCatalogEntry, FileHashInfo, ListEntryId, ManualState, MarqueeMessage, NextEpState,
-    PlaybackIntent, PlaybackPosition, PlaylistFileState, SeekAuthority, SeriesListEntry,
-    SeriesPreference, SeriesRelation, SeriesRelations, SeriesWatchState, SharedTimestamp, UserId,
+    NowPlaying, PlaybackIntent, PlaybackPosition, PlaylistEntryId, PlaylistEntryKind,
+    PlaylistEntryState, PlaylistFileState, SeekAuthority, SeriesCursor, SeriesListEntry,
+    SeriesPlaylistId, SeriesPreference, SeriesRelation, SeriesRelations, SeriesWatchState,
+    SharedTimestamp, UserId,
 };
 
 /// A keyed collection of LWW registers — the standard map shape.
@@ -36,14 +39,15 @@ pub type LwwRegOp<V> = Lww<V>;
 /// table of types, owners, and conflict-resolution rationale.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CrdtState {
-    /// The shared playlist, keyed by file hash. `None` is a removal
-    /// tombstone: we never use `Map::rm` (see the `CrdtOp` docs), and the
-    /// server purges tombstones at compaction.
-    pub playlist: LwwMap<Ed2kHash, Option<PlaylistFileState>>,
+    /// The shared playlist, keyed by [`PlaylistEntryId`] (standalone file
+    /// or series entry). `None` is a removal tombstone: we never use
+    /// `Map::rm` (see the `CrdtOp` docs), and the server purges tombstones
+    /// at compaction.
+    pub playlist: LwwMap<PlaylistEntryId, Option<PlaylistEntryState>>,
     /// Group watched flags. Server-only writes, at EOF.
     pub watched: LwwMap<Ed2kHash, bool>,
-    /// The currently playing file, if any.
-    pub now_playing: LwwCell<Option<Ed2kHash>>,
+    /// The currently playing entry and concrete file, if any.
+    pub now_playing: LwwCell<Option<NowPlaying>>,
     /// Whoever last seeked; everyone syncs to their position.
     pub seek_authority: LwwCell<SeekAuthority>,
     /// The group's play/pause latch. Unwritten resolves as `Paused`.
@@ -86,6 +90,18 @@ pub struct CrdtState {
     /// the file resumes. Server-only writes, when the group stops watching
     /// the file (design.md, Playback Rules: Saved position).
     pub saved_position: LwwMap<Ed2kHash, u64>,
+    /// Per-series playlist cursor (season, episode, pinned variant,
+    /// reference filename). Kept separate from `playlist` so server EOF
+    /// advances never clobber concurrent user `J`/`K` moves.
+    pub series_cursor: LwwMap<SeriesPlaylistId, SeriesCursor>,
+    /// Per-series evening episode count `N >= 0` (absent resolves as `1`).
+    /// Kept separate from `playlist` and `series_cursor` so user `+/-`
+    /// edits never clobber concurrent moves or EOF cursor advances.
+    pub series_count: LwwMap<SeriesPlaylistId, u16>,
+    /// Probed file durations (milliseconds, non-zero). Any peer can
+    /// backfill; durable across compaction so series-resolved episodes and
+    /// `saved_position` always have durations without racing playlist moves.
+    pub file_duration: LwwMap<Ed2kHash, NonZeroU64>,
     /// The [`PROTOCOL_VERSION`](crate::net::message::PROTOCOL_VERSION) this
     /// struct's shape matches. Storage snapshots carry an explicit version
     /// tag (the [`SNAPSHOT_MAGIC`] envelope — see
@@ -112,11 +128,11 @@ pub struct CrdtState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CrdtOp {
     /// Playlist entry put (add, move, or tombstone).
-    Playlist(LwwMapOp<Ed2kHash, Option<PlaylistFileState>>),
+    Playlist(LwwMapOp<PlaylistEntryId, Option<PlaylistEntryState>>),
     /// Watched flag write.
     Watched(LwwMapOp<Ed2kHash, bool>),
     /// Now-playing register write.
-    NowPlaying(LwwRegOp<Option<Ed2kHash>>),
+    NowPlaying(LwwRegOp<Option<NowPlaying>>),
     /// Seek-authority register write.
     SeekAuthority(LwwRegOp<SeekAuthority>),
     /// Playback-intent register write.
@@ -150,6 +166,12 @@ pub enum CrdtOp {
     Marquee(LwwRegOp<Option<MarqueeMessage>>),
     /// Saved-position write (server).
     SavedPosition(LwwMapOp<Ed2kHash, u64>),
+    /// Series playlist cursor write (add, picker retarget, or server EOF).
+    SeriesCursor(LwwMapOp<SeriesPlaylistId, SeriesCursor>),
+    /// Series evening episode count write (add, `+/-`, or server EOF).
+    SeriesCount(LwwMapOp<SeriesPlaylistId, u16>),
+    /// File duration backfill write.
+    FileDuration(LwwMapOp<Ed2kHash, NonZeroU64>),
 }
 
 impl CrdtOp {
@@ -182,6 +204,9 @@ impl CrdtOp {
             CrdtOp::ListNextEp(op) => map_ts(op),
             CrdtOp::PlaybackPosition(op) => map_ts(op),
             CrdtOp::SavedPosition(op) => map_ts(op),
+            CrdtOp::SeriesCursor(op) => map_ts(op),
+            CrdtOp::SeriesCount(op) => map_ts(op),
+            CrdtOp::FileDuration(op) => map_ts(op),
             CrdtOp::NowPlaying(op) => Some(op.timestamp),
             CrdtOp::SeekAuthority(op) => Some(op.timestamp),
             CrdtOp::PlaybackIntent(op) => Some(op.timestamp),
@@ -213,6 +238,9 @@ impl CrdtOp {
             CrdtOp::AcknowledgeAbsent(_) => "AcknowledgeAbsent",
             CrdtOp::Marquee(_) => "Marquee",
             CrdtOp::SavedPosition(_) => "SavedPosition",
+            CrdtOp::SeriesCursor(_) => "SeriesCursor",
+            CrdtOp::SeriesCount(_) => "SeriesCount",
+            CrdtOp::FileDuration(_) => "FileDuration",
         }
     }
 }
@@ -287,6 +315,118 @@ impl From<SeriesRelationsV10> for SeriesRelations {
 /// replicas may still carry.
 fn snapshot_migration_actor(series: AniDbSeriesId) -> ActorId {
     ActorId(((u64::MAX as u128) << 64) | series.0 as u128)
+}
+
+/// Key-derived migration actor for upgrading v6–v15 `playlist` entries
+/// (`Ed2kHash` → `PlaylistEntryId::File(hash)`). Deterministically unique
+/// per key so independently migrated replicas merge to the LWW union
+/// without double-spending dots. Never collides with [`ActorId::SERVER`].
+fn snapshot_migration_actor_playlist(hash: Ed2kHash) -> ActorId {
+    use digest::Digest;
+    let mut hasher = md4::Md4::new();
+    hasher.update(b"dessplay:migrate:playlist-v16:");
+    hasher.update(hash.0);
+    let id = u128::from_le_bytes(hasher.finalize().into());
+    ActorId(id.max(1))
+}
+
+/// Losslessly upgrade a v6–v15 `playlist` map (`Ed2kHash` keys) to the v16
+/// `PlaylistEntryId` map, preserving every LWW timestamp (including
+/// tombstones) under key-derived dots so migration commutes with merge.
+fn upgrade_playlist_v15(
+    old: &LwwMap<Ed2kHash, Option<PlaylistFileState>>,
+) -> LwwMap<PlaylistEntryId, Option<PlaylistEntryState>> {
+    let mut fresh = LwwMap::default();
+    for (hash, reg) in old.iter_entries() {
+        if let Some(lww) = reg.read() {
+            let mapped = lww.value.as_ref().map(|file| PlaylistEntryState {
+                position: file.position.clone(),
+                added_by: file.added_by.clone(),
+                kind: PlaylistEntryKind::File {
+                    filename: file.filename.clone(),
+                    size_bytes: file.size_bytes,
+                    duration_millis: file.duration_millis,
+                },
+            });
+            map_put(
+                &mut fresh,
+                snapshot_migration_actor_playlist(*hash),
+                lww.timestamp,
+                PlaylistEntryId::File(*hash),
+                mapped,
+            );
+        }
+    }
+    fresh
+}
+
+/// Losslessly upgrade a v6–v15 `now_playing` register (`Option<Ed2kHash>`)
+/// to `Option<NowPlaying>`, preserving its LWW timestamp.
+fn upgrade_now_playing_v15(old: &LwwCell<Option<Ed2kHash>>) -> LwwCell<Option<NowPlaying>> {
+    let mut fresh = LwwCell::default();
+    if let Some(lww) = old.read() {
+        reg_put(&mut fresh, lww.timestamp, lww.value.map(NowPlaying::file));
+    }
+    fresh
+}
+
+/// Inverse of [`upgrade_playlist_v15`] for fabricating pre-v16 test
+/// fixtures: projects standalone `File` entries back to the v6–v15 shape
+/// (dropping any `Series` entries, which did not exist pre-v16).
+#[cfg(any(test, feature = "test-support"))]
+fn downgrade_playlist_v15(
+    live: &LwwMap<PlaylistEntryId, Option<PlaylistEntryState>>,
+) -> LwwMap<Ed2kHash, Option<PlaylistFileState>> {
+    let mut old = LwwMap::default();
+    for (id, reg) in live.iter_entries() {
+        let PlaylistEntryId::File(hash) = *id else {
+            continue;
+        };
+        if let Some(lww) = reg.read() {
+            let mapped = match &lww.value {
+                Some(PlaylistEntryState {
+                    position,
+                    added_by,
+                    kind:
+                        PlaylistEntryKind::File {
+                            filename,
+                            size_bytes,
+                            duration_millis,
+                        },
+                }) => Some(PlaylistFileState {
+                    position: position.clone(),
+                    added_by: added_by.clone(),
+                    filename: filename.clone(),
+                    size_bytes: *size_bytes,
+                    duration_millis: *duration_millis,
+                }),
+                Some(PlaylistEntryState {
+                    kind: PlaylistEntryKind::Series { .. },
+                    ..
+                }) => continue,
+                None => None,
+            };
+            map_put(
+                &mut old,
+                snapshot_migration_actor_playlist(hash),
+                lww.timestamp,
+                hash,
+                mapped,
+            );
+        }
+    }
+    old
+}
+
+/// Inverse of [`upgrade_now_playing_v15`] for fabricating pre-v16 test
+/// fixtures.
+#[cfg(any(test, feature = "test-support"))]
+fn downgrade_now_playing_v15(live: &LwwCell<Option<NowPlaying>>) -> LwwCell<Option<Ed2kHash>> {
+    let mut old = LwwCell::default();
+    if let Some(lww) = live.read() {
+        reg_put(&mut old, lww.timestamp, lww.value.map(|np| np.file));
+    }
+    old
 }
 
 /// Rebuild a frozen-layout `series_relations` map as the live type,
@@ -384,9 +524,9 @@ struct CrdtStateV10 {
 impl From<CrdtStateV10> for CrdtState {
     fn from(v10: CrdtStateV10) -> Self {
         CrdtState {
-            playlist: v10.playlist,
+            playlist: upgrade_playlist_v15(&v10.playlist),
             watched: v10.watched,
-            now_playing: v10.now_playing,
+            now_playing: upgrade_now_playing_v15(&v10.now_playing),
             seek_authority: v10.seek_authority,
             playback_intent: v10.playback_intent,
             series_preference: v10.series_preference,
@@ -403,6 +543,9 @@ impl From<CrdtStateV10> for CrdtState {
             acknowledged_absent: v10.acknowledged_absent,
             marquee: v10.marquee,
             saved_position: LwwMap::default(),
+            series_cursor: LwwMap::default(),
+            series_count: LwwMap::default(),
+            file_duration: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -440,9 +583,9 @@ struct CrdtStateV13 {
 impl From<CrdtStateV13> for CrdtState {
     fn from(v13: CrdtStateV13) -> Self {
         CrdtState {
-            playlist: v13.playlist,
+            playlist: upgrade_playlist_v15(&v13.playlist),
             watched: v13.watched,
-            now_playing: v13.now_playing,
+            now_playing: upgrade_now_playing_v15(&v13.now_playing),
             seek_authority: v13.seek_authority,
             playback_intent: v13.playback_intent,
             series_preference: v13.series_preference,
@@ -459,6 +602,69 @@ impl From<CrdtStateV13> for CrdtState {
             acknowledged_absent: v13.acknowledged_absent,
             marquee: v13.marquee,
             saved_position: LwwMap::default(),
+            series_cursor: LwwMap::default(),
+            series_count: LwwMap::default(),
+            file_duration: LwwMap::default(),
+            protocol_version: crate::net::message::PROTOCOL_VERSION,
+        }
+    }
+}
+
+/// The persisted [`CrdtState`] layout shared by protocol v14–v15:
+/// includes `saved_position`, before v16 reshaped `playlist` to
+/// `PlaylistEntryId`/`PlaylistEntryState`, reshaped `now_playing` to
+/// `NowPlaying`, and appended `series_cursor`, `series_count`, and
+/// `file_duration`. Pinned by `snapshot-v14.bin` and `snapshot-v15.bin`.
+#[derive(Deserialize)]
+struct CrdtStateV15 {
+    playlist: LwwMap<Ed2kHash, Option<PlaylistFileState>>,
+    watched: LwwMap<Ed2kHash, bool>,
+    now_playing: LwwCell<Option<Ed2kHash>>,
+    seek_authority: LwwCell<SeekAuthority>,
+    playback_intent: LwwCell<PlaybackIntent>,
+    series_preference: LwwMap<(UserId, ListEntryId), SeriesPreference>,
+    manual_override: LwwMap<UserId, Option<ManualState>>,
+    file_availability: LwwMap<(UserId, Ed2kHash), FileAvailability>,
+    anidb_metadata: LwwMap<Ed2kHash, Option<AniDbMetadata>>,
+    series_relations: LwwMap<AniDbSeriesId, SeriesRelations>,
+    file_catalog: LwwMap<Ed2kHash, FileCatalogEntry>,
+    list_entries: LwwMap<ListEntryId, SeriesListEntry>,
+    list_next_ep: LwwMap<ListEntryId, NextEpState>,
+    lookup_requests: GSet<FileHashInfo>,
+    chat: GList<ChatMessage>,
+    playback_position: LwwMap<UserId, PlaybackPosition>,
+    acknowledged_absent: GSet<(Ed2kHash, UserId)>,
+    marquee: LwwCell<Option<MarqueeMessage>>,
+    saved_position: LwwMap<Ed2kHash, u64>,
+    /// Read for layout only; the stored value is discarded on upgrade.
+    _protocol_version: u32,
+}
+
+impl From<CrdtStateV15> for CrdtState {
+    fn from(v15: CrdtStateV15) -> Self {
+        CrdtState {
+            playlist: upgrade_playlist_v15(&v15.playlist),
+            watched: v15.watched,
+            now_playing: upgrade_now_playing_v15(&v15.now_playing),
+            seek_authority: v15.seek_authority,
+            playback_intent: v15.playback_intent,
+            series_preference: v15.series_preference,
+            manual_override: v15.manual_override,
+            file_availability: v15.file_availability,
+            anidb_metadata: v15.anidb_metadata,
+            series_relations: v15.series_relations,
+            file_catalog: v15.file_catalog,
+            list_entries: v15.list_entries,
+            list_next_ep: v15.list_next_ep,
+            lookup_requests: v15.lookup_requests,
+            chat: v15.chat,
+            playback_position: v15.playback_position,
+            acknowledged_absent: v15.acknowledged_absent,
+            marquee: v15.marquee,
+            saved_position: v15.saved_position,
+            series_cursor: LwwMap::default(),
+            series_count: LwwMap::default(),
+            file_duration: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -525,9 +731,9 @@ struct CrdtStateUntaggedV6 {
 impl From<CrdtStateUntaggedV6> for CrdtState {
     fn from(v6: CrdtStateUntaggedV6) -> Self {
         CrdtState {
-            playlist: v6.playlist,
+            playlist: upgrade_playlist_v15(&v6.playlist),
             watched: v6.watched,
-            now_playing: v6.now_playing,
+            now_playing: upgrade_now_playing_v15(&v6.now_playing),
             seek_authority: v6.seek_authority,
             playback_intent: v6.playback_intent,
             series_preference: v6.series_preference,
@@ -544,6 +750,9 @@ impl From<CrdtStateUntaggedV6> for CrdtState {
             acknowledged_absent: v6.acknowledged_absent,
             marquee: LwwCell::default(),
             saved_position: LwwMap::default(),
+            series_cursor: LwwMap::default(),
+            series_count: LwwMap::default(),
+            file_duration: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -554,18 +763,19 @@ impl CrdtState {
     /// Encode this state in the **untagged legacy v6** layout (the
     /// pre-envelope on-disk shape), for fabricating migration fixtures
     /// — including from other crates' tests, which cannot reach the
-    /// private [`CrdtStateUntaggedV6`]. Drops any post-v6 fields. Note
-    /// the caveat on [`CrdtStateUntaggedV6`]: nested value shapes ride
-    /// the live types, so a blob from this encoder drifts with the
-    /// decoder it is testing — the checked-in binary fixture
+    /// private [`CrdtStateUntaggedV6`]. Drops any post-v6 fields (and
+    /// any v16 `Series` playlist entries). Note the caveat on
+    /// [`CrdtStateUntaggedV6`]: nested value shapes ride the live types,
+    /// so a blob from this encoder drifts with the decoder it is testing
+    /// — the checked-in binary fixture
     /// (tests/fixtures/snapshot-untagged-v6.bin), not this encoder, is
     /// the drift pin.
     pub fn encode_untagged_v6_for_tests(&self) -> Result<Vec<u8>, crate::wire::WireError> {
         let state = self.clone();
         crate::wire::encode(&CrdtStateUntaggedV6 {
-            playlist: state.playlist,
+            playlist: downgrade_playlist_v15(&state.playlist),
             watched: state.watched,
-            now_playing: state.now_playing,
+            now_playing: downgrade_now_playing_v15(&state.now_playing),
             seek_authority: state.seek_authority,
             playback_intent: state.playback_intent,
             series_preference: state.series_preference,
@@ -636,27 +846,17 @@ impl CrdtState {
     /// (they decode through the frozen [`CrdtStateV10`] arm instead);
     /// v11 and v12 sat here until v14 inserted `saved_position`; with
     /// v13 they now decode through the frozen [`CrdtStateV13`] arm. v14
-    /// is here since v15, which appended a wire-only `PeerInfo` field and
-    /// two `SeekAuthority` variants (appended, so v14 bodies decode as is).
-    pub const LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS: [u32; 1] = [14];
+    /// Empty since v16 reshaped `playlist`/`now_playing` and added the
+    /// series maps; v14–v15 moved to [`FROZEN_LAYOUT_SNAPSHOT_VERSIONS`].
+    pub const LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS: [u32; 0] = [];
 
     /// Older tagged versions decoded by an explicit **frozen-layout**
     /// decode arm in [`decode_snapshot_flagged`](Self::decode_snapshot_flagged)
     /// — a frozen copy of that version's layout plus an upgrade, for a
-    /// bump that *did* reshape persisted state. v7–v10 share one persisted
-    /// layout (v7 → v9 changed only wire messages; v10 appended an enum
-    /// variant — the old `LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS` rationale,
-    /// still pinned by each version's fixture blob) and all four decode
-    /// through [`CrdtStateV10`], frozen when v11 appended
-    /// `SeriesRelations::short_titles`. A future frozen version with a
-    /// *different* layout gets its own struct and arm; adding an arm also
-    /// appends its version here so the exhaustiveness test knows it is
-    /// handled. A frozen version's fixture blob must be captured **at the
-    /// moment of the bump** (the current encoder stops producing its
-    /// bytes) — see tests/fixtures/README.md. v11–v13 share a second
-    /// frozen layout, [`CrdtStateV13`], frozen when v14 inserted
-    /// `saved_position`.
-    pub const FROZEN_LAYOUT_SNAPSHOT_VERSIONS: [u32; 7] = [7, 8, 9, 10, 11, 12, 13];
+    /// bump that *did* reshape persisted state. v7–v10 decode through
+    /// [`CrdtStateV10`], v11–v13 through [`CrdtStateV13`], and v14–v15
+    /// through [`CrdtStateV15`].
+    pub const FROZEN_LAYOUT_SNAPSHOT_VERSIONS: [u32; 9] = [7, 8, 9, 10, 11, 12, 13, 14, 15];
 
     /// [`decode_snapshot`](Self::decode_snapshot), also reporting whether
     /// a **migration** was used (`true` = the blob was written by an
@@ -694,8 +894,10 @@ impl CrdtState {
                 );
                 let state = if version <= 10 {
                     CrdtState::from(crate::wire::decode::<CrdtStateV10>(body)?)
-                } else {
+                } else if version <= 13 {
                     CrdtState::from(crate::wire::decode::<CrdtStateV13>(body)?)
+                } else {
+                    CrdtState::from(crate::wire::decode::<CrdtStateV15>(body)?)
                 };
                 return Ok((state, true));
             }
@@ -785,6 +987,9 @@ impl CrdtState {
             CrdtOp::AcknowledgeAbsent(key) => self.acknowledged_absent.apply(key),
             CrdtOp::Marquee(op) => self.marquee.apply(op),
             CrdtOp::SavedPosition(op) => self.saved_position.apply(op),
+            CrdtOp::SeriesCursor(op) => self.series_cursor.apply(op),
+            CrdtOp::SeriesCount(op) => self.series_count.apply(op),
+            CrdtOp::FileDuration(op) => self.file_duration.apply(op),
         }
     }
 
@@ -810,6 +1015,9 @@ impl CrdtState {
         self.acknowledged_absent.merge(other.acknowledged_absent);
         self.marquee.merge(other.marquee);
         self.saved_position.merge(other.saved_position);
+        self.series_cursor.merge(other.series_cursor);
+        self.series_count.merge(other.series_count);
+        self.file_duration.merge(other.file_duration);
         // Not a CRDT type -- both sides are always the current binary's
         // PROTOCOL_VERSION in practice (the connect-time gate refuses a
         // mismatched peer), so which side wins is moot; `max` is a
@@ -825,10 +1033,10 @@ impl CrdtState {
         &mut self,
         actor: ActorId,
         ts: SharedTimestamp,
-        hash: Ed2kHash,
-        entry: PlaylistFileState,
+        id: PlaylistEntryId,
+        entry: PlaylistEntryState,
     ) -> CrdtOp {
-        CrdtOp::Playlist(map_put(&mut self.playlist, actor, ts, hash, Some(entry)))
+        CrdtOp::Playlist(map_put(&mut self.playlist, actor, ts, id, Some(entry)))
     }
 
     /// Remove a playlist entry by writing a tombstone. Pure LWW: a
@@ -839,9 +1047,9 @@ impl CrdtState {
         &mut self,
         actor: ActorId,
         ts: SharedTimestamp,
-        hash: Ed2kHash,
+        id: PlaylistEntryId,
     ) -> CrdtOp {
-        CrdtOp::Playlist(map_put(&mut self.playlist, actor, ts, hash, None))
+        CrdtOp::Playlist(map_put(&mut self.playlist, actor, ts, id, None))
     }
 
     /// Set a file's group watched flag. Server-only by convention.
@@ -855,17 +1063,17 @@ impl CrdtState {
         CrdtOp::Watched(map_put(&mut self.watched, actor, ts, hash, watched))
     }
 
-    /// Set the now-playing file. (`actor` is unused — standalone LWW
-    /// registers carry no causal metadata — but kept for mutator-API
+    /// Set the now-playing entry and file. (`actor` is unused — standalone
+    /// LWW registers carry no causal metadata — but kept for mutator-API
     /// uniformity.)
     pub fn set_now_playing(
         &mut self,
         actor: ActorId,
         ts: SharedTimestamp,
-        file: Option<Ed2kHash>,
+        now_playing: Option<NowPlaying>,
     ) -> CrdtOp {
         let _ = actor;
-        CrdtOp::NowPlaying(reg_put(&mut self.now_playing, ts, file))
+        CrdtOp::NowPlaying(reg_put(&mut self.now_playing, ts, now_playing))
     }
 
     /// Take or hand over seek authority. (See [`Self::set_now_playing`]
@@ -1078,16 +1286,58 @@ impl CrdtState {
         ))
     }
 
+    /// Write a series playlist entry's cursor (season, episode, pinned
+    /// file, reference filename).
+    pub fn set_series_cursor(
+        &mut self,
+        actor: ActorId,
+        ts: SharedTimestamp,
+        id: SeriesPlaylistId,
+        cursor: SeriesCursor,
+    ) -> CrdtOp {
+        CrdtOp::SeriesCursor(map_put(&mut self.series_cursor, actor, ts, id, cursor))
+    }
+
+    /// Write a series playlist entry's evening episode count `N >= 0`.
+    pub fn set_series_count(
+        &mut self,
+        actor: ActorId,
+        ts: SharedTimestamp,
+        id: SeriesPlaylistId,
+        count: u16,
+    ) -> CrdtOp {
+        CrdtOp::SeriesCount(map_put(&mut self.series_count, actor, ts, id, count))
+    }
+
+    /// Record a file's probed duration (non-zero milliseconds).
+    pub fn set_file_duration(
+        &mut self,
+        actor: ActorId,
+        ts: SharedTimestamp,
+        hash: Ed2kHash,
+        duration_millis: NonZeroU64,
+    ) -> CrdtOp {
+        CrdtOp::FileDuration(map_put(
+            &mut self.file_duration,
+            actor,
+            ts,
+            hash,
+            duration_millis,
+        ))
+    }
+
     // ---- Resolved views.
 
     /// Resolve the whole state to plain values (LWW winners, sorted
     /// playlist, chat in list order). This is what the UI and the derived
     /// state logic consume, and what convergence tests compare.
     pub fn view(&self) -> StateView {
+        let now_playing = resolve_value(&self.now_playing).flatten();
         StateView {
             playlist: self.playlist_entries(),
             watched: map_view(&self.watched),
-            now_playing: resolve_value(&self.now_playing).flatten(),
+            now_playing: now_playing.map(|np| np.file),
+            now_playing_entry: now_playing.map(|np| np.entry),
             now_playing_since: self.now_playing.timestamp(),
             seek_authority: resolve_value(&self.seek_authority),
             playback_intent: resolve_value(&self.playback_intent).unwrap_or(PlaybackIntent::Paused),
@@ -1113,6 +1363,9 @@ impl CrdtState {
                 .read()
                 .and_then(|lww| lww.value.clone().map(|m| (lww.timestamp, m))),
             saved_position: map_view(&self.saved_position),
+            series_cursor: map_view(&self.series_cursor),
+            series_count: map_view(&self.series_count),
+            file_duration: map_view(&self.file_duration),
         }
     }
 }
@@ -1150,6 +1403,9 @@ impl CrdtState {
             map_max(&self.list_next_ep),
             map_max(&self.playback_position),
             map_max(&self.saved_position),
+            map_max(&self.series_cursor),
+            map_max(&self.series_count),
+            map_max(&self.file_duration),
         ]
         .into_iter()
         .max()
@@ -1218,6 +1474,9 @@ impl CrdtState {
             CrdtOp::ListNextEp(op) => guarded!(list_next_ep, op),
             CrdtOp::PlaybackPosition(op) => guarded!(playback_position, op),
             CrdtOp::SavedPosition(op) => guarded!(saved_position, op),
+            CrdtOp::SeriesCursor(op) => guarded!(series_cursor, op),
+            CrdtOp::SeriesCount(op) => guarded!(series_count, op),
+            CrdtOp::FileDuration(op) => guarded!(file_duration, op),
             // Order-free types.
             op @ (CrdtOp::NowPlaying(_)
             | CrdtOp::SeekAuthority(_)
@@ -1278,6 +1537,9 @@ impl CrdtState {
             CrdtOp::ListNextEp(op) => reliable!(list_next_ep, op),
             CrdtOp::PlaybackPosition(op) => reliable!(playback_position, op),
             CrdtOp::SavedPosition(op) => reliable!(saved_position, op),
+            CrdtOp::SeriesCursor(op) => reliable!(series_cursor, op),
+            CrdtOp::SeriesCount(op) => reliable!(series_count, op),
+            CrdtOp::FileDuration(op) => reliable!(file_duration, op),
             // Order-free types are handled by the caller before the map arm;
             // reached only defensively, they apply and rebroadcast.
             other => {
@@ -1359,12 +1621,15 @@ fn glist_changed<T: Ord + Clone>(list: &mut GList<T>, op: glist::Op<T>) -> bool 
 /// Serializable so [`CrdtState::view_hash`] can hash it canonically.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateView {
-    /// Playlist entries in display order.
+    /// Playlist entries in display order (both standalone files and series).
     pub playlist: Vec<crate::playlist::PlaylistEntry>,
     /// Group watched flags.
     pub watched: BTreeMap<Ed2kHash, bool>,
-    /// The currently playing file.
+    /// The currently playing file hash (convenience projection of
+    /// [`NowPlaying::file`]).
     pub now_playing: Option<Ed2kHash>,
+    /// The owning playlist entry of [`Self::now_playing`], if any.
+    pub now_playing_entry: Option<PlaylistEntryId>,
     /// The LWW stamp of the last `now_playing` write (compaction
     /// restamps it without changing the value).
     #[serde(default)]
@@ -1402,6 +1667,112 @@ pub struct StateView {
     pub marquee: Option<(SharedTimestamp, MarqueeMessage)>,
     /// Per-file group saved positions (millis).
     pub saved_position: BTreeMap<Ed2kHash, u64>,
+    /// Per-series playlist cursors.
+    pub series_cursor: BTreeMap<SeriesPlaylistId, SeriesCursor>,
+    /// Per-series evening episode counts (`N >= 0`; absent resolves as `1`).
+    pub series_count: BTreeMap<SeriesPlaylistId, u16>,
+    /// Probed file durations (milliseconds, non-zero).
+    pub file_duration: BTreeMap<Ed2kHash, NonZeroU64>,
+}
+
+impl StateView {
+    /// The combined `(entry, file)` now-playing pair, if anything is
+    /// playing.
+    pub fn now_playing_pair(&self) -> Option<NowPlaying> {
+        Some(NowPlaying {
+            entry: self.now_playing_entry?,
+            file: self.now_playing?,
+        })
+    }
+
+    /// Evening episode count `N` for a series entry (`1` when unwritten).
+    pub fn series_count_of(&self, id: SeriesPlaylistId) -> u16 {
+        self.series_count.get(&id).copied().unwrap_or(1)
+    }
+
+    /// Current cursor for a series entry, if written.
+    pub fn series_cursor_of(&self, id: SeriesPlaylistId) -> Option<&SeriesCursor> {
+        self.series_cursor.get(&id)
+    }
+
+    /// Known duration for `hash`: checks `file_duration` first, then any
+    /// standalone `File` playlist entry, then `file_catalog`.
+    pub fn duration_of(&self, hash: Ed2kHash) -> Option<NonZeroU64> {
+        if let Some(&dur) = self.file_duration.get(&hash) {
+            return Some(dur);
+        }
+        if let Some(dur) =
+            self.playlist
+                .iter()
+                .find_map(|entry| match (entry.id, &entry.state.kind) {
+                    (
+                        PlaylistEntryId::File(h),
+                        PlaylistEntryKind::File {
+                            duration_millis, ..
+                        },
+                    ) if h == hash => *duration_millis,
+                    _ => None,
+                })
+        {
+            return Some(dur);
+        }
+        self.file_catalog
+            .get(&hash)
+            .and_then(|entry| entry.duration_millis)
+    }
+
+    /// Best known filename for `hash`: standalone playlist entry first,
+    /// then `file_catalog`.
+    pub fn filename_of(&self, hash: Ed2kHash) -> Option<&str> {
+        if let Some(name) =
+            self.playlist
+                .iter()
+                .find_map(|entry| match (entry.id, &entry.state.kind) {
+                    (PlaylistEntryId::File(h), PlaylistEntryKind::File { filename, .. })
+                        if h == hash =>
+                    {
+                        Some(filename.as_str())
+                    }
+                    _ => None,
+                })
+        {
+            return Some(name);
+        }
+        self.file_catalog
+            .get(&hash)
+            .map(|entry| entry.filename.as_str())
+    }
+
+    /// Best known byte size for `hash`: standalone playlist entry first,
+    /// then `file_catalog`.
+    pub fn size_of(&self, hash: Ed2kHash) -> Option<u64> {
+        if let Some(size) =
+            self.playlist
+                .iter()
+                .find_map(|entry| match (entry.id, &entry.state.kind) {
+                    (PlaylistEntryId::File(h), PlaylistEntryKind::File { size_bytes, .. })
+                        if h == hash =>
+                    {
+                        Some(*size_bytes)
+                    }
+                    _ => None,
+                })
+        {
+            return Some(size);
+        }
+        self.file_catalog.get(&hash).map(|entry| entry.size_bytes)
+    }
+
+    /// Combined `(filename, size_bytes, duration_millis)` for `hash`,
+    /// sourcing from standalone playlist entries, `file_catalog`, and
+    /// `file_duration`.
+    pub fn file_info(&self, hash: Ed2kHash) -> Option<FileCatalogEntry> {
+        Some(FileCatalogEntry {
+            filename: self.filename_of(hash)?.to_owned(),
+            size_bytes: self.size_of(hash)?,
+            duration_millis: self.duration_of(hash),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1485,7 +1856,11 @@ mod tests {
     #[test]
     fn layout_compatible_tagged_versions_migrate_and_others_refuse() {
         let mut state = CrdtState::new();
-        reg_put(&mut state.now_playing, ts(1), Some(hash(1)));
+        reg_put(
+            &mut state.now_playing,
+            ts(1),
+            Some(NowPlaying::file(hash(1))),
+        );
         map_put(&mut state.watched, A1, ts(2), hash(1), true);
         let blob = state.encode_snapshot().unwrap();
         let retag = |version: u32| {
@@ -1628,8 +2003,8 @@ mod tests {
         // monotonic timestamps — max(shared_now, last_issued + 1) —
         // a Phase 4 requirement (see docs/sync-state.md).
         let mut state = CrdtState::new();
-        state.set_now_playing(A1, ts(100), Some(hash(1)));
-        state.set_now_playing(A1, ts(50), Some(hash(2)));
+        state.set_now_playing(A1, ts(100), Some(NowPlaying::file(hash(1))));
+        state.set_now_playing(A1, ts(50), Some(NowPlaying::file(hash(2))));
         assert_eq!(state.view().now_playing, Some(hash(1)));
     }
 
@@ -1651,29 +2026,33 @@ mod tests {
         let put = r1.set_playlist_entry(
             A1,
             ts(1),
-            hash(1),
-            PlaylistFileState {
+            PlaylistEntryId::File(hash(1)),
+            PlaylistEntryState {
                 position: crdts::Identifier::between(None, None, A1),
                 added_by: UserId::new("a"),
-                filename: "ep.mkv".into(),
-                size_bytes: 1,
-                duration_millis: None,
+                kind: PlaylistEntryKind::File {
+                    filename: "ep.mkv".into(),
+                    size_bytes: 1,
+                    duration_millis: None,
+                },
             },
         );
         r2.apply(put);
 
         // r1 removes (ts 3) while r2 concurrently rewrites (ts 2).
-        let rm = r1.remove_playlist_entry(A1, ts(3), hash(1));
+        let rm = r1.remove_playlist_entry(A1, ts(3), PlaylistEntryId::File(hash(1)));
         let update = r2.set_playlist_entry(
             A2,
             ts(2),
-            hash(1),
-            PlaylistFileState {
+            PlaylistEntryId::File(hash(1)),
+            PlaylistEntryState {
                 position: crdts::Identifier::between(None, None, A2),
                 added_by: UserId::new("b"),
-                filename: "ep.mkv".into(),
-                size_bytes: 2,
-                duration_millis: None,
+                kind: PlaylistEntryKind::File {
+                    filename: "ep.mkv".into(),
+                    size_bytes: 2,
+                    duration_millis: None,
+                },
             },
         );
         r1.apply(update);

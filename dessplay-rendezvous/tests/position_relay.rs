@@ -228,7 +228,7 @@ async fn a_non_position_op_still_relays_reliably() {
     let op = local.set_now_playing(
         ActorId::session("kim", 1),
         SharedTimestamp(1_700_000_000_001),
-        Some(Ed2kHash([7; 16])),
+        Some(dessplay_core::types::NowPlaying::file(Ed2kHash([7; 16]))),
     );
     let frame = wire::encode(&WireMessage::Control(ServerControl::StateOp { epoch, op })).unwrap();
     kim.send_control(&frame).await.expect("send now-playing");

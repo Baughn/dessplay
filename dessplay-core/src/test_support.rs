@@ -25,10 +25,10 @@
 use crate::playlist::NewPlaylistEntry;
 use crate::state::{CrdtOp, CrdtState};
 use crate::types::{
-    ActorId, AniDbMetadata, AniDbSeriesId, ChatMessage, Ed2kHash, FileAvailability, FileHashInfo,
-    ListEntryId, ListStatus, ManualState, MarqueeMessage, MetadataSource, NextEpState,
-    PlaybackPosition, SeriesListEntry, SeriesRelation, SeriesRelations, SeriesWatchState,
-    SharedTimestamp, UserId,
+    ActorId, AniDbMetadata, AniDbSeriesId, ChatMessage, Ed2kHash, EpisodeKey, FileAvailability,
+    FileHashInfo, ListEntryId, ListStatus, ManualState, MarqueeMessage, MetadataSource,
+    NextEpState, NowPlaying, PlaybackPosition, PlaylistEntryId, SeriesCursor, SeriesListEntry,
+    SeriesPlaylistId, SeriesRelation, SeriesRelations, SeriesWatchState, SharedTimestamp, UserId,
 };
 use std::num::NonZeroU64;
 
@@ -69,6 +69,8 @@ pub const USERS: u8 = 4;
 pub const SERIES: u8 = 4;
 /// Number of distinct List entries scripts draw from.
 pub const LIST_ENTRIES: u8 = 4;
+/// Number of distinct series playlist entries scripts draw from.
+pub const SERIES_PLAYLIST_IDS: u8 = 3;
 
 /// Deterministic file hash for a small index.
 pub fn file(i: u8) -> Ed2kHash {
@@ -93,6 +95,20 @@ pub fn series(i: u8) -> AniDbSeriesId {
 /// Deterministic List entry id for a small index.
 pub fn list_entry(i: u8) -> ListEntryId {
     ListEntryId((i % LIST_ENTRIES) as u128 + 1)
+}
+
+/// Deterministic series playlist id for a small index.
+pub fn series_playlist_id(i: u8) -> SeriesPlaylistId {
+    SeriesPlaylistId((i % SERIES_PLAYLIST_IDS) as u128 + 1)
+}
+
+/// Deterministic playlist entry id from a `(is_series, index)` selector.
+pub fn playlist_entry_id(is_series: bool, index: u8) -> PlaylistEntryId {
+    if is_series {
+        PlaylistEntryId::Series(series_playlist_id(index))
+    } else {
+        PlaylistEntryId::File(file(index))
+    }
 }
 
 /// One scripted intention against the shared state.
@@ -247,6 +263,65 @@ pub enum ScriptOp {
         /// Position in millis.
         millis: u32,
     },
+    /// Add a series structural entry after another entry (`None` = front).
+    AddSeries {
+        /// Series playlist entry index.
+        series_entry: u8,
+        /// Anchor AniDB series index.
+        anchor_series: u8,
+        /// Anchor entry index, if any.
+        after: Option<u8>,
+        /// Whether `after` names a series entry (else a file entry).
+        after_is_series: bool,
+    },
+    /// Move a series entry after another entry (`None` = front).
+    MoveSeries {
+        /// Series playlist entry index.
+        series_entry: u8,
+        /// Anchor entry index, if any.
+        after: Option<u8>,
+        /// Whether `after` names a series entry (else a file entry).
+        after_is_series: bool,
+    },
+    /// Remove a series entry.
+    RemoveSeries {
+        /// Series playlist entry index.
+        series_entry: u8,
+    },
+    /// Set now-playing to a series entry playing a concrete file.
+    SetNowPlayingSeries {
+        /// Series playlist entry index.
+        series_entry: u8,
+        /// Concrete file index.
+        file: u8,
+    },
+    /// Set a series entry's cursor.
+    SetSeriesCursor {
+        /// Series playlist entry index.
+        series_entry: u8,
+        /// Season AniDB series index.
+        season: u8,
+        /// Episode category selector (0 = regular, 1 = special, else None/parked).
+        ep_category: u8,
+        /// Episode number (1..=12).
+        ep_num: u8,
+        /// Optional pinned file index.
+        selected_file: Option<u8>,
+    },
+    /// Set a series entry's tonight count `N`.
+    SetSeriesCount {
+        /// Series playlist entry index.
+        series_entry: u8,
+        /// Episode count `N` (0..=4).
+        count: u8,
+    },
+    /// Set a file's probed duration.
+    SetFileDuration {
+        /// File index.
+        file: u8,
+        /// Duration in millis (0 maps to 1_440_000).
+        duration_millis: u32,
+    },
 }
 
 /// A scripted step: who does what, when.
@@ -282,7 +357,7 @@ pub fn apply_step(state: &mut CrdtState, step: &ScriptStep) -> (u8, CrdtOp) {
     let ts = SharedTimestamp(step.ts as u64);
     let op = match &step.op {
         ScriptOp::AddPlaylist { file: f, after } => {
-            let anchor = after.map(file);
+            let anchor = after.map(|a| PlaylistEntryId::File(file(a)));
             state.add_playlist_entry_after(
                 a,
                 ts,
@@ -297,8 +372,13 @@ pub fn apply_step(state: &mut CrdtState, step: &ScriptStep) -> (u8, CrdtOp) {
             )
         }
         ScriptOp::MovePlaylist { file: f, after } => {
-            let anchor = after.map(file);
-            match state.move_playlist_entry_after(a, ts, file(*f), anchor.as_ref()) {
+            let anchor = after.map(|a| PlaylistEntryId::File(file(a)));
+            match state.move_playlist_entry_after(
+                a,
+                ts,
+                PlaylistEntryId::File(file(*f)),
+                anchor.as_ref(),
+            ) {
                 Some(op) => op,
                 // Entry absent (or anchor == file): fall back to a chat
                 // message so every step yields exactly one op.
@@ -309,9 +389,13 @@ pub fn apply_step(state: &mut CrdtState, step: &ScriptStep) -> (u8, CrdtOp) {
                 }),
             }
         }
-        ScriptOp::RemovePlaylist { file: f } => state.remove_playlist_entry(a, ts, file(*f)),
+        ScriptOp::RemovePlaylist { file: f } => {
+            state.remove_playlist_entry(a, ts, PlaylistEntryId::File(file(*f)))
+        }
         ScriptOp::SetWatched { file: f, watched } => state.set_watched(a, ts, file(*f), *watched),
-        ScriptOp::SetNowPlaying { file: f } => state.set_now_playing(a, ts, f.map(file)),
+        ScriptOp::SetNowPlaying { file: f } => {
+            state.set_now_playing(a, ts, f.map(|h| NowPlaying::file(file(h))))
+        }
         ScriptOp::SetSeekAuthority { authority } => state.set_seek_authority(
             a,
             ts,
@@ -505,6 +589,104 @@ pub fn apply_step(state: &mut CrdtState, step: &ScriptStep) -> (u8, CrdtOp) {
         ),
         ScriptOp::SetSavedPosition { file: f, millis } => {
             state.set_saved_position(a, ts, file(*f), *millis as u64)
+        }
+        ScriptOp::AddSeries {
+            series_entry,
+            anchor_series,
+            after,
+            after_is_series,
+        } => {
+            let anchor = after.map(|i| playlist_entry_id(*after_is_series, i));
+            state.add_series_entry_after(
+                a,
+                ts,
+                anchor.as_ref(),
+                series_playlist_id(*series_entry),
+                user(actor_index),
+                series(*anchor_series),
+            )
+        }
+        ScriptOp::MoveSeries {
+            series_entry,
+            after,
+            after_is_series,
+        } => {
+            let anchor = after.map(|i| playlist_entry_id(*after_is_series, i));
+            match state.move_playlist_entry_after(
+                a,
+                ts,
+                PlaylistEntryId::Series(series_playlist_id(*series_entry)),
+                anchor.as_ref(),
+            ) {
+                Some(op) => op,
+                None => state.append_chat(ChatMessage {
+                    timestamp: ts,
+                    sender: user(actor_index),
+                    text: format!("noop move series {series_entry}"),
+                }),
+            }
+        }
+        ScriptOp::RemoveSeries { series_entry } => state.remove_playlist_entry(
+            a,
+            ts,
+            PlaylistEntryId::Series(series_playlist_id(*series_entry)),
+        ),
+        ScriptOp::SetNowPlayingSeries {
+            series_entry,
+            file: f,
+        } => state.set_now_playing(
+            a,
+            ts,
+            Some(NowPlaying::series(
+                series_playlist_id(*series_entry),
+                file(*f),
+            )),
+        ),
+        ScriptOp::SetSeriesCursor {
+            series_entry,
+            season,
+            ep_category,
+            ep_num,
+            selected_file,
+        } => {
+            let episode = match ep_category % 3 {
+                0 => Some(EpisodeKey::regular(u64::from(ep_num % 12) + 1)),
+                1 => Some(EpisodeKey::special(u64::from(ep_num % 4) + 1)),
+                _ => None,
+            };
+            let cursor = SeriesCursor {
+                season: series(*season),
+                episode,
+                selected_file: selected_file.map(file),
+                reference_filename: selected_file.map(|f| format!("file{}.mkv", f % FILES)),
+            };
+            state.set_series_cursor(a, ts, series_playlist_id(*series_entry), cursor)
+        }
+        ScriptOp::SetSeriesCount {
+            series_entry,
+            count,
+        } => state.set_series_count(
+            a,
+            ts,
+            series_playlist_id(*series_entry),
+            u16::from(count % 5),
+        ),
+        ScriptOp::SetFileDuration {
+            file: f,
+            duration_millis,
+        } => {
+            let dur =
+                NonZeroU64::new(u64::from(*duration_millis)).or_else(|| NonZeroU64::new(1_440_000));
+            if let Some(d) = dur {
+                state.set_file_duration(a, ts, file(*f), d)
+            } else {
+                // Unreachable since 1_440_000 is non-zero.
+                state.append_chat(ChatMessage {
+                    timestamp: ts,
+                    sender: user(actor_index),
+                    text: "noop dur".into(),
+                })
+            }
         }
     };
     (actor_index, op)

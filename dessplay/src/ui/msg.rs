@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use dessplay_core::franchise::FranchiseKey;
 use dessplay_core::types::{
-    AniDbSeriesId, Ed2kHash, ListEntryId, NextEpState, SeriesListEntry, UserId,
+    AniDbSeriesId, Ed2kHash, EpisodeKey, ListEntryId, NextEpState, PlaylistEntryId,
+    SeriesListEntry, SeriesPlaylistId, UserId,
 };
 
 use crate::config::Settings;
@@ -59,17 +60,57 @@ pub enum Msg {
     SetNotWatching(UserId),
 
     // Playlist pane
-    /// Set now-playing to this entry.
-    PlaySelected(Ed2kHash),
-    /// Open the file browser to add after this entry (`None` = append
-    /// from the [Add New] row, which anchors to the end).
-    AddFileAfter(Option<Ed2kHash>),
+    /// Set now-playing to this entry (for an `N == 0` series entry, bumps `N`
+    /// to `1` and sets now-playing; if the series is already playing, opens
+    /// the episode picker).
+    PlaySelected(PlaylistEntryId),
+    /// Open the episode browser pre-focused on a series entry to pick a
+    /// different season, episode, or file variant without switching
+    /// now-playing (`e`, or `Enter` on an already-playing series entry).
+    PickSeriesEpisode(PlaylistEntryId),
+    /// Adjust a series entry's evening episode count by `+1` or `-1` (`+`/`-`).
+    AdjustSeriesCount {
+        /// The series entry.
+        id: SeriesPlaylistId,
+        /// Signed step (`+1` or `-1`).
+        delta: i8,
+    },
+    /// Open the series browser (when the selected entry has a series in a
+    /// franchise with known files) or the file browser to add after this entry
+    /// (`None` = append from the `[Add New]` row).
+    AddAfter(Option<PlaylistEntryId>),
     /// Open the Nyaa search/active-import modal, anchored after this row.
-    OpenNyaa(Option<Ed2kHash>),
-    /// Episode browser: add this file (by hash) to the playlist. The file
-    /// may or may not be held locally; if not, it downloads.
+    OpenNyaa(Option<PlaylistEntryId>),
+    /// Episode browser (`f`, or `Enter` on an unlinked/unnumbered file): add a
+    /// standalone file entry (by hash) to the playlist after `after`.
     EpisodeChosen {
         /// The chosen file's ed2k hash.
+        hash: Ed2kHash,
+        /// Insert after this playlist entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
+    },
+    /// Episode browser (`Enter` in Add mode on an AniDB-linked episode): add a
+    /// series entry starting at `(series, episode, hash)` with `N = 1`.
+    SeriesChosen {
+        /// The chosen AniDB season.
+        series: AniDbSeriesId,
+        /// The chosen episode within `series`.
+        episode: EpisodeKey,
+        /// The chosen concrete file variant.
+        hash: Ed2kHash,
+        /// Insert after this playlist entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
+    },
+    /// Episode browser (`Enter` in Retarget mode): move an existing series
+    /// entry's cursor to a different season, episode, or file variant.
+    SeriesRetargeted {
+        /// The series playlist entry being retargeted.
+        entry_id: SeriesPlaylistId,
+        /// The newly chosen AniDB season.
+        series: AniDbSeriesId,
+        /// The newly chosen episode (`None` for an unnumbered file).
+        episode: Option<EpisodeKey>,
+        /// The chosen concrete file variant.
         hash: Ed2kHash,
     },
     /// Episode browser (`w`): cycle the group watched flag for one file
@@ -95,19 +136,19 @@ pub enum Msg {
     /// head) — `J`/`K` one step, or a finished mouse drag.
     MoveEntry {
         /// The entry being moved.
-        hash: Ed2kHash,
+        id: PlaylistEntryId,
         /// The entry it now follows.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Tombstone an entry.
-    RemoveEntry(Ed2kHash),
+    RemoveEntry(PlaylistEntryId),
     /// Open the manual-mapping browser for a playlist entry (`M`).
     MapFile(Ed2kHash),
     /// Archive the selected cached file into the library (`A`).
     ArchiveFile(Ed2kHash),
     /// Cycle this entry's series watch state (`w`): Maybe -> Watching ->
     /// NotWatching -> ...
-    CycleSeriesWatch(Ed2kHash),
+    CycleSeriesWatch(PlaylistEntryId),
 
     // Modals
     /// Close the topmost modal.
@@ -128,9 +169,8 @@ pub enum Msg {
     FileChosen {
         /// The chosen file.
         path: PathBuf,
-        /// Insert after this entry (`None` = front... `None` from the
-        /// [Add New] row means append; the dispatcher resolves it).
-        after: Option<Ed2kHash>,
+        /// Insert after this entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
     },
     /// File browser: the sort toggle was pressed (design.md #8).
     ToggleBrowserSort,
@@ -177,7 +217,7 @@ pub enum Msg {
         /// Checked single-file search results in feed order.
         results: Vec<crate::torrent::nyaa::NyaaBrowseResult>,
         /// Playlist anchor captured when search opened.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Nyaa active-import list: cancel the selected download.
     CancelNyaaImport(crate::torrent::engine::TorrentImportId),
@@ -218,9 +258,13 @@ impl Msg {
             Msg::ToggleAway(_) => "ToggleAway",
             Msg::SetNotWatching(_) => "SetNotWatching",
             Msg::PlaySelected(_) => "PlaySelected",
-            Msg::AddFileAfter(_) => "AddFileAfter",
+            Msg::PickSeriesEpisode(_) => "PickSeriesEpisode",
+            Msg::AdjustSeriesCount { .. } => "AdjustSeriesCount",
+            Msg::AddAfter(_) => "AddAfter",
             Msg::OpenNyaa(_) => "OpenNyaa",
             Msg::EpisodeChosen { .. } => "EpisodeChosen",
+            Msg::SeriesChosen { .. } => "SeriesChosen",
+            Msg::SeriesRetargeted { .. } => "SeriesRetargeted",
             Msg::ToggleEpisodeWatched { .. } => "ToggleEpisodeWatched",
             Msg::SetEpisodesWatched { .. } => "SetEpisodesWatched",
             Msg::MoveEntry { .. } => "MoveEntry",
@@ -262,7 +306,7 @@ pub enum BrowseRequest {
     /// The playlist-add browser (`a`, or Enter on [Add New]).
     Add {
         /// Anchor entry; `None` = append at the end.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// The manual-mapping browser (`M`).
     Map {
@@ -302,7 +346,7 @@ pub enum UserAction {
         paths: Vec<PathBuf>,
         /// Anchor entry; `None` = append at the end (or front when the
         /// playlist is empty).
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Add a file to the playlist by hash, using the synced file catalog
     /// for its identity (the user may not hold it locally).
@@ -310,7 +354,7 @@ pub enum UserAction {
         /// The file's ed2k hash.
         hash: Ed2kHash,
         /// Anchor entry; `None` = append at the end.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Search Nyaa's anime category.
     SearchNyaa {
@@ -342,7 +386,7 @@ pub enum UserAction {
         /// Inspected search result.
         result: crate::torrent::nyaa::NyaaBrowseResult,
         /// Playlist anchor captured when search opened.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Cancel a pending Nyaa import.
     CancelNyaaImport {

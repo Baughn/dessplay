@@ -1,6 +1,6 @@
 # DessPlay Design Document
 
-Last updated: 2026-11-05
+Last updated: 2026-12-18
 
 A synchronized video player for watch parties. Terminal-first, built for
 reliability over flaky connections. Server-coordinated, including relayed
@@ -231,10 +231,16 @@ sync state with each other. See [network-design.md](network-design.md).
      cursor opens on the first season with an unwatched file
      (why: [decisions](decisions.md#episode-browser-season-tree-shape-and-dimming)).
      Select a season to see its episodes.
-5. In the Episode Browser, press `Enter` on an episode to add it to the
-   playlist. If you have the file locally it resolves Ready; if you don't, it
-   is added anyway (using the file catalog's identity) and downloads like any
-   other missing file. Press `Esc`/`Backspace` to go back.
+5. In the Episode Browser, press `Enter` on an episode or copy to add it as a
+   **Series entry** (`N = 1`, starting at that season, episode, and chosen
+   variant — or retargeting the franchise's existing series entry if one is
+   already on the playlist; unlinked or unnumbered files add as a standalone
+   File). Press `f` to add the selected episode/copy as a **standalone File
+   entry** instead (individual file adds never auto-convert to series entries).
+   If you have the file locally it resolves Ready; if you don't, it is added
+   anyway (using the file catalog's identity) and downloads like any other
+   missing file. Press `Esc`/`Backspace` to go back (returning to the season
+   list preserves the season cursor).
    - Episodes are grouped by AniDB episode identity: most episodes have
      exactly one known file and render as a single line ("Episode 03
      `[Judas] Frieren - 03.mkv` Baughn Nero Kim"); when several files
@@ -266,14 +272,17 @@ sync state with each other. See [network-design.md](network-design.md).
 
 **From scratch:**
 1. Press `Tab` to focus the **Playlist** pane (bottom-right)
-2. Press `a` to add a file
-3. The browser opens **on the selected entry's local file** when it has
-   one; otherwise it opens at the media roots
-   (why: [decisions](decisions.md#add-browser-opens-on-the-selected-entrys-file))
-4. Navigate your media root directories — directories are colorized,
-   and files you (or the group) have watched are greyed out, matching
-   the playlist's muting
-5. Or **type to search**: any typed text filters the *whole library
+2. Press `a` to add an entry:
+   - If the selected playlist entry is a **Series entry**, or a standalone
+     **File entry** linked to an AniDB franchise with browsable episodes, `a`
+     opens the **Episode Browser** pre-focused on that show/season/file.
+   - Otherwise `a` opens the **File Browser** (starting on the selected entry's
+     local file when it has one, or at the media roots;
+     why: [decisions](decisions.md#add-browser-opens-on-the-selected-entrys-file)).
+3. In the File Browser, navigate your media root directories — directories are
+   colorized, and files you (or the group) have watched are greyed out,
+   matching the playlist's muting
+4. Or **type to search**: any typed text filters the *whole library
    index* recursively (the shared fuzzy matcher over root-relative
    paths, so deep hierarchies don't hide anything). Matching directories
    list first — e.g. `haibane` finds `Anime/Purgatory/Haibane Renmei` —
@@ -284,7 +293,46 @@ sync state with each other. See [network-design.md](network-design.md).
    indexed are found by navigation, not search. The manual-map browser
    searches the same way; the media-root *directory picker* does not
    (its `s` key stays live, and the whole filesystem has no index).
-6. Select file to add. (Enter)
+5. Select file to add. (Enter)
+
+**Playlist entries (Series vs. File):**
+
+Each playlist row is either a **Series entry** (AniDB-linked shows) or a
+**standalone File entry** (unlinked files, dragged/pasted files, Nyaa imports,
+or explicit `f` adds from the Episode Browser). Every entry takes one cursor
+stop in the Playlist pane:
+
+- **Series entry**: tracks a cursor `(season, episode, optional pinned file
+  variant)` and an evening episode count **`N`** (default `1`, adjustable with
+  `+`/`=` and `-`, clamped to `0..=20`).
+  - **`N = 0`**: renders as one dim line (`series title`, `(0)`, next-episode
+    hint, watch tag). The show stays parked on the playlist without queueing
+    or prefetching any episodes until raised back up or played.
+  - **`N = 1`**: renders as one compact line (short series title, episode /
+    filename, download / `temp` / watch columns).
+  - **`N >= 2`**: renders a header line plus indented episode sub-rows
+    (`N + 1` lines) showing the consecutive episodes queued for tonight.
+  - **Variant resolution**: slot 0 honours the cursor's pinned `selected_file`
+    (so newly cataloged encodes never hijack an active episode). Follow-up
+    slots `+1..+(N-1)` walk forward and pick the catalog variant with minimum
+    Levenshtein distance to the preceding slot's filename (tiebroken by
+    filename, then content hash) using only synced state, stopping at the
+    first missing/unreleased episode without skipping gaps.
+  - **Selecting & retargeting**: `Enter` on an inactive series entry plays its
+    head episode (bumping `N = 0` to `1`; if the cursor has no cataloged file
+    yet, it opens the Episode Browser instead of doing nothing). `Enter` on an
+    **already-playing** series entry opens the Episode Browser in **retarget**
+    mode to pick a different season, episode, or file variant (reloading
+    paused if the chosen file differs, and bumping `N = 0` to `1`). `e` opens
+    the same picker on any series entry without switching now-playing to a
+    non-playing entry (if already playing, reloads paused on file change). `w`
+    cycles series commitment even when `N = 0`.
+- **Standalone File entry**: a single pinned file; never auto-converted to a
+  series entry. (Existing AniDB-linked playlists were collapsed into series
+  entries once at the protocol v16 server upgrade, keeping unlinked files as
+  standalone entries and setting all-watched shows to `N = 0` at their next
+  episode.)
+  (why: [decisions](decisions.md#playlist-series-entries-unified-enum-with-split-lww-maps-2026-12-18))
 
 **From Nyaa:**
 1. With the Playlist pane focused, press `n`. This requires the
@@ -767,7 +815,7 @@ chat OSD, and survives player relaunches
    user counts if they were present just before the change, and in the
    last-viewer case that includes the user who is leaving. With an even
    count, the median is the mean of the two middle values. If the median
-   is at or past **85%** of the playlist entry's duration (the same
+   is at or past **85%** of the file's known duration (the same
    threshold as personal watched, see [Watch Tracking](#watch-tracking)),
    the saved position is **0**, so a finished or nearly finished file
    starts from the top next time. With no known duration, the median is
@@ -784,30 +832,44 @@ chat OSD, and survives player relaunches
    absent user's sample is arbitrarily stale
    (why: [decisions](decisions.md#saved-position-per-file)).
 6. Seeks are debounced (1500ms) -- only broadcast after the user stops scrubbing
-7. **EOF** advances the synced now-playing pointer to the next playlist entry.
-   The server initiates this (it is the authoritative entity for "file ended"):
-   clients whose player reaches end-of-file send an `EofReached { file }` report
-   to the server; when the server receives the first report matching the current
-   now-playing file from a present, watching user -- Ready (committed) or
-   Maybe, but not a seeder and not one whose derived state is Not Watching,
-   Away, or (manually) Paused -- it marks the file watched,
-   advances now-playing, sets playback intent to Paused (the next episode
-   loads paused; anyone presses play when ready), and takes seek authority.
-   Later duplicate reports no
-   longer match now-playing and are ignored, making the transition idempotent.
-   Files are **not** removed from the playlist on EOF -- they remain visible
-   in muted colors as play history. Users can select any entry with Enter to
-   set it as now-playing. A manual selection of a **different** file mirrors
-   the playback-state half of the EOF transition: it loads the new file
-   **paused at its saved position** (0 if it has none; see Saved
-   position above) -- the client writes playback intent Paused
-   alongside the now-playing change, and the server resets seek authority to
-   Server on the now-playing op -- so the group presses play when ready, just
-   like an EOF advance. It does **not** mark the abandoned file watched or
-   advance The List
+7. **EOF** advances playback on the server (the authoritative entity for
+   "file ended"): clients whose player reaches end-of-file send an
+   `EofReached { file }` report to the server; when the server receives the
+   first report matching the current now-playing file from a present, watching
+   user -- Ready (committed) or Maybe, but not a seeder and not one whose
+   derived state is Not Watching, Away, or (manually) Paused -- it records the
+   saved position (0 past 85%), marks the file watched, auto-advances The
+   List's `next_ep`, sets playback intent to Paused (the next episode loads
+   paused; anyone presses play when ready), takes seek authority, and advances
+   now-playing:
+   - **Standalone File entry**: remains on the playlist in muted colors as
+     play history; now-playing moves to the next playable playlist entry
+     (skipping `N = 0` and parked series, clearing now-playing at the end).
+   - **Series entry**: advances the series cursor by one episode along
+     `Regular episodes -> season S specials (cataloged) -> direct Sequel
+     Regular 1 -> its S specials`, skipping `C`/`T`/`P`/Other extras and
+     `SideStory`/`Summary` branches (if the finished episode was a manual
+     `C`/`T`/`P`/unnumbered pick, the cursor parks).
+     - When **`N >= 2`**: decrements `N` by 1 (`N -> N - 1`, stopping at `1`)
+       and sets now-playing to the newly resolved head episode (if that
+       episode is missing/unreleased, parks the cursor and moves now-playing
+       to the next playable playlist entry).
+     - When **`N <= 1`**: leaves `N` unchanged (`N = 1` stays `1`; `0` is
+       only set manually with `-`) and moves now-playing to the next playable
+       playlist entry (or clears now-playing at the end).
+   Later duplicate reports no longer match now-playing and are ignored, making
+   the transition idempotent. Users can select any entry with Enter to set it
+   as now-playing. A manual selection of a **different** file mirrors the
+   playback-state half of the EOF transition: it loads the new file **paused
+   at its saved position** (0 if it has none; see Saved position above) -- the
+   client writes playback intent Paused alongside the now-playing change, and
+   the server resets seek authority to Server on the now-playing op -- so the
+   group presses play when ready, just like an EOF advance. It does **not**
+   mark the abandoned file watched or advance The List
    (why: [decisions](decisions.md#manual-select-does-not-mark-watched)).
-   Re-selecting the entry that is already now-playing is not a transition
-   and does not pause.
+   Re-selecting a standalone File that is already now-playing is a no-op and
+   does not pause; pressing Enter on an already-playing Series entry opens the
+   Episode Browser to retarget it.
 
 ### Before Playback Starts
 
@@ -3999,11 +4061,12 @@ send only changed cells.
 | `e` | Series (List mode) | Edit entry (modal) |
 | `n` | Series (List mode) | Edit the entry's `nero_name` (minimal single-field editor; empty clears) |
 | `l` | Series (List mode) | Link entry to AniDB (search modal) |
-| `Enter` | Episode Browser | Select season (cursor on its first unwatched row — for a multi-copy episode, on the copy whose name is nearest the file actually played for the previous episode, else its header) / choose an episode or copy; no-op on a header row |
+| `Enter` | Episode Browser | Select season (cursor on its first unwatched row — for a multi-copy episode, on the copy whose name is nearest the file actually played for the previous episode, else its header) / add as Series entry (or retarget existing Series entry); no-op on a header row |
+| `f` | Episode Browser (Add) | Add the selected episode/copy as a standalone File entry instead of a Series entry |
 | `w` | Episode Browser | Cycle the group watched flag: the selected file, or every copy of the episode on a header row; marking moves the cursor to the next episode. On a season row: mark every known file of the season (unmark, if all already show watched), behind a y/n confirmation |
 | `y` / `Enter`, `n` / `Esc` | Confirm | Answer a confirmation (other keys are ignored) |
 | `PgUp` / `PgDn` | Episode Browser | Move the selection by a page |
-| `Esc` / `Backspace` | Episode Browser | Go back (episodes -> seasons -> close) |
+| `Esc` / `Backspace` | Episode Browser | Go back (episodes -> seasons, preserving season cursor -> close) |
 | `Enter` | File Browser | Open directory / choose file (add or map) |
 | `Backspace` | File Browser | Up one level (from the roots listing, close); while searching, delete a search character |
 | `Esc` | File Browser | Cancel; while searching, clear the search |
@@ -4013,15 +4076,17 @@ send only changed cells.
 | `s` | File Browser (directory picker) | Select the current directory |
 | `a` | Users | Mark selected user as Away (or clear an Away you set) |
 | `n` | Users | Mark selected user NotWatching for the now-playing series (works on a known-offline row too) |
-| `Enter` | Playlist | Play selected entry (or open file browser on [Add New]) |
-| `a` | Playlist | Add file (insert after selected entry) |
+| `Enter` | Playlist | Play selected entry (bumping a `N = 0` Series to `1`; opens Episode Browser on an already-playing or parked Series; opens file browser on `[Add New]`) |
+| `e` | Playlist | Open Episode Browser to pick a different season/episode/variant for the selected Series entry (without switching now-playing to a non-playing entry; if already playing, reloads paused on file change) |
+| `+` / `=` , `-` | Playlist | Increment / decrement the selected Series entry's evening episode count `N` (`0..=20`; `0` pauses/parks it) |
+| `a` | Playlist | Insert after selected entry: opens Episode Browser on a Series or an AniDB-linked File with browsable episodes, else File Browser |
 | `n` | Playlist | Search Nyaa for a single-file anime torrent; reopen to manage/cancel active imports |
 | Paste | Playlist | Add a pasted existing-file path (insert after selected entry); any other paste goes to the chat input instead |
 | `d` | Playlist | Remove selected entry |
-| `w` | Playlist | Cycle the selected entry's series watch state: Maybe -> Watching -> NotWatching (commit first: the common press happens mid-show) |
+| `w` | Playlist | Cycle the selected entry's series watch state: Maybe -> Watching -> NotWatching (commit first: the common press happens mid-show; works on Series entries even at `N = 0`) |
 | `J` / `K` (or `j` / `k`) | Playlist | Move selected entry down/up (cursor follows the entry) |
-| `A` | Playlist | Archive selected cached file into the download root |
-| `M` | Playlist | Manually map selected entry to a local file |
+| `A` | Playlist | Archive selected cached file (or Series head file) into the download root |
+| `M` | Playlist | Manually map selected file (or Series head file) to a local file |
 
 Note: there is no `q` to quit -- too easy to hit while typing in chat.
 
@@ -4420,15 +4485,20 @@ retention-evictable cache row.
 (why: [decisions](decisions.md#one-adoption-seam-for-local-copies))
 
 **Pre-fetching**: a client with downloading enabled wants **every unwatched
-playlist entry** local, plus now-playing itself regardless of the watched
-flag (a rewatch is a watch). Fetch order is **anchored at now-playing**:
-entries after it in playlist order, nearest first, then entries behind it
-(nearest-first), lowest priority. The ordering acts at the **chunk level**
+file in the resolved playlist window** local — every standalone File entry plus
+the `0..=N` episodes currently queued in each Series entry — plus now-playing
+itself regardless of the watched flag or `N` (a rewatch is a watch, and lowering
+`N` to `0` mid-episode never cancels the active file). Episodes outside
+tonight's window (a Series at `N = 0`, or episodes beyond `+N`) are not
+eligible for prefetching. Fetch order is **anchored at now-playing**:
+files after it in resolved playlist order, nearest first, then files behind it
+(nearest-first), lowest priority, deduplicated by content hash. The ordering acts at the **chunk level**
 (network-design.md, Scheduling): the per-source request window is one
 shared budget filled in this order, so a now-playing advance or a playlist
 edit re-targets the running transfers within a tick -- no cancels, no
-restarts. **A download exists only while its file is wanted**: an entry
-that leaves the want-set -- removed from the playlist, marked watched
+restarts. **A download exists only while its file is wanted**: a file
+that leaves the want-set -- removed from the playlist, dropped from a Series
+entry's `N`-episode window, marked watched
 (and not now-playing), its series set NotWatching, or auto-download
 switched off -- has its download cancelled (sources told to drop our
 requests, data streams closed, the partial deleted); a client that
@@ -4437,9 +4507,9 @@ prefetch; its rewatch fetch starts when it becomes now-playing. An
 interactive client **skips auto-download** for entries whose series it has
 marked **NotWatching**. **Maybe** (the default) and **Watching** entries
 are fetched normally; a NotWatching file that is already local still loads
-(you can mute), it is just never fetched. Seeders fetch everything, in the
-same anchored order with watched back-catalog last (see
-[Client Roles](#client-roles)).
+(you can mute), it is just never fetched. Seeders fetch every file in the
+resolved playlist window, in the same anchored order with watched back-catalog
+last (see [Client Roles](#client-roles)).
 (why: [decisions](decisions.md#prefetch-anchored-at-now-playing),
 [decisions](decisions.md#a-download-exists-only-while-its-file-is-wanted-2026-10-15))
 

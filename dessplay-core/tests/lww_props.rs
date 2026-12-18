@@ -2,7 +2,7 @@
 //! highest timestamp wins, with value tiebreaking on equal timestamps —
 //! regardless of merge or apply order.
 
-use dessplay_core::types::{ActorId, Ed2kHash, SharedTimestamp};
+use dessplay_core::types::{ActorId, Ed2kHash, NowPlaying, SharedTimestamp};
 use dessplay_core::{CrdtState, Lww};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -28,7 +28,7 @@ proptest! {
             let op = replica.set_now_playing(
                 ActorId(i as u128 + 1),
                 SharedTimestamp(*ts),
-                Some(hash(*value)),
+                Some(NowPlaying::file(hash(*value))),
             );
             ops.push(op);
             replicas.push(replica);
@@ -36,9 +36,9 @@ proptest! {
 
         let expected = writes
             .iter()
-            .map(|(ts, value)| Lww::new(SharedTimestamp(*ts), Some(hash(*value))))
+            .map(|(ts, value)| Lww::new(SharedTimestamp(*ts), Some(NowPlaying::file(hash(*value)))))
             .max()
-            .and_then(|lww| lww.value);
+            .and_then(|lww| lww.value.map(|np| np.file));
 
         // Convergence via op broadcast, in a rotated order per case.
         let rotation = merge_order.first().copied().unwrap_or(0) as usize % ops.len();

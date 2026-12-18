@@ -33,9 +33,13 @@ scroll > slot { flex-grow: 1; }
 #playlist-frame:focus, #users-frame:focus { border-color: yellow; }
 .playlist-marker { width: 2ch; }
 .playlist-title { flex-grow: 1; flex-shrink: 1; min-width: 6ch; text-overflow: ellipsis; }
-.playlist-download, .playlist-temporary, .playlist-watch { margin: 0 0 0 1ch; }
+.playlist-count, .playlist-download, .playlist-temporary, .playlist-watch { margin: 0 0 0 1ch; }
 .playlist-download { width: 4ch; text-align: right; }
 .playlist-temporary { width: 4ch; }
+.playlist-episode { padding: 0 0 0 2ch; }
+.playlist-episode-marker { width: 2ch; }
+.playlist-episode-number { margin: 0 1ch 0 0; }
+.playlist-episode-title { flex-grow: 1; flex-shrink: 1; min-width: 6ch; text-overflow: ellipsis; }
 .user-name { margin: 0 1ch 0 0; }
 #rogue-frame { border: 1; border-color: var(--dungeon-border); }
 #rogue-page { flex-grow: 1; flex-shrink: 1; }

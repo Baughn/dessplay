@@ -27,11 +27,12 @@ use std::path::{Path, PathBuf};
 
 use dessplay_core::derive;
 use dessplay_core::net::PeerInfo;
+use dessplay_core::series_order::{self, CatalogEpisodeIndexCache, ResolvedPlaylistFile};
 use dessplay_core::spoiler;
 use dessplay_core::state::StateView;
 use dessplay_core::types::{
-    Ed2kHash, FileAvailability, ListEntryId, ManualState, PlaybackIntent, SeekAuthority,
-    SeriesWatchState, UserId, UserSeek, decode_action,
+    Ed2kHash, FileAvailability, ListEntryId, ManualState, PlaybackIntent, PlaylistEntryId,
+    SeekAuthority, SeriesWatchState, UserId, UserSeek, decode_action,
 };
 
 use crate::actors::file::{
@@ -386,6 +387,9 @@ pub struct PlayerWiring {
     /// the window between `/resync`/`--reset-sync` and the connect
     /// handshake — and must not drive eviction.
     state_adopted: bool,
+    /// Memoized season/episode catalog index so 10Hz ticks project series
+    /// entries in O(active_series × N) without rescanning `file_catalog`.
+    index_cache: CatalogEpisodeIndexCache,
 }
 
 /// Snapshots (~1/s) an entry may sit in `pending_resolve` unanswered
@@ -423,10 +427,7 @@ const DRIFT_PERSIST_SNAPSHOTS: u32 = 8;
 /// The playlist filename to show as the player's media title. Cache files
 /// are hash-named on disk, so without this mpv would display the ed2k hash.
 fn playlist_title(view: &StateView, file: Ed2kHash) -> Option<String> {
-    view.playlist
-        .iter()
-        .find(|e| e.hash == file)
-        .map(|e| e.state.filename.clone())
+    view.filename_of(file).map(str::to_owned)
 }
 
 /// Text for the not-watching placeholder image (design.md, Placeholder
@@ -438,10 +439,8 @@ fn playlist_title(view: &StateView, file: Ed2kHash) -> Option<String> {
 fn placeholder_lines(view: &StateView, peers: &[PeerInfo], file: Ed2kHash) -> Vec<String> {
     use derive::DerivedUserState;
     let filename = view
-        .playlist
-        .iter()
-        .find(|e| e.hash == file)
-        .map(|e| e.state.filename.clone())
+        .filename_of(file)
+        .map(str::to_owned)
         .unwrap_or_else(|| file.to_string());
     let mut watching: Vec<String> = Vec::new();
     let mut not_watching: Vec<String> = Vec::new();
@@ -648,8 +647,8 @@ fn fmt_mmss(millis: u64) -> String {
 /// Display name for a now-playing file: the playlist filename, else the
 /// file-catalog filename, else the hash.
 fn now_playing_name(view: &StateView, file: Ed2kHash) -> String {
-    playlist_title(view, file)
-        .or_else(|| view.file_catalog.get(&file).map(|c| c.filename.clone()))
+    view.filename_of(file)
+        .map(str::to_owned)
         .unwrap_or_else(|| file.to_string())
 }
 
@@ -818,6 +817,7 @@ impl PlayerWiring {
             verified_position: None,
             eof_recovery: None,
             state_adopted: false,
+            index_cache: CatalogEpisodeIndexCache::new(),
         }
     }
 
@@ -1138,15 +1138,12 @@ impl PlayerWiring {
         {
             return vec![];
         }
-        let Some(entry) = view.playlist.iter().find(|e| e.hash == file) else {
+        let Some(filename) = view.filename_of(file).map(str::to_owned) else {
             return vec![];
         };
         self.copy_offer_checked.insert(file);
         tracing::info!(%file, "missing now-playing with auto-download off; looking for local copies to offer");
-        vec![Directive::OfferLocalCopies {
-            file,
-            filename: entry.state.filename.clone(),
-        }]
+        vec![Directive::OfferLocalCopies { file, filename }]
     }
 
     /// The run loop found candidates and opened the offer modal: while it
@@ -1203,28 +1200,65 @@ impl PlayerWiring {
             .collect()
     }
 
-    /// Playlist entries we want local, in download-priority order: every
-    /// unwatched entry, plus now-playing itself regardless of the
+    /// Project the playlist into tonight's concrete files, ensuring an
+    /// actively playing file stays present even if its series was lowered
+    /// to `N == 0` or its entry was removed mid-episode (so active partial
+    /// downloads, resolution, and eviction protection are never killed
+    /// mid-watch).
+    fn resolved_with_now_playing(&mut self, view: &StateView) -> Vec<ResolvedPlaylistFile> {
+        let index = self.index_cache.get(view);
+        let mut resolved = series_order::resolve_playlist_files(view, index);
+        if let Some(np) = view.now_playing
+            && !resolved.iter().any(|r| r.hash == np)
+            && let Some(info) = view.file_info(np)
+        {
+            resolved.insert(
+                0,
+                ResolvedPlaylistFile {
+                    entry_id: view.now_playing_entry.unwrap_or(PlaylistEntryId::File(np)),
+                    hash: np,
+                    filename: info.filename,
+                    size_bytes: info.size_bytes,
+                    duration_millis: info.duration_millis,
+                    slot_index: 0,
+                },
+            );
+        }
+        resolved
+    }
+
+    /// Projected playlist files we want local, in download-priority order:
+    /// every unwatched entry, plus now-playing itself regardless of the
     /// watched flag (a rewatch is a watch), minus entries whose series
     /// we've marked NotWatching — no point fetching a show we've opted
     /// out of. Ranked around now-playing by
-    /// [`derive::anchored_download_order`]: nearest-after first, the
-    /// entries behind the cursor last (design.md, Pre-fetching).
+    /// [`derive::anchored_download_order_for_entry`]: nearest-after first,
+    /// the entries behind the cursor last (design.md, Pre-fetching).
     fn wanted_entries<'a>(
         &self,
-        view: &'a StateView,
-    ) -> Vec<&'a dessplay_core::playlist::PlaylistEntry> {
-        derive::anchored_download_order(&view.playlist, view.now_playing)
-            .into_iter()
-            .filter(|e| {
-                (Some(e.hash) == view.now_playing || view.watched.get(&e.hash) != Some(&true))
-                    && derive::series_watch_for_file(view, &self.me, e.hash)
-                        != dessplay_core::types::SeriesWatchState::NotWatching
-            })
-            .collect()
+        view: &StateView,
+        resolved: &'a [ResolvedPlaylistFile],
+    ) -> Vec<&'a ResolvedPlaylistFile> {
+        derive::anchored_download_order_for_entry(
+            resolved,
+            view.now_playing_entry,
+            view.now_playing,
+        )
+        .into_iter()
+        .filter(|e| {
+            (Some(e.hash) == view.now_playing || view.watched.get(&e.hash) != Some(&true))
+                && derive::series_watch_for_file(view, &self.me, e.hash)
+                    != dessplay_core::types::SeriesWatchState::NotWatching
+        })
+        .collect()
     }
 
-    fn plan_download(&mut self, view: &StateView, peers: &[PeerInfo]) -> Vec<Directive> {
+    fn plan_download(
+        &mut self,
+        view: &StateView,
+        resolved: &[ResolvedPlaylistFile],
+        peers: &[PeerInfo],
+    ) -> Vec<Directive> {
         // Auto-download disabled (the `auto_download` setting): never fetch
         // file contents from peers — neither the prefetch window nor the
         // missing now-playing file. The client relies on its own library;
@@ -1246,9 +1280,9 @@ impl PlayerWiring {
         // series are filtered by `wanted_entries`. (A NotWatching file
         // already local still loads.)
         let wanted: Vec<(Ed2kHash, u64)> = self
-            .wanted_entries(view)
+            .wanted_entries(view, resolved)
             .iter()
-            .map(|e| (e.hash, e.state.size_bytes))
+            .map(|e| (e.hash, e.size_bytes))
             .collect();
         let wanted_set: HashSet<Ed2kHash> = wanted.iter().map(|(h, _)| *h).collect();
         // Forget files that have fallen out of the want-set, so a later
@@ -1336,12 +1370,7 @@ impl PlayerWiring {
         if position_file != file || size_bytes == 0 {
             return 0;
         }
-        let duration = view
-            .playlist
-            .iter()
-            .find(|e| e.hash == file)
-            .and_then(|e| e.state.duration_millis);
-        let Some(duration) = duration else {
+        let Some(duration) = view.duration_of(file) else {
             return 0;
         };
         let frac = (position_millis as f64 / duration.get() as f64).clamp(0.0, 1.0);
@@ -1356,10 +1385,9 @@ impl PlayerWiring {
     /// them here is explicit belt-and-suspenders; the load-bearing case is
     /// now-playing. A watched playlist entry behind the group's progress is
     /// deliberately left evictable.
-    fn plan_eviction(&self, view: &StateView) -> Directive {
-        let playlist: HashSet<Ed2kHash> = view.playlist.iter().map(|e| e.hash).collect();
-        let mut protected: HashSet<Ed2kHash> = view
-            .playlist
+    fn plan_eviction(&self, view: &StateView, resolved: &[ResolvedPlaylistFile]) -> Directive {
+        let playlist: HashSet<Ed2kHash> = resolved.iter().map(|e| e.hash).collect();
+        let mut protected: HashSet<Ed2kHash> = resolved
             .iter()
             .filter(|e| view.watched.get(&e.hash) != Some(&true))
             .map(|e| e.hash)
@@ -1493,22 +1521,23 @@ impl PlayerWiring {
         if self.watched_recorded.contains(&file) {
             return vec![];
         }
-        let Some(entry) = view.playlist.iter().find(|e| e.hash == file) else {
-            return vec![];
-        };
-        let Some(duration) = entry.state.duration_millis else {
+        let Some(duration) = view.duration_of(file) else {
             return vec![]; // can't judge the threshold without a duration
         };
         if (position_millis as f64) < derive::WATCHED_FRACTION * duration.get() as f64 {
             return vec![];
         }
+        let filename = view
+            .filename_of(file)
+            .map(str::to_owned)
+            .unwrap_or_else(|| file.to_string());
         self.watched_recorded.insert(file);
         let metadata = view.anidb_metadata.get(&file).and_then(|m| m.as_ref());
         vec![Directive::RecordWatched {
             file,
             series_id: metadata.and_then(|m| m.series_id),
             series_name: metadata.map(|m| m.series_name.clone()),
-            filename: entry.state.filename.clone(),
+            filename,
         }]
     }
 
@@ -1701,12 +1730,7 @@ impl PlayerWiring {
         if position_file != file {
             return false;
         }
-        let Some(duration) = view
-            .playlist
-            .iter()
-            .find(|e| e.hash == file)
-            .and_then(|e| e.state.duration_millis)
-        else {
+        let Some(duration) = view.duration_of(file) else {
             return false;
         };
         position_millis.saturating_add(PARTIAL_EOF_EPSILON_MILLIS) >= duration.get()
@@ -1844,6 +1868,8 @@ impl PlayerWiring {
     pub fn on_state(&mut self, view: &StateView, peers: &[PeerInfo]) -> Vec<Directive> {
         let mut out = Vec::new();
 
+        let resolved = self.resolved_with_now_playing(view);
+
         // Cache-eviction pass at startup and on every now-playing change
         // (EOF-advance, or a manual jump). It is cheap (lists cache rows,
         // checks timestamps); gating on the now-playing transition keeps it
@@ -1860,16 +1886,16 @@ impl PlayerWiring {
         {
             self.eviction_started = true;
             self.last_now_playing = view.now_playing;
-            out.push(self.plan_eviction(view));
+            out.push(self.plan_eviction(view, &resolved));
         }
 
-        // Kick the matcher for entries we haven't looked for yet.
+        // Kick the matcher for projected entries we haven't looked for yet.
         // Watched history is skipped (no point hashing gigabytes of
         // already-seen files) unless it is now-playing itself — a
         // rewatch in progress must resolve so it can download. Every
-        // unwatched entry resolves: the want-set is the whole unwatched
-        // playlist (design.md, Pre-fetching).
-        for entry in &view.playlist {
+        // unwatched projected entry resolves: the want-set is the whole
+        // tonight-queued unwatched playlist (design.md, Pre-fetching).
+        for entry in &resolved {
             let watched = view.watched.get(&entry.hash) == Some(&true)
                 && Some(entry.hash) != view.now_playing;
             if watched || self.resolved.contains_key(&entry.hash) {
@@ -1898,21 +1924,21 @@ impl PlayerWiring {
             }
             out.push(Directive::Resolve {
                 file: entry.hash,
-                filename: entry.state.filename.clone(),
+                filename: entry.filename.clone(),
             });
         }
 
-        // Ask the server to look up entries with no AniDB metadata yet.
-        // Hash, size, and filename all live in the entry, so any client
+        // Ask the server to look up projected entries with no AniDB metadata
+        // yet. Hash, size, and filename all live in the entry, so any client
         // can request; the server dedups, and the GSet dedups the
         // replicated insert. Covers the adder going offline and the
         // request set being cleared at compaction.
-        for entry in &view.playlist {
+        for entry in &resolved {
             self.maybe_request_lookup(
                 dessplay_core::types::FileHashInfo {
                     hash: entry.hash,
-                    size: entry.state.size_bytes,
-                    filename: entry.state.filename.clone(),
+                    size: entry.size_bytes,
+                    filename: entry.filename.clone(),
                     // Playlist entries carry no mtime (a client may not even
                     // hold the file); the server then anchors on first-seen.
                     // No local path here either, so no directory to derive a
@@ -1976,7 +2002,7 @@ impl PlayerWiring {
         // downloading is the default). The file actor's download start
         // is idempotent, so re-emitting on each snapshot just refreshes
         // the source set as peers/availability change.
-        out.extend(self.plan_download(view, peers));
+        out.extend(self.plan_download(view, &resolved, peers));
 
         // Load now-playing once it has a verified local copy — and
         // *re*-load when the verified copy lives at a different path than
@@ -2512,13 +2538,9 @@ impl PlayerWiring {
                 file,
                 duration_millis,
             } => {
-                // Backfill only: the adder's probe is authoritative.
-                let needs_it = view
-                    .playlist
-                    .iter()
-                    .any(|entry| entry.hash == file && entry.state.duration_millis.is_none());
-                if needs_it {
-                    vec![Directive::Mutate(Mutation::SetPlaylistDuration {
+                // Backfill only: the first known duration is authoritative.
+                if view.duration_of(file).is_none() {
+                    vec![Directive::Mutate(Mutation::SetFileDuration {
                         hash: file,
                         duration_millis,
                     })]
@@ -2658,11 +2680,11 @@ impl PlayerWiring {
                         availability: FileAvailability::Missing,
                     }),
                 ];
-                if let Some(entry) = view.playlist.iter().find(|entry| entry.hash == file) {
+                if let Some(filename) = view.filename_of(file) {
                     self.pending_resolve.insert(file, 0);
                     out.push(Directive::Resolve {
                         file,
-                        filename: entry.state.filename.clone(),
+                        filename: filename.to_owned(),
                     });
                 }
                 out
@@ -2703,8 +2725,8 @@ struct PendingHashAdds {
 struct AddChain {
     /// Anchor for the next item at the front of `items`; starts at the
     /// requested `after` and advances to each successfully published entry's
-    /// hash.
-    cursor: Option<Ed2kHash>,
+    /// id.
+    cursor: Option<PlaylistEntryId>,
     items: VecDeque<PendingAddItem>,
 }
 
@@ -2717,7 +2739,7 @@ struct PendingAddItem {
 
 struct ReadyAdd {
     path: PathBuf,
-    after: Option<Ed2kHash>,
+    after: Option<PlaylistEntryId>,
     result: std::io::Result<dessplay_core::hash::Ed2kFileHash>,
 }
 
@@ -2736,7 +2758,7 @@ impl PendingHashAdds {
     /// flight or duplicated in `paths`. Each batch gets its own independent
     /// chain so a stuck hash cannot stall separate subsequent adds. Returns
     /// the newly accepted paths in order.
-    fn enqueue(&mut self, paths: Vec<PathBuf>, after: Option<Ed2kHash>) -> Vec<PathBuf> {
+    fn enqueue(&mut self, paths: Vec<PathBuf>, after: Option<PlaylistEntryId>) -> Vec<PathBuf> {
         let mut accepted = Vec::new();
         for path in paths {
             if self.contains(&path) || accepted.contains(&path) {
@@ -2799,7 +2821,7 @@ impl PendingHashAdds {
             };
             let anchor = chain.cursor;
             if let Ok(hashed) = &result {
-                chain.cursor = Some(hashed.root);
+                chain.cursor = Some(PlaylistEntryId::File(hashed.root));
             }
             ready.push(ReadyAdd {
                 path: item.path,
@@ -2879,7 +2901,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
     /// [`Self::file_outputs`] as [`FileOutput::Hash`] events. Hashing is
     /// around a second per gigabyte, so it must never run inline in the
     /// bridge loop — a stuck hash must not stop the UI or a quit.
-    pub async fn hash_and_add(&mut self, paths: Vec<PathBuf>, after: Option<Ed2kHash>) {
+    pub async fn hash_and_add(&mut self, paths: Vec<PathBuf>, after: Option<PlaylistEntryId>) {
         let to_hash = self.pending_adds.enqueue(paths, after);
         for path in to_hash {
             if self
@@ -2910,7 +2932,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
         &self,
         id: crate::torrent::engine::TorrentImportId,
         result: crate::torrent::nyaa::NyaaBrowseResult,
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     ) {
         let _ = self
             .file
@@ -2926,7 +2948,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
     /// A background hash finished: publish it (and any followers unblocked
     /// behind it in the same drop chain) to the playlist in order. Returns
     /// the published hashes in insertion order.
-    pub async fn on_hashed(&mut self, done: HashedAdd) -> Vec<Ed2kHash> {
+    pub async fn on_hashed(&mut self, done: HashedAdd) -> Vec<PlaylistEntryId> {
         let ready = self.pending_adds.complete(done);
         let mut added = Vec::new();
         for item in ready {
@@ -2937,17 +2959,18 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
                     continue;
                 }
             };
-            // Avoid self-anchoring (`AddPlaylistAfter { anchor: Some(h), new: h }`
+            let entry_id = PlaylistEntryId::File(hashed.root);
+            // Avoid self-anchoring (`AddPlaylistAfter { anchor: Some(File(h)), new: h }`
             // treats `h` as absent after filtering itself out and would push it to
             // the end of the playlist — e.g. dropping two copies of the same file
             // or dropping the already-selected file).
-            if item.after == Some(hashed.root) {
+            if item.after == Some(entry_id) {
                 tracing::debug!(
                     file = %hashed.root,
                     path = %item.path.display(),
                     "hash-add: already at anchor; skipping self-anchored move"
                 );
-                added.push(hashed.root);
+                added.push(entry_id);
                 let _ = self.note_local_file(hashed.root, item.path).await;
                 continue;
             }
@@ -2978,7 +3001,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
                     },
                 )))
                 .await;
-            added.push(hashed.root);
+            added.push(entry_id);
             // We picked this file: it is its own verified local copy.
             let _ = self.note_local_file(hashed.root, item.path).await;
         }
@@ -2994,7 +3017,7 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
     pub async fn add_by_hash(
         &self,
         hash: Ed2kHash,
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
         view: &StateView,
     ) -> Option<String> {
         match add_by_hash_mutation(&self.me, hash, after, view) {
@@ -3714,7 +3737,7 @@ fn list_implied_pref(
 fn add_by_hash_mutation(
     me: &UserId,
     hash: Ed2kHash,
-    after: Option<Ed2kHash>,
+    after: Option<PlaylistEntryId>,
     view: &StateView,
 ) -> Result<Mutation, String> {
     let entry = view
@@ -3739,10 +3762,8 @@ fn add_by_hash_mutation(
 /// entry's filename (falling back to the hash if the entry is gone).
 fn archive_notice(view: &StateView, file: Ed2kHash, result: &Result<PathBuf, String>) -> String {
     let name = view
-        .playlist
-        .iter()
-        .find(|entry| entry.hash == file)
-        .map(|entry| entry.state.filename.clone())
+        .filename_of(file)
+        .map(str::to_owned)
         .unwrap_or_else(|| file.to_string());
     match result {
         Ok(_) => format!("Archived {name}"),
@@ -3773,7 +3794,7 @@ pub enum FileEffect {
         path: PathBuf,
         /// Entries published to the playlist as a result (empty on error or
         /// while buffered behind an earlier file in the same drop).
-        added: Vec<Ed2kHash>,
+        added: Vec<PlaylistEntryId>,
     },
     /// Live work for a locally requested Nyaa search.
     NyaaSearchProgress {
@@ -3913,7 +3934,11 @@ mod tests {
     fn playing_state() -> CrdtState {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
-        state.set_now_playing(A, ts(2), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(2),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
         state
     }
@@ -4602,7 +4627,11 @@ mod tests {
         let mut state = playing_state();
         state.push_playlist_entry(A, ts(4), entry(2, "ep2.mkv"));
         let v0 = state.view();
-        state.set_now_playing(A, ts(10), Some(hash(2)));
+        state.set_now_playing(
+            A,
+            ts(10),
+            Some(dessplay_core::types::NowPlaying::file(hash(2))),
+        );
         let v_manual = state.view();
         assert_eq!(
             narrate_diff(&v0, &peers, &v_manual, &peers),
@@ -4614,7 +4643,11 @@ mod tests {
         state.push_playlist_entry(A, ts(4), entry(2, "ep2.mkv"));
         let v0 = state.view();
         state.set_watched(A, ts(9), hash(1), true);
-        state.set_now_playing(A, ts(10), Some(hash(2)));
+        state.set_now_playing(
+            A,
+            ts(10),
+            Some(dessplay_core::types::NowPlaying::file(hash(2))),
+        );
         let v_eof = state.view();
         assert_eq!(
             narrate_diff(&v0, &peers, &v_eof, &peers),
@@ -4828,13 +4861,18 @@ mod tests {
         state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
         state.push_playlist_entry(A, ts(2), entry(2, "ep2.mkv"));
         state.push_playlist_entry(A, ts(3), entry(3, "ep3.mkv"));
-        state.set_now_playing(A, ts(4), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(4),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_watched(A, ts(5), hash(1), true);
         state.set_watched(A, ts(6), hash(3), true);
         let view = state.view();
-        let wiring = PlayerWiring::new(me());
+        let mut wiring = PlayerWiring::new(me());
+        let resolved = wiring.resolved_with_now_playing(&view);
 
-        let directive = wiring.plan_eviction(&view);
+        let directive = wiring.plan_eviction(&view, &resolved);
         let Directive::RunEviction {
             protected,
             group_watched,
@@ -4861,7 +4899,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
         state.push_playlist_entry(A, ts(2), entry(2, "ep2.mkv"));
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         let mut wiring = PlayerWiring::new(me());
         wiring.note_state_adopted();
 
@@ -4876,7 +4918,11 @@ mod tests {
         assert!(!has_eviction(&second));
 
         // now-playing advances (EOF): a fresh pass fires.
-        state.set_now_playing(A, ts(4), Some(hash(2)));
+        state.set_now_playing(
+            A,
+            ts(4),
+            Some(dessplay_core::types::NowPlaying::file(hash(2))),
+        );
         let third = wiring.on_state(&state.view(), &[peer("kim")]);
         assert!(has_eviction(&third));
     }
@@ -4904,7 +4950,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
         state.push_playlist_entry(A, ts(2), entry(2, "ep2.mkv"));
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         wiring.note_state_adopted();
         let first = wiring.on_state(&state.view(), &[peer("kim")]);
         assert!(has_eviction(&first));
@@ -5087,7 +5137,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(2, "old.mkv")); // idx 0, behind cursor
         state.push_playlist_entry(A, ts(2), entry(1, "ep1.mkv")); // idx 1, now-playing
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(4), PlaybackIntent::Playing);
         state.set_watched(A, ts(5), hash(2), true);
         let mut wiring = PlayerWiring::new(me());
@@ -5767,7 +5821,11 @@ mod tests {
                 duration_millis: NonZeroU64::new(1_000_000),
             },
         );
-        state.set_now_playing(A, ts(2), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(2),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
         let view = state.view();
         let mut wiring = PlayerWiring::new(me());
@@ -5808,7 +5866,11 @@ mod tests {
                 duration_millis: NonZeroU64::new(1_000_000),
             },
         );
-        state.set_now_playing(A, ts(2), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(2),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
         let view = state.view();
         let mut wiring = PlayerWiring::new(me());
@@ -7053,7 +7115,7 @@ mod tests {
         assert!(
             directives
                 .iter()
-                .any(|d| matches!(d, Directive::Mutate(Mutation::SetPlaylistDuration { .. })))
+                .any(|d| matches!(d, Directive::Mutate(Mutation::SetFileDuration { .. })))
         );
 
         // Entry already has a duration: nothing to do.
@@ -7088,7 +7150,11 @@ mod tests {
         let mut e = entry(1, "ep1.mkv");
         e.duration_millis = NonZeroU64::new(duration_millis);
         state.push_playlist_entry(A, ts(1), e);
-        state.set_now_playing(A, ts(2), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(2),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(3), dessplay_core::types::PlaybackIntent::Playing);
         state
     }
@@ -7469,7 +7535,11 @@ mod tests {
         state.push_playlist_entry(A, ts(3), entry(3, "now-rewatch.mkv"));
         state.push_playlist_entry(A, ts(4), entry(4, "ahead.mkv"));
         state.push_playlist_entry(A, ts(5), entry(5, "ahead-watched.mkv"));
-        state.set_now_playing(A, ts(6), Some(hash(3)));
+        state.set_now_playing(
+            A,
+            ts(6),
+            Some(dessplay_core::types::NowPlaying::file(hash(3))),
+        );
         state.set_playback_intent(A, ts(7), PlaybackIntent::Playing);
         for h in [hash(2), hash(3), hash(5)] {
             state.set_watched(A, ts(8), h, true);
@@ -7538,7 +7608,11 @@ mod tests {
 
         // Now-playing advances: the ranking re-anchors and goes out once.
         // Entry 3 leaves the want-set (watched, no longer now-playing).
-        state.set_now_playing(A, ts(10), Some(hash(4)));
+        state.set_now_playing(
+            A,
+            ts(10),
+            Some(dessplay_core::types::NowPlaying::file(hash(4))),
+        );
         let view = state.view();
         let third = wiring.on_state(&view, &peers);
         assert_eq!(priority_orders(&third), vec![vec![hash(4), hash(1)]]);
@@ -7553,7 +7627,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "now.mkv")); // now-playing
         state.push_playlist_entry(A, ts(2), entry(2, "ahead.mkv")); // in window
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(4), PlaybackIntent::Playing);
         let view = state.view();
         let peers = [peer("kim")]; // only us; nobody advertises the files
@@ -7601,7 +7679,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "now.mkv")); // now-playing
         state.push_playlist_entry(A, ts(2), entry(2, "ahead.mkv")); // in window
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(4), PlaybackIntent::Playing);
         // Both belong to series 7, and a present peer holds both.
         with_metadata(&mut state, hash(1), Some(7));
@@ -7642,7 +7724,11 @@ mod tests {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "now.mkv")); // now-playing
         state.push_playlist_entry(A, ts(2), entry(2, "ahead.mkv")); // in window
-        state.set_now_playing(A, ts(3), Some(hash(1)));
+        state.set_now_playing(
+            A,
+            ts(3),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
         state.set_playback_intent(A, ts(4), PlaybackIntent::Playing);
         // A present peer holds both windowed entries.
         for h in [hash(1), hash(2)] {
@@ -7915,7 +8001,11 @@ mod tests {
             &[peer("kim")],
         );
         // Now-playing switches to ep2, which we don't have.
-        state.set_now_playing(A, ts(5), Some(hash(2)));
+        state.set_now_playing(
+            A,
+            ts(5),
+            Some(dessplay_core::types::NowPlaying::file(hash(2))),
+        );
         let view = state.view();
         let directives = wiring.on_state(&view, &[peer("kim")]);
         let cmds = player_cmds(&directives);
@@ -8306,7 +8396,11 @@ mod tests {
                     duration_millis: None,
                 },
             );
-            let anchor = if anchor_at_start { Some(existing[0]) } else { Some(existing[1]) };
+            let anchor = if anchor_at_start {
+                Some(PlaylistEntryId::File(existing[0]))
+            } else {
+                Some(PlaylistEntryId::File(existing[1]))
+            };
 
             let paths: Vec<PathBuf> = (0..outcomes.len())
                 .map(|i| PathBuf::from(format!("/tmp/ep{i:02}.mkv")))
@@ -8364,7 +8458,11 @@ mod tests {
                 expected.push(existing[1]);
                 expected.extend(expected_added);
             }
-            let actual: Vec<Ed2kHash> = state.playlist_entries().into_iter().map(|e| e.hash).collect();
+            let actual: Vec<Ed2kHash> = state
+                .playlist_entries()
+                .into_iter()
+                .filter_map(|e| e.hash())
+                .collect();
             proptest::prop_assert_eq!(actual, expected);
         }
     }
@@ -8388,5 +8486,144 @@ mod tests {
         assert_eq!(ready[0].after, None);
         assert_eq!(ready[0].result.as_ref().unwrap().root, hash(2));
         assert_eq!(queue.len(), 1);
+    }
+
+    /// Series prefetching & live edits:
+    /// - `N = 2 -> 1` drops ep 2 from `SetDownloads` (declarative cancel).
+    /// - `N = 1 -> 0` mid-play keeps `now_playing` in `wanted` & eviction
+    ///   protection via `file_catalog` fallback so an active partial
+    ///   download is never killed mid-episode.
+    /// - With `auto_download = false`, advancing to ep 2 triggers a fresh
+    ///   `OfferLocalCopies` and `DurationKnown` backfills `SetFileDuration`.
+    #[test]
+    fn series_prefetch_cancellation_midplay_zero_and_local_copy_offer() {
+        use dessplay_core::types::{
+            AniDbMetadata, AniDbSeriesId, EpisodeKey, FileCatalogEntry, MetadataSource, NowPlaying,
+            SeriesCursor, SeriesPlaylistId,
+        };
+
+        let mut state = CrdtState::new();
+        let series = AniDbSeriesId(88);
+        let sid = SeriesPlaylistId(88);
+        for (i, ep) in [(1u8, "1"), (2u8, "2")] {
+            state.set_file_catalog(
+                A,
+                ts(i as u64),
+                hash(i),
+                FileCatalogEntry {
+                    filename: format!("Show - 0{i}.mkv"),
+                    size_bytes: 1_000 * i as u64,
+                    duration_millis: None,
+                },
+            );
+            state.set_anidb_metadata(
+                A,
+                ts(10 + i as u64),
+                hash(i),
+                Some(AniDbMetadata {
+                    source: MetadataSource::AniDb,
+                    series_name: "Show".into(),
+                    series_id: Some(series),
+                    episode_number: Some(ep.into()),
+                }),
+            );
+        }
+        let mut t = 20u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                ts(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: series,
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(hash(1)),
+                reference_filename: Some("Show - 01.mkv".into()),
+            },
+            2,
+        );
+        state.set_now_playing(A, ts(30), Some(NowPlaying::series(sid, hash(1))));
+        state.set_file_availability(
+            A,
+            ts(31),
+            UserId::new("nas"),
+            hash(1),
+            FileAvailability::Ready,
+        );
+        state.set_file_availability(
+            A,
+            ts(32),
+            UserId::new("nas"),
+            hash(2),
+            FileAvailability::Ready,
+        );
+
+        let peers = [peer("kim"), peer("nas")];
+        let mut wiring = PlayerWiring::new(me());
+        wiring.note_state_adopted();
+        // Both ep 1 and ep 2 resolved missing -> both in SetDownloads.
+        let _ = wiring.on_state(&state.view(), &peers);
+        let _ = wiring.on_resolved(hash(1), Resolution::NotFound, &state.view(), &peers);
+        let _ = wiring.on_resolved(hash(2), Resolution::NotFound, &state.view(), &peers);
+
+        let dirs = wiring.on_state(&state.view(), &peers);
+        assert_eq!(priority_orders(&dirs), vec![vec![hash(1), hash(2)]]);
+
+        // Decrement N = 2 -> 1: ep 2 leaves SetDownloads immediately.
+        state.set_series_count(A, ts(40), sid, 1);
+        let dirs = wiring.on_state(&state.view(), &peers);
+        assert_eq!(priority_orders(&dirs), vec![vec![hash(1)]]);
+
+        // Decrement N = 1 -> 0 while ep 1 is still playing: ep 1 remains in
+        // SetDownloads via `file_catalog` fallback so an active partial
+        // download isn't killed mid-episode.
+        state.set_series_count(A, ts(41), sid, 0);
+        let dirs = wiring.on_state(&state.view(), &peers);
+        assert_eq!(priority_orders(&dirs), vec![vec![hash(1)]]);
+
+        // DurationKnown on a series episode emits SetFileDuration.
+        let dur = NonZeroU64::new(1_440_000).unwrap();
+        let dur_dirs = wiring.on_player(
+            PlayerOutput::DurationKnown {
+                file: hash(1),
+                duration_millis: dur,
+            },
+            &state.view(),
+        );
+        assert!(dur_dirs.iter().any(|d| matches!(
+            d,
+            Directive::Mutate(Mutation::SetFileDuration {
+                hash: h,
+                duration_millis: d_ms
+            }) if *h == hash(1) && *d_ms == dur
+        )));
+
+        // Auto-download off + advance to ep 2: OfferLocalCopies fires for ep 2
+        // and narrator prints "Up next:".
+        wiring.auto_download = false;
+        state.set_watched(A, ts(50), hash(1), true);
+        state.set_series_cursor(
+            A,
+            ts(51),
+            sid,
+            SeriesCursor {
+                season: series,
+                episode: Some(EpisodeKey::regular(2)),
+                selected_file: Some(hash(2)),
+                reference_filename: Some("Show - 02.mkv".into()),
+            },
+        );
+        state.set_series_count(A, ts(52), sid, 1);
+        state.set_now_playing(A, ts(53), Some(NowPlaying::series(sid, hash(2))));
+        let dirs = wiring.on_state(&state.view(), &peers);
+        assert_eq!(offer_files(&dirs), vec![hash(2)]);
+        assert!(dirs.iter().any(|d| matches!(
+            d,
+            Directive::SystemLine { text } if text == "Up next: Show - 02.mkv"
+        )));
     }
 }

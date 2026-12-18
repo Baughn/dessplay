@@ -16,11 +16,11 @@
 //! See docs/design.md (User States, Playback Rules, Presence).
 
 use crate::net::{KnownUser, PeerInfo, Presence, Role};
-use crate::playlist::PlaylistEntry;
+use crate::series_order::ResolvedPlaylistFile;
 use crate::state::StateView;
 use crate::types::{
-    Ed2kHash, FileAvailability, ManualState, PlaybackIntent, PlaybackPosition, SeriesWatchState,
-    UserId,
+    Ed2kHash, FileAvailability, ManualState, PlaybackIntent, PlaybackPosition, PlaylistEntryId,
+    SeriesWatchState, UserId,
 };
 
 /// A user's effective state, derived from their manual override and
@@ -112,26 +112,61 @@ pub fn series_watch_for_file(
         })
 }
 
-/// Playlist entries in download-priority order, anchored at `anchor`
-/// (normally now-playing): the anchor first, then entries after it in
-/// playlist order (nearest first), then entries before it nearest-first
-/// (lowest priority — a just-skipped-back entry is likelier to be
-/// replayed than the playlist head). No anchor, or an anchor not on the
-/// playlist, degrades to plain playlist order. Filtering (watched,
-/// NotWatching, already-local) stays with the callers: session and
-/// seeder want different want-sets over the same ranking (design.md,
-/// Pre-fetching).
+/// Resolved playlist files in download-priority order, anchored at
+/// `anchor` (normally now-playing): the anchor first, then files after it
+/// in resolved playlist order (nearest first), then files before it
+/// nearest-first (lowest priority — a just-skipped-back entry is likelier
+/// to be replayed than the playlist head). Deduplicates by `hash` while
+/// preserving first occurrence in priority order (so a file appearing in
+/// both a `Series` window and a standalone `File` entry is scheduled
+/// once). No anchor, or an anchor not on the resolved playlist, degrades
+/// to deduplicated playlist order. Filtering (watched, NotWatching,
+/// already-local) stays with the callers: session and seeder want
+/// different want-sets over the same ranking (design.md, Pre-fetching).
 pub fn anchored_download_order(
-    playlist: &[PlaylistEntry],
+    playlist: &[ResolvedPlaylistFile],
     anchor: Option<Ed2kHash>,
-) -> Vec<&PlaylistEntry> {
-    let Some(i) = anchor.and_then(|a| playlist.iter().position(|e| e.hash == a)) else {
-        return playlist.iter().collect();
-    };
-    playlist[i..]
-        .iter()
-        .chain(playlist[..i].iter().rev())
-        .collect()
+) -> Vec<&ResolvedPlaylistFile> {
+    anchored_download_order_for_entry(playlist, None, anchor)
+}
+
+/// Like [`anchored_download_order`], preferring the slot matching both
+/// `anchor_entry` and `anchor_file` when the same file appears in more
+/// than one playlist entry (e.g. a standalone `File` alongside a `Series`
+/// entry whose window also resolves to that episode).
+pub fn anchored_download_order_for_entry(
+    playlist: &[ResolvedPlaylistFile],
+    anchor_entry: Option<PlaylistEntryId>,
+    anchor_file: Option<Ed2kHash>,
+) -> Vec<&ResolvedPlaylistFile> {
+    let idx = anchor_file.and_then(|file| {
+        anchor_entry
+            .and_then(|entry| {
+                playlist
+                    .iter()
+                    .position(|e| e.entry_id == entry && e.hash == file)
+            })
+            .or_else(|| playlist.iter().position(|e| e.hash == file))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(playlist.len());
+    match idx {
+        Some(i) => {
+            for entry in playlist[i..].iter().chain(playlist[..i].iter().rev()) {
+                if seen.insert(entry.hash) {
+                    out.push(entry);
+                }
+            }
+        }
+        None => {
+            for entry in playlist {
+                if seen.insert(entry.hash) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A user's effective commitment to the **now-playing** file's series
@@ -432,11 +467,7 @@ pub fn saved_position(view: &StateView, peers: &[PeerInfo], file: Ed2kHash) -> O
     } else {
         ((positions[mid - 1] as u128 + positions[mid] as u128) / 2) as u64
     };
-    let duration = view
-        .playlist
-        .iter()
-        .find(|e| e.hash == file)
-        .and_then(|e| e.state.duration_millis);
+    let duration = view.duration_of(file);
     match duration {
         Some(d) if median as f64 >= WATCHED_FRACTION * d.get() as f64 => Some(0),
         _ => Some(median),
@@ -492,7 +523,7 @@ mod tests {
     use crate::state::CrdtState;
     use crate::types::{
         ActorId, AniDbMetadata, AniDbSeriesId, Ed2kHash, ListEntryId, ListStatus, MetadataSource,
-        SeriesListEntry, SharedTimestamp,
+        NowPlaying, SeriesListEntry, SharedTimestamp,
     };
 
     const SERVER: ActorId = ActorId::SERVER;
@@ -551,7 +582,7 @@ mod tests {
             None,
             "nothing playing"
         );
-        state.set_now_playing(SERVER, ts(1), Some(hash(1)));
+        state.set_now_playing(SERVER, ts(1), Some(NowPlaying::file(hash(1))));
         assert_eq!(held_now_playing(&state.view(), &alice), None, "unreported");
         for (t, availability, held) in [
             (2, FileAvailability::Missing, None),
@@ -570,7 +601,7 @@ mod tests {
                 "{t}: not bob's"
             );
         }
-        state.set_now_playing(SERVER, ts(5), Some(hash(2)));
+        state.set_now_playing(SERVER, ts(5), Some(NowPlaying::file(hash(2))));
         assert_eq!(
             held_now_playing(&state.view(), &alice),
             None,
@@ -696,14 +727,14 @@ mod tests {
     /// where everything else permits playback.
     fn playing_state() -> CrdtState {
         let mut state = CrdtState::new();
-        state.set_now_playing(SERVER, ts(1), Some(hash(1)));
+        state.set_now_playing(SERVER, ts(1), Some(NowPlaying::file(hash(1))));
         state.set_playback_intent(SERVER, ts(2), PlaybackIntent::Playing);
         state
     }
 
-    /// A playlist of `n` entries with hashes `hash(1)..=hash(n)` in
-    /// order, built through the real ordering machinery.
-    fn playlist_of(n: u8) -> Vec<crate::playlist::PlaylistEntry> {
+    /// A playlist of `n` resolved entries with hashes `hash(1)..=hash(n)` in
+    /// order, built through the real ordering & projection machinery.
+    fn playlist_of(n: u8) -> Vec<ResolvedPlaylistFile> {
         let mut state = CrdtState::new();
         for i in 1..=n {
             state.push_playlist_entry(
@@ -718,10 +749,10 @@ mod tests {
                 },
             );
         }
-        state.playlist_entries()
+        crate::series_order::resolve_playlist_files_uncached(&state.view())
     }
 
-    fn order_of(entries: Vec<&crate::playlist::PlaylistEntry>) -> Vec<u8> {
+    fn order_of(entries: Vec<&ResolvedPlaylistFile>) -> Vec<u8> {
         entries.iter().map(|e| e.hash.0[0]).collect()
     }
 

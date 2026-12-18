@@ -4,7 +4,7 @@ use crate::ui::widgets::search::{Effect, Entry, Search};
 /// Stable source identities, resolved again when leaving the search dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    Playlist(Ed2kHash),
+    Playlist(dessplay_core::types::PlaylistEntryId),
     Franchise(dessplay_core::franchise::FranchiseKey),
     User(String),
     List { heading: String, id: ListEntryId },

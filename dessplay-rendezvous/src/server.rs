@@ -20,10 +20,12 @@ use dessplay_core::net::{
     AniDbSearchHit, BiStream, KnownUser, Listener, PROTOCOL_VERSION, PeerInfo, Presence,
     RelayEnvelope, Role, ServerControl, Transport, TransportEvent, WireMessage,
 };
+use dessplay_core::series_order::{self, CatalogEpisodeIndexCache};
 use dessplay_core::state::StateView;
 use dessplay_core::types::{
     ActorId, AniDbMetadata, AniDbSeriesId, Ed2kHash, Epoch, FileCatalogEntry, NextEpState,
-    PlaybackIntent, SeekAuthority, SeriesRelations, SharedTimestamp, UserId, UserSeek,
+    NowPlaying, PlaybackIntent, PlaylistEntryId, SeekAuthority, SeriesCursor, SeriesPlaylistId,
+    SeriesRelations, SharedTimestamp, UserId, UserSeek,
 };
 use dessplay_core::wire;
 use dessplay_core::{CrdtOp, CrdtState, StateSnapshot};
@@ -204,6 +206,9 @@ impl<T> Registry<T> {
 struct Shared<T> {
     registry: Mutex<Registry<T>>,
     state: Mutex<CrdtState>,
+    /// Memoized season/episode catalog index so EOF advance never rescans
+    /// the whole file catalog.
+    catalog_index: Mutex<CatalogEpisodeIndexCache>,
     /// Read or written only while holding the `state` lock, so epoch
     /// and state are always observed as a consistent pair.
     epoch: AtomicU64,
@@ -499,7 +504,10 @@ impl<T: Transport> Shared<T> {
             (
                 dessplay_core::resolve_value(&state.playback_intent)
                     != Some(PlaybackIntent::Playing),
-                dessplay_core::resolve_value(&state.now_playing).flatten() != Some(file),
+                dessplay_core::resolve_value(&state.now_playing)
+                    .flatten()
+                    .map(|np| np.file)
+                    != Some(file),
             )
         };
         if !(paused || moved) || !self.close_grace_windows() {
@@ -524,8 +532,10 @@ impl<T: Transport> Shared<T> {
     /// forward to a returning client that played on longer, or skip that
     /// client forward if it played on shorter.
     async fn follow_laggard(&self, file: Ed2kHash) {
-        let still_on_file =
-            dessplay_core::resolve_value(&lock(&self.state).now_playing).flatten() == Some(file);
+        let still_on_file = dessplay_core::resolve_value(&lock(&self.state).now_playing)
+            .flatten()
+            .map(|np| np.file)
+            == Some(file);
         if still_on_file {
             tracing::info!(%file, "outage pause: following the furthest-behind peer");
             self.server_write(|state, actor, ts| {
@@ -707,6 +717,54 @@ fn initial_snapshot(storage: Option<&ServerStorage>) -> Result<StateSnapshot, St
     }
 }
 
+/// One-time startup migration collapsing legacy standalone AniDB-linked
+/// playlist files into `Series` entries. Gated on the `kv` flag
+/// [`crate::storage::PLAYLIST_SERIES_MIGRATED_KEY`] so future manually
+/// added standalone files are never auto-converted on restart. Bumps the
+/// epoch and persists when the collapse modifies the playlist so upgrading
+/// clients adopt wholesale.
+fn maybe_migrate_playlist_series(
+    snapshot: &mut StateSnapshot,
+    storage: Option<&ServerStorage>,
+    clock: &Clock,
+) -> Result<(), String> {
+    let Some(storage) = storage else {
+        return Ok(());
+    };
+    let already = storage
+        .kv_get(crate::storage::PLAYLIST_SERIES_MIGRATED_KEY)
+        .map_err(|e| format!("reading playlist series migration flag: {e}"))?;
+    if already.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let now = (clock)();
+    let mut last = snapshot.state.max_lww_timestamp().0.max(now);
+    let mut stamp = || {
+        last = last.saturating_add(1);
+        SharedTimestamp(last)
+    };
+    let ops = dessplay_core::playlist::collapse_files_to_series(
+        &mut snapshot.state,
+        ActorId::SERVER,
+        &mut stamp,
+    );
+    if !ops.is_empty() {
+        snapshot.epoch = Epoch(snapshot.epoch.0 + 1);
+        storage
+            .save_state(snapshot, now as i64)
+            .map_err(|e| format!("persisting collapsed series playlist snapshot: {e}"))?;
+        tracing::info!(
+            epoch = snapshot.epoch.0,
+            ops = ops.len(),
+            "collapsed legacy playlist files into series entries"
+        );
+    }
+    storage
+        .kv_set(crate::storage::PLAYLIST_SERIES_MIGRATED_KEY, "1")
+        .map_err(|e| format!("recording playlist series migration flag: {e}"))?;
+    Ok(())
+}
+
 /// Run the accept loop until the listener fails. Each connection gets
 /// its own task. State is loaded from `storage` if present; a fresh
 /// server starts at epoch 1 (clients persist real epochs, so epoch 0
@@ -727,7 +785,8 @@ where
     L::Conn: Transport,
 {
     let config = Arc::new(config);
-    let initial = initial_snapshot(storage.as_ref())?;
+    let mut initial = initial_snapshot(storage.as_ref())?;
+    maybe_migrate_playlist_series(&mut initial, storage.as_ref(), &clock)?;
     // Lamport floor from stored state: a restart must not re-issue
     // stamps the previous incarnation already spent.
     let last_issued = initial.state.max_lww_timestamp().0;
@@ -737,6 +796,7 @@ where
             grace_file: None,
         }),
         state: Mutex::new(initial.state),
+        catalog_index: Mutex::new(CatalogEpisodeIndexCache::new()),
         epoch: AtomicU64::new(initial.epoch.0),
         last_issued: AtomicU64::new(last_issued),
         dirty: AtomicBool::new(false),
@@ -1357,7 +1417,7 @@ async fn serve_connection<T: Transport>(
             let mut state = lock(&shared.state);
             dessplay_core::resolve_value(&state.now_playing)
                 .flatten()
-                .and_then(|file| shared.saved_position_op(&mut state, &peers, file))
+                .and_then(|np| shared.saved_position_op(&mut state, &peers, np.file))
                 .map(|op| (Epoch(shared.epoch.load(Ordering::SeqCst)), op))
         };
         if let Some((epoch, op)) = saved {
@@ -1770,11 +1830,15 @@ async fn serve_authed<T: Transport>(
                         // rebroadcast, so we don't broadcast each op twice.
                         // The datagram path also drops out-of-sequence map
                         // ops (its reliable copy fills the gap).
-                        let before = dessplay_core::resolve_value(&state.now_playing).flatten();
+                        let before = dessplay_core::resolve_value(&state.now_playing)
+                            .flatten()
+                            .map(|np| np.file);
                         let applied = state.apply_for_broadcast(op.clone(), via_datagram);
                         if applied
                             && let (Some(peers), Some(before)) = (&peers, before)
-                            && dessplay_core::resolve_value(&state.now_playing).flatten()
+                            && dessplay_core::resolve_value(&state.now_playing)
+                                .flatten()
+                                .map(|np| np.file)
                                 != Some(before)
                         {
                             saved = shared
@@ -1929,11 +1993,15 @@ async fn serve_authed<T: Transport>(
                         );
                         continue;
                     }
-                    let before = dessplay_core::resolve_value(&state.now_playing).flatten();
+                    let before = dessplay_core::resolve_value(&state.now_playing)
+                        .flatten()
+                        .map(|np| np.file);
                     state.merge(client_state.state);
                     shared.observe(Some(state.max_lww_timestamp()));
-                    let changed =
-                        before != dessplay_core::resolve_value(&state.now_playing).flatten();
+                    let changed = before
+                        != dessplay_core::resolve_value(&state.now_playing)
+                            .flatten()
+                            .map(|np| np.file);
                     // The merge may carry the client's positions too; they
                     // are the freshest we have for the outgoing file.
                     let saved = before
@@ -2000,29 +2068,105 @@ async fn handle_eof<T: Transport>(
             | DerivedUserState::NotWatching
             | DerivedUserState::Away { .. } => return,
         }
-        let next = view
-            .playlist
-            .iter()
-            .skip_while(|entry| entry.hash != file)
-            .nth(1)
-            .map(|entry| entry.hash);
+        let mut index_cache = lock(&shared.catalog_index);
+        let index = index_cache.get(&view);
+
+        // Identify the owning playlist entry: prefer `now_playing_entry`
+        // (verified still live), else fall back to the entry whose standalone
+        // hash or resolved head / pinned file matches `file`.
+        let owner_entry = view
+            .now_playing_entry
+            .filter(|id| view.playlist.iter().any(|e| e.id == *id))
+            .or_else(|| {
+                view.playlist.iter().find_map(|e| match e.id {
+                    PlaylistEntryId::File(h) if h == file => Some(e.id),
+                    PlaylistEntryId::Series(sid) => {
+                        let matches_head = series_order::resolve_series_entry(&view, index, sid)
+                            .first()
+                            .is_some_and(|r| r.hash == file);
+                        let matches_pinned =
+                            view.series_cursor_of(sid).and_then(|c| c.selected_file) == Some(file);
+                        (matches_head || matches_pinned).then_some(e.id)
+                    }
+                    _ => None,
+                })
+            });
+
         let epoch = Epoch(shared.epoch.load(Ordering::SeqCst));
-        // Through the median like any switch; at EOF it is past the
-        // watched fraction, so this saves 0 when the duration is known.
+        // Pre-advance derivations (computed on pre-advance `view` while the
+        // finished file's duration and filename are still present).
         let saved = shared.saved_position_op(&mut state, &peers, file);
-        let mut ops = vec![
-            state.set_watched(ActorId::SERVER, shared.stamp(), file, true),
-            state.set_now_playing(ActorId::SERVER, shared.stamp(), next),
-            // The next episode loads paused; anyone presses play.
-            state.set_playback_intent(ActorId::SERVER, shared.stamp(), PlaybackIntent::Paused),
-            state.set_seek_authority(ActorId::SERVER, shared.stamp(), SeekAuthority::Server),
-        ];
+        let advances = list_advances(&view, file);
+
+        let mut cursor_update: Option<(SeriesPlaylistId, SeriesCursor)> = None;
+        let mut count_update: Option<(SeriesPlaylistId, u16)> = None;
+        let next_now_playing: Option<NowPlaying> = match owner_entry {
+            // Case 4: orphan (owning entry removed via `d` before EOF).
+            None => None,
+            // Case 1: standalone File entry finishes.
+            Some(entry_id @ PlaylistEntryId::File(_)) => {
+                series_order::next_playable_after(&view, index, entry_id)
+            }
+            // Cases 2 & 3: Series entry finishes.
+            Some(entry_id @ PlaylistEntryId::Series(sid)) => {
+                let count = view.series_count_of(sid);
+                let next_cursor = view.series_cursor_of(sid).map(|c| {
+                    // Ensure the finished file's filename anchors variant matching
+                    // even when `selected_file` wasn't pinned explicitly.
+                    let mut effective = c.clone();
+                    if effective.selected_file.is_none() {
+                        effective.selected_file = Some(file);
+                    }
+                    series_order::advance_series_cursor(&view, index, &effective)
+                });
+                if let Some(ref nc) = next_cursor {
+                    cursor_update = Some((sid, nc.clone()));
+                }
+                if count >= 2 {
+                    // Case 2: tick N down (N >= 2 -> N - 1).
+                    count_update = Some((sid, count - 1));
+                    // Case 2a: next ep resolved to a distinct file -> stay on series.
+                    // Case 2b: next ep missing/unreleased (or degenerate same hash) ->
+                    // park cursor and advance now-playing off `file` so duplicate
+                    // peer EOF reports cannot double-advance.
+                    match next_cursor.as_ref().and_then(|c| c.selected_file) {
+                        Some(next_hash) if next_hash != file => {
+                            Some(NowPlaying::series(sid, next_hash))
+                        }
+                        _ => series_order::next_playable_after(&view, index, entry_id),
+                    }
+                } else {
+                    // Case 3: N == 1 stays 1, N == 0 stays 0 -> move to next playable entry.
+                    series_order::next_playable_after(&view, index, entry_id)
+                }
+            }
+        };
+
+        // Mandatory broadcast order: watched, cursor, count, saved_position,
+        // Paused, Server seek authority BEFORE now_playing so clients see the
+        // prior watched flip (for "Up next:" narration), updated resolved_files,
+        // and Paused intent atomically with the now_playing transition.
+        let mut ops = vec![state.set_watched(ActorId::SERVER, shared.stamp(), file, true)];
+        if let Some((sid, nc)) = cursor_update {
+            ops.push(state.set_series_cursor(ActorId::SERVER, shared.stamp(), sid, nc));
+        }
+        if let Some((sid, new_count)) = count_update {
+            ops.push(state.set_series_count(ActorId::SERVER, shared.stamp(), sid, new_count));
+        }
         ops.extend(saved);
+        // The next episode loads paused; anyone presses play.
+        ops.push(state.set_playback_intent(
+            ActorId::SERVER,
+            shared.stamp(),
+            PlaybackIntent::Paused,
+        ));
+        ops.push(state.set_seek_authority(ActorId::SERVER, shared.stamp(), SeekAuthority::Server));
+        ops.push(state.set_now_playing(ActorId::SERVER, shared.stamp(), next_now_playing));
         // The List: auto-advance next_ep for linked entries whose
         // numeric next_ep matches the episode that just finished
         // (docs/design.md, The List). `available` resets — the new
         // next episode is presumably not out yet.
-        for (id, new_state) in list_advances(&view, file) {
+        for (id, new_state) in advances {
             tracing::info!(next_ep = ?new_state.next_ep, "advancing List entry");
             ops.push(state.set_next_ep(ActorId::SERVER, shared.stamp(), id, new_state));
         }
@@ -2104,12 +2248,7 @@ fn list_advances(
             if linked {
                 return None;
             }
-            let filename = &view
-                .playlist
-                .iter()
-                .find(|e| e.hash == file)?
-                .state
-                .filename;
+            let filename = view.filename_of(file)?;
             dessplay_core::episode_parse::parse_episode_number(filename)?
                 .parse::<u32>()
                 .ok()
@@ -2275,5 +2414,203 @@ mod tests {
             initial_snapshot(Some(&storage)).is_err(),
             "a corrupt snapshot must abort startup, not silently reset to epoch 1"
         );
+    }
+
+    /// One-time startup collapse: legacy AniDB-linked playlist files
+    /// collapse into `Series` entries once, bump the epoch, persist, and set
+    /// `playlist_series_migrated_v1 = "1"`. A second startup does NOT
+    /// re-collapse standalone files added afterwards.
+    #[test]
+    fn startup_migration_collapses_legacy_files_once_and_bumps_epoch() {
+        use dessplay_core::playlist::NewPlaylistEntry;
+        use dessplay_core::types::{EpisodeKey, MetadataSource, PlaylistEntryKind};
+
+        let storage = ServerStorage::open_in_memory().unwrap();
+        let clock: Clock = Arc::new(|| 1_700_000_000_000);
+        let h = |i: u8| Ed2kHash([i; 16]);
+        let mut state = CrdtState::new();
+        let series = AniDbSeriesId(42);
+        for (i, ep) in [(1u8, "1"), (2u8, "2"), (3u8, "3")] {
+            state.push_playlist_entry(
+                ActorId::SERVER,
+                SharedTimestamp(i as u64),
+                NewPlaylistEntry {
+                    hash: h(i),
+                    added_by: UserId::new("kim"),
+                    filename: format!("[Sub] Show - 0{i}.mkv"),
+                    size_bytes: 1_000 * i as u64,
+                    duration_millis: None,
+                },
+            );
+            state.set_anidb_metadata(
+                ActorId::SERVER,
+                SharedTimestamp(10 + i as u64),
+                h(i),
+                Some(AniDbMetadata {
+                    source: MetadataSource::AniDb,
+                    series_name: "Show".into(),
+                    series_id: Some(series),
+                    episode_number: Some(ep.into()),
+                }),
+            );
+        }
+        // Unlinked file must remain a standalone File entry.
+        state.push_playlist_entry(
+            ActorId::SERVER,
+            SharedTimestamp(4),
+            NewPlaylistEntry {
+                hash: h(9),
+                added_by: UserId::new("kim"),
+                filename: "random_clip.mkv".into(),
+                size_bytes: 500,
+                duration_millis: None,
+            },
+        );
+        state.set_watched(ActorId::SERVER, SharedTimestamp(20), h(1), true);
+        state.set_now_playing(
+            ActorId::SERVER,
+            SharedTimestamp(21),
+            Some(NowPlaying::file(h(2))),
+        );
+        storage
+            .save_state(
+                &StateSnapshot {
+                    epoch: Epoch(5),
+                    state,
+                },
+                1000,
+            )
+            .unwrap();
+
+        let mut loaded = initial_snapshot(Some(&storage)).unwrap();
+        maybe_migrate_playlist_series(&mut loaded, Some(&storage), &clock).unwrap();
+
+        assert_eq!(loaded.epoch, Epoch(6), "collapse must bump epoch");
+        assert_eq!(
+            storage
+                .kv_get(crate::storage::PLAYLIST_SERIES_MIGRATED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let view = loaded.state.view();
+        assert_eq!(
+            view.playlist.len(),
+            2,
+            "3 linked eps -> 1 series + 1 unlinked file"
+        );
+        let series_id = view.playlist[0].series_id().expect("first entry is series");
+        assert!(matches!(
+            view.playlist[1].state.kind,
+            PlaylistEntryKind::File { .. }
+        ));
+        assert_eq!(
+            view.watched.get(&h(1)),
+            Some(&true),
+            "watched flag survives"
+        );
+        assert_eq!(view.now_playing, Some(h(2)));
+        assert_eq!(
+            view.now_playing_entry,
+            Some(PlaylistEntryId::Series(series_id))
+        );
+        assert_eq!(view.series_count_of(series_id), 2, "2 unwatched eps queued");
+        assert_eq!(
+            view.series_cursor_of(series_id).and_then(|c| c.episode),
+            Some(EpisodeKey::regular(2))
+        );
+
+        // Second restart after adding a new standalone AniDB-linked file:
+        // must NOT auto-convert or bump the epoch again.
+        let mut persisted = initial_snapshot(Some(&storage)).unwrap();
+        assert_eq!(persisted.epoch, Epoch(6));
+        persisted.state.push_playlist_entry(
+            ActorId::SERVER,
+            SharedTimestamp(persisted.state.max_lww_timestamp().0 + 1),
+            NewPlaylistEntry {
+                hash: h(7),
+                added_by: UserId::new("kim"),
+                filename: "[Sub] Other - 01.mkv".into(),
+                size_bytes: 777,
+                duration_millis: None,
+            },
+        );
+        persisted.state.set_anidb_metadata(
+            ActorId::SERVER,
+            SharedTimestamp(persisted.state.max_lww_timestamp().0 + 1),
+            h(7),
+            Some(AniDbMetadata {
+                source: MetadataSource::AniDb,
+                series_name: "Other".into(),
+                series_id: Some(AniDbSeriesId(99)),
+                episode_number: Some("1".into()),
+            }),
+        );
+        storage.save_state(&persisted, 2000).unwrap();
+
+        let mut second = initial_snapshot(Some(&storage)).unwrap();
+        maybe_migrate_playlist_series(&mut second, Some(&storage), &clock).unwrap();
+        assert_eq!(second.epoch, Epoch(6), "flag gates second run");
+        assert!(
+            second
+                .state
+                .view()
+                .playlist
+                .iter()
+                .any(|e| e.id == PlaylistEntryId::File(h(7))),
+            "newly added standalone File must not be auto-collapsed"
+        );
+    }
+
+    /// End-to-end v15 → v16 server startup upgrade: load the frozen v15
+    /// fixture blob from SQLite (triggering `decode_snapshot_flagged` +
+    /// pre-migration backup + epoch bump), run `maybe_migrate_playlist_series`,
+    /// and verify the persisted v16 state reloads cleanly and idempotently.
+    #[test]
+    fn startup_upgrades_frozen_v15_snapshot_and_runs_series_collapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rendezvous.db");
+        let v15_blob = include_bytes!("../../dessplay-core/tests/fixtures/snapshot-v15.bin");
+
+        // Seed the database with a real v15 snapshot row at epoch 4.
+        {
+            let _storage = ServerStorage::open(&path).unwrap();
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "INSERT INTO crdt_state (room, epoch, state, saved_at)
+                 VALUES ('default', 4, ?1, 1000)",
+                rusqlite::params![v15_blob.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let storage = ServerStorage::open(&path).unwrap();
+        let clock: Clock = Arc::new(|| 1_700_000_000_000);
+        let mut loaded = initial_snapshot(Some(&storage)).unwrap();
+        assert_eq!(loaded.epoch, Epoch(5), "v15 decode must bump epoch 4 -> 5");
+        maybe_migrate_playlist_series(&mut loaded, Some(&storage), &clock).unwrap();
+        assert_eq!(
+            storage
+                .kv_get(crate::storage::PLAYLIST_SERIES_MIGRATED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        // The v15 fixture carries an AniDB-linked playlist entry, so
+        // collapse turns it into a Series entry and bumps the epoch once more.
+        let view = loaded.state.view();
+        assert!(
+            view.playlist.iter().any(|e| e.series_id().is_some()),
+            "v15 linked playlist entry must collapse into a Series entry: {:?}",
+            view.playlist
+        );
+        assert!(loaded.epoch.0 >= 6);
+
+        // Reloading afterwards is a clean no-op with the same epoch and view.
+        let mut reloaded = initial_snapshot(Some(&storage)).unwrap();
+        let epoch_before = reloaded.epoch;
+        maybe_migrate_playlist_series(&mut reloaded, Some(&storage), &clock).unwrap();
+        assert_eq!(reloaded.epoch, epoch_before);
+        assert_eq!(reloaded.state.view(), view);
     }
 }

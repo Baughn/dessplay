@@ -9,10 +9,11 @@ use std::num::NonZeroU64;
 use dessplay_core::derive::{self, DerivedUserState};
 use dessplay_core::net::{PeerInfo, Presence, Role};
 use dessplay_core::types::{
-    AniDbSeriesId, Ed2kHash, FileAvailability, ListEntryId, ListStatus, NextEpState,
-    SeriesListEntry, SeriesWatchState, UserId, decode_action,
+    AniDbSeriesId, Ed2kHash, EpisodeKey, FileAvailability, ListEntryId, ListStatus, NextEpState,
+    PlaylistEntryId, PlaylistEntryKind, SeriesListEntry, SeriesPlaylistId, SeriesWatchState,
+    UserId, decode_action,
 };
-use dessplay_core::{StateView, franchise, series_identity};
+use dessplay_core::{StateView, franchise, series_identity, series_order};
 
 use crate::player::SpeakerName;
 use crate::storage::SeriesKey;
@@ -247,28 +248,117 @@ fn availability(view: &StateView, user: &UserId) -> Option<FileAvailability> {
 
 // ---- Playlist pane ---------------------------------------------------
 
-/// One playlist row.
+/// One queued episode sub-row inside a series playlist entry.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PlaylistEpisodeRow {
+    /// Concrete file hash.
+    pub hash: Ed2kHash,
+    /// Short episode tag (e.g. `"E03"`, `"S1"`, `"S2E01"`), if known.
+    pub episode: Option<String>,
+    /// Display title (original filename).
+    pub title: String,
+    /// Now-playing highlight / missing red / watched muted / normal.
+    pub tone: Tone,
+    /// This concrete episode is now-playing.
+    pub is_now: bool,
+    /// Local copy lives only in the download cache.
+    pub temporary: bool,
+    /// Our own in-flight download progress in basis points.
+    pub download: Option<u16>,
+}
+
+/// Standalone file vs AniDB-linked series payload for a [`PlaylistRow`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PlaylistRowKind {
+    /// A standalone file entry.
+    File {
+        /// The file's ed2k hash.
+        hash: Ed2kHash,
+    },
+    /// An AniDB-linked series entry tracking a season/episode cursor and
+    /// evening count `N`.
+    Series {
+        /// Stable series playlist entry id.
+        series_entry_id: SeriesPlaylistId,
+        /// Current AniDB season id (from cursor, falling back to anchor).
+        season: AniDbSeriesId,
+        /// Configured evening episode count (`0..=max`).
+        count: u16,
+        /// Resolved queued episodes (`0..=count`, up to available catalog files).
+        episodes: Vec<PlaylistEpisodeRow>,
+    },
+}
+
+/// One playlist row (1 cursor stop in the playlist pane; expands to `N+1`
+/// visual lines when `Series` has `count >= 2` and resolved episodes).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PlaylistRow {
-    /// The file.
-    pub hash: Ed2kHash,
-    /// Display title (the original filename).
+    /// Stable playlist entry identity (`File(hash)` or `Series(id)`).
+    pub id: PlaylistEntryId,
+    /// Standalone file vs series payload.
+    pub kind: PlaylistRowKind,
+    /// Primary display title (filename for `File`, short series title / summary
+    /// for `Series`).
     pub title: String,
     /// Now-playing highlight / watched muting / missing red.
     pub tone: Tone,
-    /// This row is now-playing.
+    /// This row owns `now_playing`.
     pub is_now: bool,
-    /// The local copy lives only in the download cache, not a media root
-    /// (drives the dim "temporary" marker and gates the archive action).
+    /// Primary/head file lives only in the download cache (for `File` and
+    /// `N == 1` series; for `N >= 2`, sub-rows carry their own markers).
     pub temporary: bool,
-    /// Our own in-flight download of this entry, as progress basis
-    /// points — downloads mostly happen in the background (prefetch), so
-    /// the playlist is where their progress is visible without selecting
-    /// the file. `None` once complete (Ready) or when not downloading.
+    /// Our own in-flight download of the primary/head file, in basis points
+    /// (`File` and `N == 1` series; for `N >= 2`, sub-rows carry their own).
     pub download: Option<u16>,
     /// The local user's effective watch state for this entry's series,
     /// always shown as a right-aligned tag. Maybe is the default.
     pub watch: SeriesWatchState,
+}
+
+impl PlaylistRow {
+    /// The concrete file hash to act on for per-file actions (`M` Map):
+    /// the standalone file, or a series entry's playing/head episode.
+    pub fn active_hash(&self) -> Option<Ed2kHash> {
+        match &self.kind {
+            PlaylistRowKind::File { hash } => Some(*hash),
+            PlaylistRowKind::Series { episodes, .. } => episodes
+                .iter()
+                .find(|ep| ep.is_now)
+                .or_else(|| episodes.first())
+                .map(|ep| ep.hash),
+        }
+    }
+
+    /// The cache-only file hash eligible for `A` (Archive), if any.
+    pub fn active_temporary_hash(&self) -> Option<Ed2kHash> {
+        match &self.kind {
+            PlaylistRowKind::File { hash } => self.temporary.then_some(*hash),
+            PlaylistRowKind::Series { episodes, .. } => episodes
+                .iter()
+                .find(|ep| ep.is_now)
+                .or_else(|| episodes.first())
+                .filter(|ep| ep.temporary)
+                .map(|ep| ep.hash),
+        }
+    }
+
+    /// The series playlist id, if this row is a `Series` entry.
+    pub fn series_entry_id(&self) -> Option<SeriesPlaylistId> {
+        self.id.as_series()
+    }
+
+    /// Whether this row renders expanded (`N+1` lines: header + queued
+    /// episode sub-rows).
+    pub fn is_expanded(&self) -> bool {
+        matches!(
+            &self.kind,
+            PlaylistRowKind::Series {
+                count,
+                episodes,
+                ..
+            } if *count >= 2 && !episodes.is_empty()
+        )
+    }
 }
 
 /// Playlist pane props.
@@ -280,53 +370,238 @@ pub struct PlaylistProps {
     pub now_index: Option<usize>,
 }
 
-/// Build the playlist pane: now-playing highlighted, group-watched
-/// entries muted (play history), files *we* lack in red. `cache_hashes`
-/// are the files we hold only in the download cache (rendered with a
-/// dim "temporary" marker).
+/// Fold a user's watch commitment across all List entries claiming `season`'s
+/// franchise (same `Watching > NotWatching > Maybe` rule as
+/// [`derive::series_watch_for_file`], working even when a series entry has
+/// `N == 0` and no concrete file hash).
+pub fn series_watch_for_series(
+    view: &StateView,
+    user: &UserId,
+    season: AniDbSeriesId,
+) -> SeriesWatchState {
+    series_identity::entries_claiming_series(view, season)
+        .into_iter()
+        .filter_map(|entry| view.series_preference.get(&(user.clone(), entry)))
+        .map(|pref| pref.state)
+        .fold(SeriesWatchState::Maybe, |acc, state| match (acc, state) {
+            (SeriesWatchState::Watching, _) | (_, SeriesWatchState::Watching) => {
+                SeriesWatchState::Watching
+            }
+            (SeriesWatchState::NotWatching, _) | (_, SeriesWatchState::NotWatching) => {
+                SeriesWatchState::NotWatching
+            }
+            (SeriesWatchState::Maybe, SeriesWatchState::Maybe) => SeriesWatchState::Maybe,
+        })
+}
+
+/// Concise display name for a series/franchise in the playlist: reuses The
+/// List's curated short-title / human-name precedence (`list_groups`), falling
+/// back to `series_relations` short title / official title, then metadata, then
+/// `anidb:<id>`.
+pub fn series_display_title(view: &StateView, season: AniDbSeriesId) -> String {
+    if let Some(id) = series_identity::entries_claiming_series(view, season).first()
+        && let Some(entry) = view.list_entries.get(id)
+    {
+        return entry
+            .anidb_series_id
+            .and_then(|series| view.series_relations.get(&series))
+            .filter(|relations| relations.title == entry.name)
+            .and_then(|relations| relations.short_titles.first())
+            .cloned()
+            .unwrap_or_else(|| entry.name.clone());
+    }
+    if let Some(relations) = view.series_relations.get(&season) {
+        if let Some(short) = relations.short_titles.first() {
+            return short.clone();
+        }
+        if !relations.title.is_empty() {
+            return relations.title.clone();
+        }
+    }
+    if let Some(name) = view
+        .anidb_metadata
+        .values()
+        .flatten()
+        .find(|m| m.series_id == Some(season))
+        .map(|m| m.series_name.clone())
+    {
+        return name;
+    }
+    format!("anidb:{}", season.0)
+}
+
+fn short_episode_tag(view: &StateView, hash: Ed2kHash) -> Option<String> {
+    let meta = view.anidb_metadata.get(&hash)?.as_ref()?;
+    let key = EpisodeKey::from_anidb_epno(meta.episode_number.as_deref())?;
+    if let Some(season) = meta.series_id {
+        let ord = franchise::season_ordinal(view, season);
+        if ord > 1 && key.is_regular() {
+            return Some(format!("S{ord}{}", key.short_label()));
+        }
+    }
+    Some(key.short_label())
+}
+
+fn file_display_status(
+    view: &StateView,
+    me: &UserId,
+    cache_hashes: &BTreeSet<Ed2kHash>,
+    hash: Ed2kHash,
+    is_now: bool,
+) -> (Tone, bool, Option<u16>) {
+    let avail = view.file_availability.get(&(me.clone(), hash)).copied();
+    let missing = avail == Some(FileAvailability::Missing);
+    let download = match avail {
+        Some(
+            FileAvailability::Downloading { progress_bps }
+            | FileAvailability::DownloadingPlayable { progress_bps },
+        ) => Some(progress_bps),
+        _ => None,
+    };
+    let watched = view.watched.get(&hash) == Some(&true);
+    let temporary = cache_hashes.contains(&hash) && !missing;
+    let tone = if missing {
+        Tone::Blocked
+    } else if is_now {
+        Tone::Good
+    } else if watched {
+        Tone::Muted
+    } else {
+        Tone::Normal
+    };
+    (tone, temporary, download)
+}
+
+/// Build the playlist pane: standalone files and AniDB-linked series entries.
+/// Now-playing is highlighted, group-watched files and `N == 0` series are
+/// muted, files *we* lack render red. `index` comes from `Ui`'s memoized
+/// [`series_order::CatalogEpisodeIndexCache`] so 10 Hz playback ticks never
+/// rescan the catalog.
 pub fn playlist_props(
     view: &StateView,
     me: &UserId,
     cache_hashes: &BTreeSet<Ed2kHash>,
+    index: &series_order::CatalogEpisodeIndex,
 ) -> PlaylistProps {
     let mut props = PlaylistProps::default();
-    for (index, entry) in view.playlist.iter().enumerate() {
-        let is_now = view.now_playing == Some(entry.hash);
-        let avail = view
-            .file_availability
-            .get(&(me.clone(), entry.hash))
-            .copied();
-        let missing = avail == Some(FileAvailability::Missing);
-        let download = match avail {
-            Some(
-                FileAvailability::Downloading { progress_bps }
-                | FileAvailability::DownloadingPlayable { progress_bps },
-            ) => Some(progress_bps),
-            _ => None,
-        };
-        let watched = view.watched.get(&entry.hash) == Some(&true);
-        let temporary = cache_hashes.contains(&entry.hash) && !missing;
-        let tone = if missing {
-            Tone::Blocked
-        } else if is_now {
-            Tone::Good
-        } else if watched {
-            Tone::Muted
-        } else {
-            Tone::Normal
-        };
-        if is_now {
-            props.now_index = Some(index);
+    let now_pair = view.now_playing_pair();
+    for (row_index, entry) in view.playlist.iter().enumerate() {
+        match (entry.id, &entry.state.kind) {
+            (PlaylistEntryId::File(hash), PlaylistEntryKind::File { filename, .. }) => {
+                let is_now = now_pair.is_some_and(|np| np.entry == entry.id)
+                    || (now_pair.is_none() && view.now_playing == Some(hash));
+                let (tone, temporary, download) =
+                    file_display_status(view, me, cache_hashes, hash, is_now);
+                if is_now {
+                    props.now_index = Some(row_index);
+                }
+                props.rows.push(PlaylistRow {
+                    id: entry.id,
+                    kind: PlaylistRowKind::File { hash },
+                    title: filename.clone(),
+                    tone,
+                    is_now,
+                    temporary,
+                    download,
+                    watch: derive::series_watch_for_file(view, me, hash),
+                });
+            }
+            (
+                PlaylistEntryId::Series(series_entry_id),
+                PlaylistEntryKind::Series { anchor_series },
+            ) => {
+                let cursor = view.series_cursor_of(series_entry_id);
+                let season = cursor.map_or(*anchor_series, |c| c.season);
+                let count = view.series_count_of(series_entry_id);
+                let is_now = now_pair.is_some_and(|np| np.entry == entry.id);
+                let now_file = now_pair.filter(|np| np.entry == entry.id).map(|np| np.file);
+                if is_now {
+                    props.now_index = Some(row_index);
+                }
+                let series_title = series_display_title(view, season);
+                let resolved = series_order::resolve_series_entry(view, index, series_entry_id);
+                let episodes: Vec<PlaylistEpisodeRow> = resolved
+                    .into_iter()
+                    .map(|rf| {
+                        let ep_is_now = is_now && now_file == Some(rf.hash);
+                        let (tone, temporary, download) =
+                            file_display_status(view, me, cache_hashes, rf.hash, ep_is_now);
+                        PlaylistEpisodeRow {
+                            hash: rf.hash,
+                            episode: short_episode_tag(view, rf.hash),
+                            title: rf.filename,
+                            tone,
+                            is_now: ep_is_now,
+                            temporary,
+                            download,
+                        }
+                    })
+                    .collect();
+                let watch = series_watch_for_series(view, me, season);
+                let cursor_ep = cursor.and_then(|c| c.episode);
+                let (title, tone, temporary, download) = if count == 0 {
+                    let label = match cursor_ep {
+                        Some(ep) => format!("{series_title} — next {}", ep.short_label()),
+                        None => series_title,
+                    };
+                    let tone = if let Some(file) = now_file {
+                        file_display_status(view, me, cache_hashes, file, true).0
+                    } else {
+                        Tone::Muted
+                    };
+                    (label, tone, false, None)
+                } else if count == 1 {
+                    if let Some(ep) = episodes.first() {
+                        let label = match &ep.episode {
+                            Some(tag) => format!("{series_title} {tag} — {}", ep.title),
+                            None => format!("{series_title} — {}", ep.title),
+                        };
+                        (label, ep.tone, ep.temporary, ep.download)
+                    } else {
+                        let label = match cursor_ep {
+                            Some(ep) => {
+                                format!("{series_title} — {} (unavailable)", ep.short_label())
+                            }
+                            None => format!("{series_title} — (end)"),
+                        };
+                        (label, Tone::Muted, false, None)
+                    }
+                } else if episodes.is_empty() {
+                    let label = match cursor_ep {
+                        Some(ep) => {
+                            format!("{series_title} — {} (unavailable)", ep.short_label())
+                        }
+                        None => format!("{series_title} — (end)"),
+                    };
+                    (label, Tone::Muted, false, None)
+                } else {
+                    let tone = if episodes.iter().any(|ep| ep.tone == Tone::Blocked) {
+                        Tone::Blocked
+                    } else if is_now {
+                        Tone::Good
+                    } else {
+                        Tone::Normal
+                    };
+                    (series_title, tone, false, None)
+                };
+                props.rows.push(PlaylistRow {
+                    id: entry.id,
+                    kind: PlaylistRowKind::Series {
+                        series_entry_id,
+                        season,
+                        count,
+                        episodes,
+                    },
+                    title,
+                    tone,
+                    is_now,
+                    temporary,
+                    download,
+                    watch,
+                });
+            }
+            _ => {}
         }
-        props.rows.push(PlaylistRow {
-            hash: entry.hash,
-            title: entry.state.filename.clone(),
-            tone,
-            is_now,
-            temporary,
-            download,
-            watch: derive::series_watch_for_file(view, me, entry.hash),
-        });
     }
     props
 }
@@ -635,18 +910,10 @@ pub fn status_props(
     me: &UserId,
     link: LinkStatus,
 ) -> StatusProps {
-    let title = view.now_playing.and_then(|hash| {
-        view.playlist
-            .iter()
-            .find(|entry| entry.hash == hash)
-            .map(|entry| entry.state.filename.clone())
-    });
-    let duration_millis = view.now_playing.and_then(|hash| {
-        view.playlist
-            .iter()
-            .find(|entry| entry.hash == hash)
-            .and_then(|entry| entry.state.duration_millis)
-    });
+    let title = view
+        .now_playing
+        .and_then(|hash| view.filename_of(hash).map(str::to_owned));
+    let duration_millis = view.now_playing.and_then(|hash| view.duration_of(hash));
     let blockers = derive::playback_blockers(view, peers)
         .into_iter()
         .map(|blocker| {
@@ -1351,11 +1618,8 @@ pub fn franchise_rows(
 /// 4. the bare `series_name` (better than a raw hash when nothing else);
 /// 5. the raw hash.
 pub fn episode_label(view: &StateView, hash: &Ed2kHash) -> String {
-    if let Some(entry) = view.playlist.iter().find(|entry| entry.hash == *hash) {
-        return entry.state.filename.clone();
-    }
-    if let Some(entry) = view.file_catalog.get(hash) {
-        return entry.filename.clone();
+    if let Some(filename) = view.filename_of(*hash) {
+        return filename.to_owned();
     }
     if let Some(Some(metadata)) = view.anidb_metadata.get(hash)
         && let Some(ep) = &metadata.episode_number
@@ -1368,92 +1632,13 @@ pub fn episode_label(view: &StateView, hash: &Ed2kHash) -> String {
     hash.to_string()
 }
 
-/// One token of a natural-order parse: numeric runs compare as numbers, text
-/// runs case-insensitively. Deriving `Ord` puts `Num` before `Text`, the
-/// conventional "numbers sort first" behaviour.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum NatToken {
-    Num(u64),
-    Text(String),
-}
-
-/// Split a string into natural-order tokens: maximal ASCII-digit runs become
-/// `Num` (saturating on overflow), everything else lowercased `Text`. This is
-/// what makes "ep 2" sort before "ep 10".
-fn natural_tokens(s: &str) -> Vec<NatToken> {
-    let mut tokens = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            let mut n: u64 = 0;
-            while let Some(&d) = chars.peek() {
-                let Some(digit) = d.to_digit(10) else { break };
-                n = n.saturating_mul(10).saturating_add(u64::from(digit));
-                chars.next();
-            }
-            tokens.push(NatToken::Num(n));
-        } else {
-            let mut text = String::new();
-            while let Some(&t) = chars.peek() {
-                if t.is_ascii_digit() {
-                    break;
-                }
-                text.extend(t.to_lowercase());
-                chars.next();
-            }
-            tokens.push(NatToken::Text(text));
-        }
-    }
-    tokens
-}
-
-/// Sort key for ordering episodes within a season. Compared field by field
-/// in declaration order (derived `Ord`).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct EpisodeSortKey {
-    /// `false` (a number was parsed) sorts before `true`.
-    unnumbered: bool,
-    /// Regular=0, special "S"=1, credit "C"=2, trailer "T"=3, parody/promo
-    /// "P"=4, anything else=5.
-    category: u8,
-    /// The numeric part of the episode number.
-    number: u64,
-    /// Natural-order parse of the display label; final tiebreak, and the sole
-    /// ordering for unnumbered episodes.
-    fallback: Vec<NatToken>,
-}
+pub use dessplay_core::series_order::{EpisodeSortKey, episode_sort_key, season_tree};
 
 /// Parse an AniDB `episode_number` string ("03", "S1", "C1", ...) into its
 /// `(category, number)` ordering/grouping identity. Shared with the
 /// local-copy offer's same-episode match, so it lives in core.
 fn parse_episode_number(episode_number: Option<&str>) -> Option<(u8, u64)> {
     dessplay_core::episode_parse::parse_anidb_epno(episode_number)
-}
-
-/// Sort key for ordering episodes within a season.
-///
-/// Topological by AniDB episode number when known: regular episodes (numeric,
-/// no prefix) first in numeric order, then specials (`S`), credits (`C`),
-/// trailers (`T`), parodies/promos (`P`), then anything else -- each group in
-/// numeric order. Episodes with no parseable number sort after the numbered
-/// ones, ordered by a natural-order parse of the display label (so "ep 2"
-/// precedes "ep 10").
-pub fn episode_sort_key(episode_number: Option<&str>, label: &str) -> EpisodeSortKey {
-    let fallback = natural_tokens(label);
-    match parse_episode_number(episode_number) {
-        Some((category, number)) => EpisodeSortKey {
-            unnumbered: false,
-            category,
-            number,
-            fallback,
-        },
-        None => EpisodeSortKey {
-            unnumbered: true,
-            category: 0,
-            number: 0,
-            fallback,
-        },
-    }
 }
 
 /// One known file for an episode: its display filename, holders (users
@@ -1463,6 +1648,9 @@ pub fn episode_sort_key(episode_number: Option<&str>, label: &str) -> EpisodeSor
 pub struct EpisodeCopy {
     /// The file's hash — what `Enter`/mark-watched act on.
     pub hash: Ed2kHash,
+    /// Canonical AniDB episode identity, if known (used when creating or
+    /// retargeting a series playlist entry).
+    pub episode_key: Option<EpisodeKey>,
     /// Best-effort display name (see [`episode_label`]).
     pub filename: String,
     /// Users advertising [`FileAvailability::Ready`] for this hash,
@@ -1511,6 +1699,14 @@ impl EpisodeRow {
     pub fn hash(&self) -> Option<Ed2kHash> {
         match self {
             EpisodeRow::Single { copy, .. } | EpisodeRow::Child(copy) => Some(copy.hash),
+            EpisodeRow::Header { .. } => None,
+        }
+    }
+
+    /// The canonical AniDB episode identity of this row, if any.
+    pub fn episode_key(&self) -> Option<EpisodeKey> {
+        match self {
+            EpisodeRow::Single { copy, .. } | EpisodeRow::Child(copy) => copy.episode_key,
             EpisodeRow::Header { .. } => None,
         }
     }
@@ -1584,6 +1780,9 @@ pub fn episode_rows(
 
     let copy_of = |entry: Entry| EpisodeCopy {
         hash: entry.hash,
+        episode_key: entry
+            .key
+            .map(|(category, number)| EpisodeKey { category, number }),
         filename: entry.label,
         holders: ready_holders(view, entry.hash),
         watched: view.watched.get(&entry.hash) == Some(&true)
@@ -1673,7 +1872,17 @@ pub fn opening_row(
             // so the choice is deterministic across redraws.
             let rank = match personal_watched.get(&copy.hash) {
                 Some(at) => (1, *at),
-                None if view.playlist.iter().any(|entry| entry.hash == copy.hash) => (0, 0),
+                None if view
+                    .playlist
+                    .iter()
+                    .any(|entry| entry.hash() == Some(copy.hash))
+                    || view
+                        .series_cursor
+                        .values()
+                        .any(|cursor| cursor.selected_file == Some(copy.hash)) =>
+                {
+                    (0, 0)
+                }
                 None => return None,
             };
             Some((rank, copy))
@@ -1764,7 +1973,10 @@ pub fn candidate_rows(
     let expected_episode: Option<u32> = next_ep
         .and_then(|n| n.next_ep.as_deref())
         .and_then(|s| s.trim().parse().ok());
-    let queued: BTreeSet<Ed2kHash> = view.playlist.iter().map(|e| e.hash).collect();
+    let queued: BTreeSet<Ed2kHash> = series_order::resolve_playlist_files_uncached(view)
+        .into_iter()
+        .map(|e| e.hash)
+        .collect();
 
     let mut candidates: Vec<((bool, u8, usize, String), EpisodeCopy)> = view
         .anidb_metadata
@@ -1806,6 +2018,7 @@ pub fn candidate_rows(
                 key,
                 EpisodeCopy {
                     hash: *hash,
+                    episode_key: EpisodeKey::from_anidb_epno(metadata.episode_number.as_deref()),
                     filename,
                     holders: ready_holders(view, *hash),
                     watched: view.watched.get(hash).copied().unwrap_or(false),
@@ -1832,125 +2045,6 @@ pub fn candidate_rows(
                 .map(|(_, copy)| EpisodeRow::Child(copy)),
         )
         .collect()
-}
-
-/// The episode browser's season order for a franchise (proposal
-/// 2026-08-28): the main line in prequel-chain order, with each side
-/// branch — a member attached to a main-line season by a non-chain
-/// structural edge (SideStory / Summary / AlternativeVersion, or the
-/// reverse ParentStory / FullStory) — indented one level directly under
-/// the season it attaches to. A branch that is itself a chain (shorts
-/// with their own seasons) stays together, in its own chain order.
-/// Members AniDB chains as Sequel/Prequel — OVAs included — are main
-/// line: that is how the group watched them. Only `franchise.series`
-/// (members with known files) are placed.
-///
-/// Returns `(series, depth)` with depth 0 for the main line, 1 for a
-/// branch. Deterministic: chains order by their root's year then id,
-/// then season ordinal; branches under one parent by ordinal then id.
-pub fn season_tree(view: &StateView, franchise: &franchise::Franchise) -> Vec<(AniDbSeriesId, u8)> {
-    use dessplay_core::types::RelationKind;
-    let members: BTreeSet<AniDbSeriesId> = franchise.series.iter().copied().collect();
-    // Walk to the prequel-chain root (lowest-id prequel each step,
-    // cycle-guarded — the same walk as `season_ordinal`).
-    let chain_root = |series: AniDbSeriesId| {
-        let mut seen = BTreeSet::from([series]);
-        let mut current = series;
-        while let Some(relations) = view.series_relations.get(&current) {
-            let Some(prequel) = relations
-                .relations
-                .iter()
-                .filter(|r| r.kind == RelationKind::Prequel)
-                .map(|r| r.target)
-                .min()
-            else {
-                break;
-            };
-            if !seen.insert(prequel) {
-                break;
-            }
-            current = prequel;
-        }
-        current
-    };
-    // The main-line member a chain root hangs off, if any: the root
-    // names a parent (ParentStory/FullStory), or a member names the
-    // root as its SideStory/Summary/AlternativeVersion.
-    let attach_parent = |root: AniDbSeriesId| -> Option<AniDbSeriesId> {
-        let up = view
-            .series_relations
-            .get(&root)
-            .into_iter()
-            .flat_map(|r| r.relations.iter())
-            .filter(|r| matches!(r.kind, RelationKind::ParentStory | RelationKind::FullStory))
-            .map(|r| r.target);
-        let down = members.iter().copied().filter(|member| {
-            view.series_relations.get(member).is_some_and(|r| {
-                r.relations.iter().any(|r| {
-                    r.target == root
-                        && matches!(
-                            r.kind,
-                            RelationKind::SideStory
-                                | RelationKind::Summary
-                                | RelationKind::AlternativeVersion
-                        )
-                })
-            })
-        });
-        up.chain(down)
-            .filter(|parent| *parent != root && members.contains(parent))
-            .min()
-    };
-    let year = |series: AniDbSeriesId| {
-        view.series_relations
-            .get(&series)
-            .and_then(|r| r.year)
-            .unwrap_or(u16::MAX)
-    };
-
-    // (parent-or-none, chain root, ordinal, id) per member.
-    let mut main: Vec<(u16, AniDbSeriesId, u32, AniDbSeriesId)> = Vec::new();
-    let mut branches: BTreeMap<AniDbSeriesId, Vec<(u32, AniDbSeriesId)>> = BTreeMap::new();
-    for member in &members {
-        let root = chain_root(*member);
-        let ordinal = franchise::season_ordinal(view, *member);
-        match attach_parent(root) {
-            // A branch under a parent that is itself a branch would
-            // need a third level; flatten it under the same parent.
-            Some(parent) if parent != *member => {
-                branches.entry(parent).or_default().push((ordinal, *member));
-            }
-            _ => main.push((year(root), root, ordinal, *member)),
-        }
-    }
-    // A branch whose parent turned out to be a branch itself (its own
-    // root attached elsewhere) still needs a main-line anchor: promote
-    // it to the main line rather than lose it.
-    let main_ids: BTreeSet<AniDbSeriesId> = main.iter().map(|(.., id)| *id).collect();
-    for (parent, children) in std::mem::take(&mut branches) {
-        if main_ids.contains(&parent) {
-            branches.insert(parent, children);
-        } else {
-            for (ordinal, member) in children {
-                main.push((
-                    year(chain_root(member)),
-                    chain_root(member),
-                    ordinal,
-                    member,
-                ));
-            }
-        }
-    }
-    main.sort();
-    let mut out = Vec::with_capacity(members.len());
-    for (.., member) in main {
-        out.push((member, 0));
-        if let Some(mut children) = branches.remove(&member) {
-            children.sort();
-            out.extend(children.into_iter().map(|(_, child)| (child, 1)));
-        }
-    }
-    out
 }
 
 /// The `next_ep` display text: `SnEnn` for a linked entry whose free
@@ -2354,9 +2448,9 @@ mod tests {
     use dessplay_core::CrdtState;
     use dessplay_core::playlist::NewPlaylistEntry;
     use dessplay_core::types::{
-        ActorId, AniDbMetadata, AniDbSeriesId, ListEntryId, ListStatus, ManualState,
-        MetadataSource, PlaybackIntent, RelationKind, SeriesListEntry, SeriesRelation,
-        SeriesRelations, SeriesWatchState, SharedTimestamp,
+        ActorId, AniDbMetadata, AniDbSeriesId, FileCatalogEntry, ListEntryId, ListStatus,
+        ManualState, MetadataSource, NowPlaying, PlaybackIntent, RelationKind, SeriesCursor,
+        SeriesListEntry, SeriesRelation, SeriesRelations, SeriesWatchState, SharedTimestamp,
     };
 
     const A: ActorId = ActorId::SERVER;
@@ -2865,7 +2959,7 @@ mod tests {
     #[test]
     fn users_pane_follows_the_color_table() {
         let mut state = CrdtState::new();
-        state.set_now_playing(A, ts(1), Some(hash(1)));
+        state.set_now_playing(A, ts(1), Some(NowPlaying::file(hash(1))));
         state.set_manual_override(A, ts(2), UserId::new("paused"), Some(ManualState::Paused));
         state.set_manual_override(
             A,
@@ -2953,7 +3047,7 @@ mod tests {
         // Lost -> greyed (a dropped connection, not something we wait on).
         let series = AniDbSeriesId(7);
         let mut state = CrdtState::new();
-        state.set_now_playing(A, ts(1), Some(hash(1)));
+        state.set_now_playing(A, ts(1), Some(NowPlaying::file(hash(1))));
         state.set_anidb_metadata(
             A,
             ts(2),
@@ -3050,7 +3144,7 @@ mod tests {
         let series = AniDbSeriesId(7);
         for presence in [Presence::Lost, Presence::Departed] {
             let mut state = CrdtState::new();
-            state.set_now_playing(A, ts(1), Some(hash(1)));
+            state.set_now_playing(A, ts(1), Some(NowPlaying::file(hash(1))));
             state.set_anidb_metadata(
                 A,
                 ts(2),
@@ -3113,7 +3207,7 @@ mod tests {
         // States: "Downloading | Any & Downloading"). When the user is
         // not Ready the progress shows in red.
         let mut state = CrdtState::new();
-        state.set_now_playing(A, ts(1), Some(hash(1)));
+        state.set_now_playing(A, ts(1), Some(NowPlaying::file(hash(1))));
         state.set_anidb_metadata(
             A,
             ts(2),
@@ -3170,7 +3264,7 @@ mod tests {
         state.push_playlist_entry(A, ts(2), entry(2, "ep2.mkv"));
         state.push_playlist_entry(A, ts(3), entry(3, "ep3.mkv"));
         state.set_watched(A, ts(4), hash(1), true);
-        state.set_now_playing(A, ts(5), Some(hash(2)));
+        state.set_now_playing(A, ts(5), Some(NowPlaying::file(hash(2))));
         state.set_file_availability(
             A,
             ts(6),
@@ -3178,7 +3272,13 @@ mod tests {
             hash(3),
             FileAvailability::Missing,
         );
-        let props = playlist_props(&state.view(), &UserId::new("kim"), &BTreeSet::new());
+        let view = state.view();
+        let props = playlist_props(
+            &view,
+            &UserId::new("kim"),
+            &BTreeSet::new(),
+            &series_order::CatalogEpisodeIndex::build(&view),
+        );
         assert_eq!(props.now_index, Some(1));
         assert_eq!(
             props.rows.iter().map(|r| r.tone).collect::<Vec<_>>(),
@@ -3222,7 +3322,13 @@ mod tests {
                 progress_bps: 9_000,
             },
         );
-        let props = playlist_props(&state.view(), &UserId::new("kim"), &BTreeSet::new());
+        let view = state.view();
+        let props = playlist_props(
+            &view,
+            &UserId::new("kim"),
+            &BTreeSet::new(),
+            &series_order::CatalogEpisodeIndex::build(&view),
+        );
         assert_eq!(
             props.rows.iter().map(|r| r.download).collect::<Vec<_>>(),
             vec![Some(1_500), Some(4_200), None]
@@ -3245,7 +3351,13 @@ mod tests {
             FileAvailability::Missing,
         );
         let cache: BTreeSet<Ed2kHash> = [hash(2), hash(3)].into_iter().collect();
-        let props = playlist_props(&state.view(), &UserId::new("kim"), &cache);
+        let view = state.view();
+        let props = playlist_props(
+            &view,
+            &UserId::new("kim"),
+            &cache,
+            &series_order::CatalogEpisodeIndex::build(&view),
+        );
         assert_eq!(
             props.rows.iter().map(|r| r.temporary).collect::<Vec<_>>(),
             vec![false, true, false]
@@ -3256,7 +3368,7 @@ mod tests {
     fn status_props_name_blockers() {
         let mut state = CrdtState::new();
         state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
-        state.set_now_playing(A, ts(2), Some(hash(1)));
+        state.set_now_playing(A, ts(2), Some(NowPlaying::file(hash(1))));
         state.set_playback_intent(A, ts(3), PlaybackIntent::Playing);
         state.set_manual_override(A, ts(4), UserId::new("kim"), Some(ManualState::Paused));
         let peers = [peer("kim", Role::Interactive, Presence::Present)];
@@ -4865,6 +4977,7 @@ mod tests {
     fn copy(i: u8, filename: &str, watched: bool) -> EpisodeCopy {
         EpisodeCopy {
             hash: hash(i),
+            episode_key: None,
             filename: filename.into(),
             holders: vec![],
             watched,
@@ -5267,5 +5380,179 @@ mod tests {
         let list_entry = unlinked_entry("Some Obscure Show", &[], &[]);
         let view = CrdtState::new().view();
         assert!(candidate_rows(&view, &list_entry, None).is_empty());
+    }
+
+    #[test]
+    fn series_playlist_row_projects_n0_n1_and_n3_with_tones_and_badges() {
+        let mut state = CrdtState::new();
+        let me = UserId::new("kim");
+        let series = AniDbSeriesId(42);
+        let sid = SeriesPlaylistId(99);
+        let entry_id = PlaylistEntryId::Series(sid);
+
+        state.set_series_relations(
+            A,
+            ts(1),
+            series,
+            SeriesRelations {
+                title: "Frieren".into(),
+                short_titles: vec![],
+                year: Some(2023),
+                episode_count: None,
+                relations: Default::default(),
+            },
+        );
+        for (i, ep) in [(1u8, "1"), (2, "2"), (3, "3")] {
+            let h = hash(i);
+            state.set_file_catalog(
+                A,
+                ts(2),
+                h,
+                FileCatalogEntry {
+                    filename: format!("[Sub] Frieren - 0{i}.mkv"),
+                    size_bytes: 1000,
+                    duration_millis: None,
+                },
+            );
+            state.set_anidb_metadata(
+                A,
+                ts(2),
+                h,
+                Some(AniDbMetadata {
+                    source: MetadataSource::AniDb,
+                    series_name: "Frieren".into(),
+                    series_id: Some(series),
+                    episode_number: Some(ep.into()),
+                }),
+            );
+        }
+        // Commit us to watching Frieren so we verify `watch` resolves even at N=0.
+        let list_id = ListEntryId(7);
+        state.put_list_entry(
+            A,
+            ts(3),
+            list_id,
+            SeriesListEntry {
+                name: "Frieren".into(),
+                nero_name: None,
+                genre: None,
+                notes: vec![],
+                recommender: None,
+                status: ListStatus::Active,
+                status_note: None,
+                source: None,
+                watchers: Default::default(),
+                anidb_series_id: Some(series),
+                local_aliases: Default::default(),
+                manual_files: Default::default(),
+                anidb_unavailable: false,
+            },
+        );
+        state.set_series_preference(
+            A,
+            ts(4),
+            me.clone(),
+            list_id,
+            SeriesWatchState::Watching,
+            None,
+        );
+
+        let mut next_ts = 10u64;
+        let cursor = SeriesCursor {
+            season: series,
+            episode: Some(EpisodeKey::regular(1)),
+            selected_file: Some(hash(1)),
+            reference_filename: Some("[Sub] Frieren - 01.mkv".into()),
+        };
+        state.add_series_after(
+            A,
+            || {
+                next_ts += 1;
+                ts(next_ts)
+            },
+            None,
+            sid,
+            me.clone(),
+            cursor,
+            0,
+        );
+
+        // N = 0: muted single line with next-episode hint and live watch state.
+        let view0 = state.view();
+        let mut cache = series_order::CatalogEpisodeIndexCache::default();
+        let props0 = playlist_props(&view0, &me, &BTreeSet::new(), cache.get(&view0));
+        assert_eq!(props0.rows.len(), 1);
+        let row0 = &props0.rows[0];
+        assert_eq!(row0.id, entry_id);
+        assert_eq!(row0.tone, Tone::Muted);
+        assert!(
+            row0.title.contains("Frieren") && row0.title.contains("E01"),
+            "{}",
+            row0.title
+        );
+        assert!(!row0.is_expanded());
+        assert_eq!(row0.active_hash(), None);
+        assert_eq!(row0.watch, SeriesWatchState::Watching);
+
+        // N = 1: compact single line carrying head file's temporary & download badges.
+        state.set_series_count(A, ts(30), sid, 1);
+        state.set_file_availability(
+            A,
+            ts(31),
+            me.clone(),
+            hash(1),
+            FileAvailability::Downloading { progress_bps: 4200 },
+        );
+        let view1 = state.view();
+        let cached: BTreeSet<_> = [hash(1)].into_iter().collect();
+        let props1 = playlist_props(&view1, &me, &cached, cache.get(&view1));
+        let row1 = &props1.rows[0];
+        assert!(!row1.is_expanded());
+        assert_eq!(row1.active_hash(), Some(hash(1)));
+        assert_eq!(row1.active_temporary_hash(), Some(hash(1)));
+        assert!(row1.temporary);
+        assert_eq!(row1.download, Some(4200));
+        assert!(
+            row1.title.contains("Frieren") && row1.title.contains("01.mkv"),
+            "{}",
+            row1.title
+        );
+
+        // N = 3: expanded with 3 sub-rows; ep1 playing, ep2 missing (red), ep3 downloading.
+        state.set_series_count(A, ts(40), sid, 3);
+        state.set_now_playing(A, ts(41), Some(NowPlaying::series(sid, hash(1))));
+        state.set_file_availability(A, ts(42), me.clone(), hash(1), FileAvailability::Ready);
+        state.set_file_availability(A, ts(43), me.clone(), hash(2), FileAvailability::Missing);
+        state.set_file_availability(
+            A,
+            ts(44),
+            me.clone(),
+            hash(3),
+            FileAvailability::Downloading { progress_bps: 5000 },
+        );
+        let view3 = state.view();
+        let props3 = playlist_props(&view3, &me, &cached, cache.get(&view3));
+        assert_eq!(props3.now_index, Some(0));
+        let row3 = &props3.rows[0];
+        assert!(row3.is_expanded());
+        assert!(row3.is_now);
+        assert_eq!(
+            row3.tone,
+            Tone::Blocked,
+            "missing sub-row bubbles Blocked to header"
+        );
+        assert_eq!(row3.active_hash(), Some(hash(1)));
+        assert_eq!(row3.active_temporary_hash(), Some(hash(1)));
+        let PlaylistRowKind::Series {
+            count, episodes, ..
+        } = &row3.kind
+        else {
+            panic!("expected Series row");
+        };
+        assert_eq!(*count, 3);
+        assert_eq!(episodes.len(), 3);
+        assert!(episodes[0].is_now && episodes[0].tone == Tone::Good && episodes[0].temporary);
+        assert!(!episodes[1].is_now && episodes[1].tone == Tone::Blocked);
+        assert_eq!(episodes[2].download, Some(5000));
     }
 }

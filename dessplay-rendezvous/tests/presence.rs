@@ -62,7 +62,7 @@ async fn playing_session(
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;

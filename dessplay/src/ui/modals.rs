@@ -14,7 +14,10 @@ use tuirealm::ratatui::style::{Modifier, Style};
 use tuirealm::state::State;
 
 use dessplay_core::net::AniDbSearchHit;
-use dessplay_core::types::{Ed2kHash, ListEntryId, ListStatus, NextEpState, SeriesListEntry};
+use dessplay_core::types::{
+    AniDbSeriesId, Ed2kHash, ListEntryId, ListStatus, NextEpState, PlaylistEntryId,
+    SeriesListEntry, SeriesPlaylistId,
+};
 
 use super::components::plain;
 
@@ -300,7 +303,7 @@ const SEARCH_CAP: usize = 500;
 pub struct FileBrowser {
     purpose: BrowseFor,
     /// Playlist anchor for file selection (`None` = append).
-    pub after: Option<Ed2kHash>,
+    pub after: Option<PlaylistEntryId>,
     roots: Vec<PathBuf>,
     /// `None` = listing the roots themselves.
     cwd: Option<PathBuf>,
@@ -322,7 +325,11 @@ impl FileBrowser {
     /// has a local copy, opens in its directory with the cursor on it —
     /// `a` is usually pressed on the just-watched episode to queue the
     /// next one, which then sits a keypress away.
-    pub fn for_file(roots: Vec<PathBuf>, after: Option<Ed2kHash>, library: BrowserLibrary) -> Self {
+    pub fn for_file(
+        roots: Vec<PathBuf>,
+        after: Option<PlaylistEntryId>,
+        library: BrowserLibrary,
+    ) -> Self {
         let mut browser = Self {
             purpose: BrowseFor::File,
             after,
@@ -335,7 +342,7 @@ impl FileBrowser {
             sort: super::props::BrowserSort::default(),
         };
         browser.refresh();
-        if let Some(anchor) = after {
+        if let Some(anchor) = after.and_then(PlaylistEntryId::as_file) {
             match browser.library.path_of(anchor) {
                 Some(path) => {
                     tracing::debug!(%anchor, path = %path.display(),
@@ -1714,6 +1721,9 @@ impl AppComponent<Msg, NoUserEvent> for SettingsModal {
 /// One franchise member ("season").
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Season {
+    /// AniDB series identity when this season comes from a franchise
+    /// catalog entry (`None` for unlinked / manual-only rows).
+    pub series_id: Option<AniDbSeriesId>,
     /// Display title.
     pub title: String,
     /// Known files for this member, grouped into rows by AniDB episode
@@ -1751,6 +1761,7 @@ impl Season {
         let opening_row = props::opening_row(&episodes, personal_watched, view);
         let watchable = Self::any_watchable(&episodes);
         Self {
+            series_id: None,
             title,
             episodes,
             first_unwatched,
@@ -1758,6 +1769,13 @@ impl Season {
             depth: 0,
             watchable,
         }
+    }
+
+    /// Attach the AniDB series identity for series-entry creation and
+    /// pre-focusing in the episode browser.
+    pub fn with_series_id(mut self, series_id: AniDbSeriesId) -> Self {
+        self.series_id = Some(series_id);
+        self
     }
 
     /// Place the season at `depth` in the tree.
@@ -1787,10 +1805,27 @@ impl Season {
     }
 }
 
+/// Why an [`EpisodeBrowser`] was opened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EpisodeBrowseFor {
+    /// Add a series entry (`Enter`) or standalone file (`f`) to the
+    /// playlist after the given anchor.
+    Add {
+        /// Playlist anchor entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
+    },
+    /// Retarget an existing playlist series entry (`Enter`).
+    Retarget {
+        /// The existing playlist series entry to retarget.
+        entry_id: SeriesPlaylistId,
+    },
+}
+
 /// Browse a franchise's seasons and known episodes.
 pub struct EpisodeBrowser {
     title: String,
     seasons: Vec<Season>,
+    purpose: EpisodeBrowseFor,
     /// `Some(index)` = episode view for that season.
     open: Option<usize>,
     cursor: ListCursor,
@@ -1855,42 +1890,101 @@ impl EpisodeBrowser {
         }
     }
 
-    /// Open on a franchise. With exactly one season, jump straight to
-    /// the episode list (the design's single-season shortcut), cursor on
-    /// its opening row. Otherwise the season list, cursor on the first
-    /// season with something to watch (proposal 2026-08-28) — the
-    /// season-level twin of the episode list's first-unwatched rule.
+    /// Open on a franchise in `Add` mode with default focus.
     pub fn new(title: String, seasons: Vec<Season>) -> Self {
-        let open = (seasons.len() == 1).then_some(0);
+        Self::with_focus(
+            title,
+            seasons,
+            EpisodeBrowseFor::Add { after: None },
+            None,
+            None,
+        )
+    }
+
+    /// Open on a franchise with an explicit purpose and optional initial
+    /// season/file focus.
+    ///
+    /// Focus resolution:
+    /// 1. If `focus_hash` matches an episode row (preferring `focus_series`
+    ///    if both are provided), open directly on that season and row.
+    /// 2. Else if `focus_series` matches a season, open directly on that
+    ///    season at its `opening_row`.
+    /// 3. Else with exactly one season, jump straight to its episode list at
+    ///    `opening_row`; otherwise open the season list on the first
+    ///    watchable season.
+    pub fn with_focus(
+        title: String,
+        seasons: Vec<Season>,
+        purpose: EpisodeBrowseFor,
+        focus_series: Option<AniDbSeriesId>,
+        focus_hash: Option<Ed2kHash>,
+    ) -> Self {
+        let mut open = None;
         let mut cursor = ListCursor::default();
-        match open {
-            Some(0) => cursor.set(seasons[0].opening_row),
-            _ => cursor.set(
-                seasons
+        if let Some(target_hash) = focus_hash {
+            let find_in = |s_idx: usize| {
+                seasons[s_idx]
+                    .episodes
                     .iter()
-                    .position(|season| season.watchable)
-                    .unwrap_or(0),
-            ),
+                    .position(|row| row.hash() == Some(target_hash))
+            };
+            let preferred = focus_series
+                .and_then(|sid| seasons.iter().position(|s| s.series_id == Some(sid)))
+                .and_then(|s_idx| find_in(s_idx).map(|r_idx| (s_idx, r_idx)));
+            let matched = preferred.or_else(|| {
+                (0..seasons.len()).find_map(|s_idx| find_in(s_idx).map(|r_idx| (s_idx, r_idx)))
+            });
+            if let Some((s_idx, r_idx)) = matched {
+                open = Some(s_idx);
+                cursor.set(r_idx);
+            }
+        }
+        if open.is_none()
+            && let Some(sid) = focus_series
+            && let Some(s_idx) = seasons.iter().position(|s| s.series_id == Some(sid))
+        {
+            open = Some(s_idx);
+            cursor.set(seasons[s_idx].opening_row);
+        }
+        if open.is_none() {
+            open = (seasons.len() == 1).then_some(0);
+            match open {
+                Some(0) => cursor.set(seasons[0].opening_row),
+                _ => cursor.set(
+                    seasons
+                        .iter()
+                        .position(|season| season.watchable)
+                        .unwrap_or(0),
+                ),
+            }
         }
         Self {
             title,
             seasons,
+            purpose,
             open,
             cursor,
         }
     }
 
-    /// Keys for the keybinding bar (derived from the keymap).
-    pub fn keybindings(&self) -> Vec<(&'static str, &'static str)> {
-        EPISODES_KEYMAP.bar()
+    fn keymap(&self) -> &'static Keymap<EpisodeBrowser, Msg> {
+        if self.open.is_none() {
+            return &EPISODES_SEASON_KEYMAP;
+        }
+        match self.purpose {
+            EpisodeBrowseFor::Add { .. } => &EPISODES_ADD_KEYMAP,
+            EpisodeBrowseFor::Retarget { .. } => &EPISODES_RETARGET_KEYMAP,
+        }
     }
 
-    /// Enter: open the selected season (cursor on its opening row: the
-    /// first unwatched episode, or the copy of it matching what was
-    /// played last), or choose the selected episode (added to the playlist by
-    /// hash — if we hold the file it resolves Ready; if not, it's added
-    /// from the file catalog and downloads). A `Header` row (ambiguous
-    /// multi-copy episode) has no single hash to choose and declines.
+    /// Keys for the keybinding bar (derived from the active keymap).
+    pub fn keybindings(&self) -> Vec<(&'static str, &'static str)> {
+        self.keymap().bar()
+    }
+
+    /// Enter: open the selected season, or act on the selected episode
+    /// according to [`Self::purpose`]. A `Header` row (ambiguous multi-copy
+    /// episode) has no single hash to choose and declines.
     fn act_enter(&mut self) -> Option<Msg> {
         match self.open {
             None => {
@@ -1901,21 +1995,61 @@ impl EpisodeBrowser {
                 }
                 Some(Msg::None)
             }
-            Some(index) => match self.seasons[index]
-                .episodes
-                .get(self.cursor.visible_index()?)
-                .and_then(EpisodeRow::hash)
-            {
-                Some(hash) => Some(Msg::EpisodeChosen { hash }),
-                None => Some(Msg::None),
-            },
+            Some(index) => {
+                let season = &self.seasons[index];
+                let row = season.episodes.get(self.cursor.visible_index()?)?;
+                let Some(hash) = row.hash() else {
+                    return Some(Msg::None);
+                };
+                match self.purpose {
+                    EpisodeBrowseFor::Add { after } => {
+                        if let (Some(series), Some(episode)) = (season.series_id, row.episode_key())
+                        {
+                            Some(Msg::SeriesChosen {
+                                series,
+                                episode,
+                                hash,
+                                after,
+                            })
+                        } else {
+                            Some(Msg::EpisodeChosen { hash, after })
+                        }
+                    }
+                    EpisodeBrowseFor::Retarget { entry_id } => {
+                        let Some(series) = season.series_id else {
+                            return Some(Msg::None);
+                        };
+                        Some(Msg::SeriesRetargeted {
+                            entry_id,
+                            series,
+                            episode: row.episode_key(),
+                            hash,
+                        })
+                    }
+                }
+            }
         }
     }
 
-    /// Backspace: episodes -> seasons; from the seasons list, close.
+    /// `f` in `Add` mode: queue the selected episode as a standalone file
+    /// entry rather than a series entry.
+    fn act_add_file(&mut self) -> Option<Msg> {
+        let EpisodeBrowseFor::Add { after } = self.purpose else {
+            return None;
+        };
+        let index = self.open?;
+        let hash = self.seasons[index]
+            .episodes
+            .get(self.cursor.visible_index()?)?
+            .hash()?;
+        Some(Msg::EpisodeChosen { hash, after })
+    }
+
+    /// Backspace: episodes -> seasons (preserving the season cursor); from
+    /// the seasons list, close.
     fn act_back(&mut self) -> Option<Msg> {
-        if self.open.take().is_some() {
-            self.cursor.reset();
+        if let Some(prev) = self.open.take() {
+            self.cursor.set(prev);
             Some(Msg::None)
         } else {
             Some(Msg::CloseModal)
@@ -2141,15 +2275,68 @@ impl AppComponent<Msg, NoUserEvent> for EpisodeBrowser {
         {
             return Some(Msg::None);
         }
-        EPISODES_KEYMAP.dispatch(self, ev)
+        self.keymap().dispatch(self, ev)
     }
 }
 
-/// Episode-browser bindings.
-static EPISODES_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
+/// Episode-browser bindings on the season list.
+static EPISODES_SEASON_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
     Binding {
         pattern: KeyPattern::Plain(Key::Enter),
         bar: Some(("Enter", "Open")),
+        action: EpisodeBrowser::act_enter,
+    },
+    Binding {
+        pattern: KeyPattern::Char('w'),
+        bar: Some(("w", "Watched")),
+        action: EpisodeBrowser::act_toggle_watched,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Backspace),
+        bar: Some(("Bksp", "Back")),
+        action: EpisodeBrowser::act_back,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Esc),
+        bar: Some(("Esc", "Close")),
+        action: EpisodeBrowser::act_close,
+    },
+]);
+
+/// Episode-browser bindings on the episode list in `Add` mode.
+static EPISODES_ADD_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
+    Binding {
+        pattern: KeyPattern::Plain(Key::Enter),
+        bar: Some(("Enter", "Add series")),
+        action: EpisodeBrowser::act_enter,
+    },
+    Binding {
+        pattern: KeyPattern::Char('f'),
+        bar: Some(("f", "Add file")),
+        action: EpisodeBrowser::act_add_file,
+    },
+    Binding {
+        pattern: KeyPattern::Char('w'),
+        bar: Some(("w", "Watched")),
+        action: EpisodeBrowser::act_toggle_watched,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Backspace),
+        bar: Some(("Bksp", "Back")),
+        action: EpisodeBrowser::act_back,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Esc),
+        bar: Some(("Esc", "Close")),
+        action: EpisodeBrowser::act_close,
+    },
+]);
+
+/// Episode-browser bindings on the episode list in `Retarget` mode.
+static EPISODES_RETARGET_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
+    Binding {
+        pattern: KeyPattern::Plain(Key::Enter),
+        bar: Some(("Enter", "Select")),
         action: EpisodeBrowser::act_enter,
     },
     Binding {
@@ -3061,7 +3248,7 @@ pub struct NyaaActiveImport {
 
 /// Search Nyaa for a single-file anime torrent or manage active imports.
 pub struct NyaaSearchModal {
-    after: Option<Ed2kHash>,
+    after: Option<PlaylistEntryId>,
     editor: FieldEditor,
     answered: Option<String>,
     results: Vec<crate::torrent::nyaa::NyaaBrowseResult>,
@@ -3079,7 +3266,7 @@ pub struct NyaaSearchModal {
 impl NyaaSearchModal {
     /// Open on active imports when any exist, otherwise on an empty query.
     pub fn new(
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
         active: Vec<NyaaActiveImport>,
         history: Vec<String>,
     ) -> Self {
@@ -3669,6 +3856,7 @@ mod tests {
                 filename: filename.into(),
                 holders: vec![],
                 watched: false,
+                episode_key: None,
             },
         }
     }
@@ -3759,7 +3947,10 @@ mod tests {
         // Now on the episode list; Enter chooses the selected episode.
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(1) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(1),
+                after: None,
+            })
         );
     }
 
@@ -4001,7 +4192,11 @@ mod tests {
             vec![(dir.join("f2.mkv"), hash(2), 1_000)],
             Default::default(),
         );
-        let browser = FileBrowser::for_file(vec![root.clone()], Some(hash(2)), library);
+        let browser = FileBrowser::for_file(
+            vec![root.clone()],
+            Some(PlaylistEntryId::File(hash(2))),
+            library,
+        );
         // Opened in the anchor's directory, cursor on the anchor itself.
         assert_eq!(browser.cwd.as_deref(), Some(dir.as_path()));
         assert_eq!(browser.entries[browser.cursor.index()].name, "f2.mkv");
@@ -4031,7 +4226,11 @@ mod tests {
             ],
             Default::default(),
         );
-        let browser = FileBrowser::for_file(vec![root.clone()], Some(hash(5)), library);
+        let browser = FileBrowser::for_file(
+            vec![root.clone()],
+            Some(PlaylistEntryId::File(hash(5))),
+            library,
+        );
         assert_eq!(browser.cwd.as_deref(), Some(dir.as_path()));
         assert_eq!(browser.entries[browser.cursor.index()].name, "ep5.mkv");
     }
@@ -4043,7 +4242,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let browser = FileBrowser::for_file(
             vec![root.clone()],
-            Some(hash(9)), // not in the library
+            Some(PlaylistEntryId::File(hash(9))), // not in the library
             library(&root),
         );
         assert_eq!(browser.cwd, None, "no local copy: the roots listing");
@@ -4084,7 +4283,10 @@ mod tests {
         // Single-season shortcut opens episodes immediately; Enter chooses.
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(7) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(7),
+                after: None,
+            })
         );
     }
 
@@ -4102,6 +4304,7 @@ mod tests {
                     filename: "[Judas] Frieren - 01.mkv".into(),
                     holders: vec![UserId::new("Kim")],
                     watched: true,
+                    episode_key: None,
                 },
             },
             EpisodeRow::Header {
@@ -4113,12 +4316,14 @@ mod tests {
                 filename: "[Judas] Frieren - 02.mkv".into(),
                 holders: vec![UserId::new("Baughn"), UserId::new("Kim")],
                 watched: false,
+                episode_key: None,
             }),
             EpisodeRow::Child(EpisodeCopy {
                 hash: hash(3),
                 filename: "[SubGroup] Frieren - 02.mkv".into(),
                 holders: vec![UserId::new("Nero")],
                 watched: false,
+                episode_key: None,
             }),
             single(hash(4), "extra_clip.mkv"),
         ];
@@ -4137,6 +4342,7 @@ mod tests {
                 filename: "[A-Very-Long-Release-Group-Name] Frieren at the Funeral - 01 (Long Subtitle Here) [1080p][HEVC].mkv".into(),
                 holders: vec![UserId::new("Baughn"), UserId::new("Kim"), UserId::new("Nero")],
                 watched: false,
+                episode_key: None,
             },
         }];
         let seasons = vec![season("S1", episodes)];
@@ -4157,6 +4363,7 @@ mod tests {
                 filename: filename.into(),
                 holders: vec![],
                 watched: false,
+                episode_key: None,
             })
         }));
         rows
@@ -4217,7 +4424,10 @@ mod tests {
         browser.on(&down());
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(1) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(1),
+                after: None,
+            })
         );
     }
 
@@ -4266,7 +4476,10 @@ mod tests {
         assert_eq!(browser.cursor.index(), 3);
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(3) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(3),
+                after: None,
+            })
         );
         // Last episode: nowhere further to jump.
         browser.on(&char_key('w'));
@@ -4285,6 +4498,7 @@ mod tests {
                 filename: "ep1".into(),
                 holders: vec![],
                 watched: true,
+                episode_key: None,
             },
         };
         let mut browser = EpisodeBrowser::new(
@@ -4309,6 +4523,7 @@ mod tests {
                 filename: "[A] Show - 01.mkv".into(),
                 holders: vec![],
                 watched: true,
+                episode_key: None,
             },
         }];
         episodes.extend(header_and_children(
@@ -4333,7 +4548,10 @@ mod tests {
         browser.on(&enter()); // open S2
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(3) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(3),
+                after: None,
+            })
         );
     }
 
@@ -4433,7 +4651,10 @@ mod tests {
         browser.on(&enter());
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(3) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(3),
+                after: None,
+            })
         );
     }
 
@@ -4479,6 +4700,7 @@ mod tests {
                 filename: "ep1".into(),
                 holders: vec![],
                 watched: true,
+                episode_key: None,
             },
         };
         let seasons = vec![season("S1", vec![watched_ep1, single(hash(2), "ep2")])];
@@ -4487,7 +4709,10 @@ mod tests {
         // Single-season shortcut: already open, cursor pre-placed.
         assert_eq!(
             browser.on(&enter()),
-            Some(Msg::EpisodeChosen { hash: hash(2) })
+            Some(Msg::EpisodeChosen {
+                hash: hash(2),
+                after: None,
+            })
         );
     }
 
@@ -5199,5 +5424,105 @@ mod tests {
         }
         let screen = changelog_render(&mut modal, 60, 18);
         assert!(screen.contains("2026-09-02"), "top view:\n{screen}");
+    }
+
+    #[test]
+    fn episode_browser_add_mode_enter_emits_series_and_f_emits_file() {
+        let ep1 = EpisodeRow::Single {
+            episode: Some("Episode 1".into()),
+            copy: EpisodeCopy {
+                hash: hash(1),
+                filename: "Frieren - 01.mkv".into(),
+                holders: vec![],
+                watched: false,
+                episode_key: Some(dessplay_core::types::EpisodeKey::regular(1)),
+            },
+        };
+        let anchor = Some(PlaylistEntryId::File(hash(9)));
+        let s1 = season("Frieren", vec![ep1]).with_series_id(AniDbSeriesId(7));
+        let mut browser = EpisodeBrowser::with_focus(
+            "Frieren".into(),
+            vec![s1],
+            EpisodeBrowseFor::Add { after: anchor },
+            None,
+            None,
+        );
+        assert!(browser.keybindings().iter().any(|(k, _)| *k == "f"));
+        assert_eq!(
+            browser.on(&enter()),
+            Some(Msg::SeriesChosen {
+                series: AniDbSeriesId(7),
+                episode: dessplay_core::types::EpisodeKey::regular(1),
+                hash: hash(1),
+                after: anchor,
+            })
+        );
+        assert_eq!(
+            browser.on(&char_key('f')),
+            Some(Msg::EpisodeChosen {
+                hash: hash(1),
+                after: anchor,
+            })
+        );
+    }
+
+    #[test]
+    fn episode_browser_retarget_mode_emits_retargeted_and_declines_f() {
+        let ep2 = EpisodeRow::Single {
+            episode: Some("Episode 2".into()),
+            copy: EpisodeCopy {
+                hash: hash(2),
+                filename: "Frieren - 02.mkv".into(),
+                holders: vec![],
+                watched: false,
+                episode_key: Some(dessplay_core::types::EpisodeKey::regular(2)),
+            },
+        };
+        let entry_id = SeriesPlaylistId(55);
+        let s1 = season("Frieren", vec![ep2]).with_series_id(AniDbSeriesId(7));
+        let mut browser = EpisodeBrowser::with_focus(
+            "Frieren".into(),
+            vec![s1],
+            EpisodeBrowseFor::Retarget { entry_id },
+            Some(AniDbSeriesId(7)),
+            Some(hash(2)),
+        );
+        assert!(!browser.keybindings().iter().any(|(k, _)| *k == "f"));
+        assert_eq!(browser.on(&char_key('f')), None);
+        assert_eq!(
+            browser.on(&enter()),
+            Some(Msg::SeriesRetargeted {
+                entry_id,
+                series: AniDbSeriesId(7),
+                episode: Some(dessplay_core::types::EpisodeKey::regular(2)),
+                hash: hash(2),
+            })
+        );
+    }
+
+    #[test]
+    fn episode_browser_prefocuses_season_and_file_and_backspace_preserves_season_cursor() {
+        let s1 = season("S1", vec![single(hash(1), "s1e1.mkv")]).with_series_id(AniDbSeriesId(10));
+        let s2 = season(
+            "S2",
+            vec![single(hash(2), "s2e1.mkv"), single(hash(3), "s2e2.mkv")],
+        )
+        .with_series_id(AniDbSeriesId(20));
+        let mut browser = EpisodeBrowser::with_focus(
+            "Show".into(),
+            vec![s1, s2],
+            EpisodeBrowseFor::Add { after: None },
+            Some(AniDbSeriesId(20)),
+            Some(hash(3)),
+        );
+        assert_eq!(browser.open, Some(1));
+        assert_eq!(browser.cursor.index(), 1);
+        // Backspace returns to season list preserving season 1 (S2).
+        assert_eq!(
+            browser.on(&key(Key::Backspace, KeyModifiers::NONE)),
+            Some(Msg::None)
+        );
+        assert_eq!(browser.open, None);
+        assert_eq!(browser.cursor.index(), 1);
     }
 }

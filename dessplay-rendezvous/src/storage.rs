@@ -1077,6 +1077,10 @@ impl ServerStorage {
 /// — see dessplay-core); presence is logged, the value never is.
 pub const ANTHROPIC_TOKEN_KEY: &str = "anthropic_token";
 
+/// kv key recording that the one-time legacy-playlist-to-series collapse
+/// (`dessplay_core::playlist::collapse_files_to_series`) has run.
+pub const PLAYLIST_SERIES_MIGRATED_KEY: &str = "playlist_series_migrated_v1";
+
 /// One ANIME (relations) queue row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimeQueueEntry {

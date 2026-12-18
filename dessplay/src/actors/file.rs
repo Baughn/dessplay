@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dessplay_core::hash::{Ed2kFileHash, ed2k_hash_reader};
 use dessplay_core::net::framing::{read_frame, write_frame};
 use dessplay_core::net::{BiStream, PeerId, PeerMessage, chunk_range};
-use dessplay_core::types::{AniDbSeriesId, Ed2kHash, FileAvailability};
+use dessplay_core::types::{AniDbSeriesId, Ed2kHash, FileAvailability, PlaylistEntryId};
 use dessplay_core::wire;
 use tokio::sync::mpsc;
 
@@ -57,7 +57,7 @@ pub struct HashedAdd {
     /// The file that was hashed.
     pub path: PathBuf,
     /// Playlist anchor for the add.
-    pub after: Option<Ed2kHash>,
+    pub after: Option<PlaylistEntryId>,
     /// The hash, or why not.
     pub result: std::io::Result<Ed2kFileHash>,
 }
@@ -106,7 +106,7 @@ pub enum FileCommand {
         /// The file to hash.
         path: PathBuf,
         /// Playlist anchor.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Search Nyaa's anime category for safe single-file torrents.
     SearchNyaa {
@@ -122,7 +122,7 @@ pub enum FileCommand {
         /// Inspected single-file result.
         result: NyaaBrowseResult,
         /// Playlist anchor captured when search opened.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     },
     /// Cancel and delete a pending Nyaa import.
     CancelNyaaImport {
@@ -345,7 +345,7 @@ pub enum FileOutput {
         /// Payload filename.
         filename: String,
         /// Playlist anchor captured at selection time.
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
         /// Discovered identity and local path, or failure/cancellation text.
         result: Result<(Ed2kFileHash, PathBuf), String>,
     },
@@ -1099,7 +1099,7 @@ enum StreamEvent {
 
 struct PendingNyaaImport {
     result: NyaaBrowseResult,
-    after: Option<Ed2kHash>,
+    after: Option<PlaylistEntryId>,
     hashing: bool,
     last_progress_bytes: u64,
 }
@@ -1624,7 +1624,7 @@ impl Actor {
         &mut self,
         id: TorrentImportId,
         result: NyaaBrowseResult,
-        after: Option<Ed2kHash>,
+        after: Option<PlaylistEntryId>,
     ) {
         let engine = match self.torrent.clone() {
             Some(engine) if self.torrent_enabled => engine,
@@ -3669,7 +3669,7 @@ impl Actor {
         });
     }
 
-    async fn hash_add(&mut self, path: PathBuf, after: Option<Ed2kHash>) {
+    async fn hash_add(&mut self, path: PathBuf, after: Option<PlaylistEntryId>) {
         if self.hashing.contains(&path) {
             tracing::debug!(path = %path.display(), "already hashing; ignoring re-add");
             return;
@@ -9290,7 +9290,7 @@ mod tests {
             .send(FileCommand::StartNyaaImport {
                 id,
                 result: browse_result("chosen.mkv", contents.len() as u64),
-                after: Some(hash(9)),
+                after: Some(PlaylistEntryId::File(hash(9))),
             })
             .await
             .unwrap();
@@ -9323,7 +9323,7 @@ mod tests {
                     ..
                 } => saw_hashing = true,
                 FileOutput::NyaaImportFinished { result, after, .. } => {
-                    assert_eq!(after, Some(hash(9)));
+                    assert_eq!(after, Some(PlaylistEntryId::File(hash(9))));
                     break result;
                 }
                 _ => {}

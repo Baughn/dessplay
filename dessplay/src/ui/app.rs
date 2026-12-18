@@ -10,9 +10,11 @@ use dessplay_core::StateView;
 use dessplay_core::derive::{self, DerivedUserState};
 use dessplay_core::franchise::{self, FranchiseKey};
 use dessplay_core::net::PeerInfo;
+use dessplay_core::series_order::{self, CatalogEpisodeIndexCache};
 use dessplay_core::types::{
-    Ed2kHash, ListEntryId, ManualState, NextEpState, PlaybackIntent, SeriesListEntry,
-    SeriesWatchState, SharedTimestamp, UserId, encode_action,
+    AniDbSeriesId, Ed2kHash, EpisodeKey, ListEntryId, ListStatus, ManualState, NextEpState,
+    NowPlaying, PlaybackIntent, PlaylistEntryId, PlaylistEntryKind, SeriesCursor, SeriesListEntry,
+    SeriesPlaylistId, SeriesWatchState, SharedTimestamp, UserId, encode_action,
 };
 use tuirealm::component::AppComponent;
 use tuirealm::event::{
@@ -26,9 +28,9 @@ use super::components::{
     ChatPane, HealthLine, KeyBar, PlaylistPane, SeriesMode, SeriesPane, StatusBar, UsersPane,
 };
 use super::modals::{
-    AniDbSearchModal, BrowserLibrary, ChangelogModal, ConfirmModal, EpisodeBrowser, FileBrowser,
-    ListEditModal, LocalCopyOfferModal, NeroNameModal, NyaaActiveImport, NyaaSearchModal, Season,
-    SettingsModal,
+    AniDbSearchModal, BrowserLibrary, ChangelogModal, ConfirmModal, EpisodeBrowseFor,
+    EpisodeBrowser, FileBrowser, ListEditModal, LocalCopyOfferModal, NeroNameModal,
+    NyaaActiveImport, NyaaSearchModal, Season, SettingsModal,
 };
 use super::msg::{BrowseRequest, Msg, UserAction};
 use super::props;
@@ -462,6 +464,9 @@ pub struct Ui {
     /// playback-position snapshot (was ~⅓ of normal-play CPU). Reachable
     /// only via `get`, so it can never be read without its freshness check.
     franchise_cache: franchise::FranchiseCache,
+    /// Memoized season/episode catalog index so 10Hz ticks project series
+    /// playlist rows without rescanning `file_catalog`.
+    catalog_cache: CatalogEpisodeIndexCache,
     /// The same memoization for The List's grouping — the Series pane's
     /// *default* mode, O(held files × entries) computed fresh.
     list_groups_cache: props::ListGroupsCache,
@@ -557,6 +562,7 @@ impl Ui {
             pending_image_fetches: Vec::new(),
             snapshot: UiSnapshot::default(),
             franchise_cache: franchise::FranchiseCache::default(),
+            catalog_cache: CatalogEpisodeIndexCache::default(),
             list_groups_cache: props::ListGroupsCache::default(),
             settings: settings.clone(),
             media_roots: media_roots.clone(),
@@ -1004,11 +1010,11 @@ impl Ui {
         }
     }
 
-    /// A locally-initiated playlist add published `hash`: move the playlist
+    /// A locally-initiated playlist add published `id`: move the playlist
     /// cursor onto it once it appears in the playlist, unless the user has
     /// manually navigated the playlist in the meantime.
-    pub fn on_playlist_added(&mut self, hash: Ed2kHash) {
-        self.playlist.on_local_add(hash);
+    pub fn on_playlist_added(&mut self, id: PlaylistEntryId) {
+        self.playlist.on_local_add(id);
     }
 
     /// Deliver AniDB search results to the search modal, if it's open
@@ -1366,10 +1372,12 @@ impl Ui {
             &snapshot.known_offline,
             snapshot.now,
         ));
+        let catalog_index = self.catalog_cache.get(&snapshot.view);
         self.playlist.set_props(props::playlist_props(
             &snapshot.view,
             &self.me,
             &snapshot.cache_hashes,
+            catalog_index,
         ));
         self.status.set_props(props::status_props(
             &snapshot.view,
@@ -1943,8 +1951,8 @@ impl Ui {
             if let Some(paths) = pasted_file_paths(text) {
                 let after = self
                     .playlist
-                    .selected_hash()
-                    .or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.hash));
+                    .selected_id()
+                    .or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
                 self.playlist.arm_follow_add();
                 let action = UserAction::HashAndAdd { paths, after };
                 log_action(&action);
@@ -2089,8 +2097,34 @@ impl Ui {
                 self.refresh_keybar();
                 return actions;
             }
-            Some(Msg::PlaySelected(hash)) => {
-                let actions = self.play_selected(*hash);
+            Some(Msg::PlaySelected(id)) => {
+                let actions = self.play_selected(*id);
+                for action in &actions {
+                    log_action(action);
+                }
+                self.refresh_keybar();
+                return actions;
+            }
+            Some(Msg::SeriesChosen {
+                series,
+                episode,
+                hash,
+                after,
+            }) => {
+                let actions = self.series_chosen(*series, *episode, *hash, *after);
+                for action in &actions {
+                    log_action(action);
+                }
+                self.refresh_keybar();
+                return actions;
+            }
+            Some(Msg::SeriesRetargeted {
+                entry_id,
+                series,
+                episode,
+                hash,
+            }) => {
+                let actions = self.series_retargeted(*entry_id, *series, *episode, *hash);
                 for action in &actions {
                     log_action(action);
                 }
@@ -2106,8 +2140,8 @@ impl Ui {
                 self.refresh_keybar();
                 return actions;
             }
-            Some(Msg::CycleSeriesWatch(hash)) => {
-                let actions = self.cycle_series_watch(*hash);
+            Some(Msg::CycleSeriesWatch(id)) => {
+                let actions = self.cycle_series_watch(*id);
                 for action in &actions {
                     log_action(action);
                 }
@@ -2246,6 +2280,29 @@ impl Ui {
         actions
     }
 
+    /// Resolve the concrete head file for a `Series` playlist entry, even when
+    /// its evening count is currently `0` (used to bump `N = 0 -> 1` on Enter
+    /// and to pre-focus the episode picker).
+    fn resolve_series_head(&mut self, sid: SeriesPlaylistId) -> Option<Ed2kHash> {
+        let view = &self.snapshot.view;
+        let index = self.catalog_cache.get(view);
+        if let Some(first) = series_order::resolve_series_entry(view, index, sid).first() {
+            return Some(first.hash);
+        }
+        let cursor = view.series_cursor_of(sid)?;
+        if let Some(hash) = cursor.selected_file
+            && (index.file(hash).is_some() || view.file_info(hash).is_some())
+        {
+            return Some(hash);
+        }
+        let ep = cursor.episode?;
+        series_order::pick_variant(
+            index.candidates(cursor.season, ep),
+            cursor.reference_filename.as_deref(),
+        )
+        .map(|file| file.hash)
+    }
+
     /// Enter on a playlist entry: make it now-playing. A real file change
     /// loads a fresh episode, so -- exactly like an EOF advance
     /// (`dessplay-rendezvous` `handle_eof`) -- it also latches intent
@@ -2253,21 +2310,220 @@ impl Ui {
     /// presses play when ready. (The server resets seek authority to
     /// Server on the now-playing op, the other half of the transition.)
     ///
-    /// Re-selecting the already-playing entry is not a transition, so it is
-    /// a true no-op: emitting even a same-value `SetNowPlaying` would make
-    /// the server reset seek authority back to Server (it resets on *any*
-    /// non-datagram NowPlaying op, value-change or not), yanking it from
-    /// whoever just seeked.
-    fn play_selected(&self, hash: Ed2kHash) -> Vec<UserAction> {
-        if self.snapshot.view.now_playing == Some(hash) {
-            return Vec::new();
+    /// Re-selecting an already-playing standalone file is a true no-op:
+    /// emitting even a same-value `SetNowPlaying` would make the server
+    /// reset seek authority back to Server. Re-selecting an already-playing
+    /// series entry opens the episode picker in retarget mode instead.
+    fn play_selected(&mut self, id: PlaylistEntryId) -> Vec<UserAction> {
+        match id {
+            PlaylistEntryId::File(hash) => {
+                if self.snapshot.view.now_playing_pair() == Some(NowPlaying::file(hash)) {
+                    return Vec::new();
+                }
+                vec![
+                    UserAction::Mutate(Mutation::SetNowPlaying {
+                        now_playing: Some(NowPlaying::file(hash)),
+                    }),
+                    UserAction::Mutate(Mutation::SetPlaybackIntent {
+                        intent: PlaybackIntent::Paused,
+                    }),
+                ]
+            }
+            PlaylistEntryId::Series(sid) => {
+                if self.snapshot.view.now_playing_entry == Some(id) {
+                    self.pick_series_episode(id);
+                    return Vec::new();
+                }
+                let count = self.snapshot.view.series_count_of(sid);
+                let Some(head) = self.resolve_series_head(sid) else {
+                    self.pick_series_episode(id);
+                    return Vec::new();
+                };
+                let mut actions = Vec::new();
+                if count == 0 {
+                    actions.push(UserAction::Mutate(Mutation::SetSeriesCount {
+                        id: sid,
+                        count: 1,
+                    }));
+                }
+                actions.push(UserAction::Mutate(Mutation::SetNowPlaying {
+                    now_playing: Some(NowPlaying::series(sid, head)),
+                }));
+                actions.push(UserAction::Mutate(Mutation::SetPlaybackIntent {
+                    intent: PlaybackIntent::Paused,
+                }));
+                actions
+            }
         }
-        vec![
-            UserAction::Mutate(Mutation::SetNowPlaying { file: Some(hash) }),
-            UserAction::Mutate(Mutation::SetPlaybackIntent {
-                intent: PlaybackIntent::Paused,
-            }),
-        ]
+    }
+
+    /// Add a series entry from the episode browser (Enter in `Add` mode).
+    /// If the franchise already has a live series entry on the playlist,
+    /// retarget and focus that entry instead of creating a duplicate.
+    fn series_chosen(
+        &mut self,
+        series: AniDbSeriesId,
+        episode: EpisodeKey,
+        hash: Ed2kHash,
+        after: Option<PlaylistEntryId>,
+    ) -> Vec<UserAction> {
+        self.pop_modal();
+        self.sync_focus_attr();
+        let cursor = SeriesCursor {
+            season: series,
+            episode: Some(episode),
+            selected_file: Some(hash),
+            reference_filename: self.snapshot.view.filename_of(hash).map(str::to_owned),
+        };
+        if let Some(existing) =
+            series_order::find_existing_series_for_franchise(&self.snapshot.view, series)
+        {
+            self.playlist
+                .select_search(PlaylistEntryId::Series(existing));
+            let mut actions = vec![UserAction::Mutate(Mutation::SetSeriesCursor {
+                id: existing,
+                cursor,
+            })];
+            if self.snapshot.view.series_count_of(existing) == 0 {
+                actions.push(UserAction::Mutate(Mutation::SetSeriesCount {
+                    id: existing,
+                    count: 1,
+                }));
+            }
+            if self.snapshot.view.now_playing_entry == Some(PlaylistEntryId::Series(existing))
+                && self.snapshot.view.now_playing != Some(hash)
+            {
+                actions.push(UserAction::Mutate(Mutation::SetNowPlaying {
+                    now_playing: Some(NowPlaying::series(existing, hash)),
+                }));
+                actions.push(UserAction::Mutate(Mutation::SetPlaybackIntent {
+                    intent: PlaybackIntent::Paused,
+                }));
+            }
+            return actions;
+        }
+        let id = SeriesPlaylistId::from_bytes(rand::random());
+        let anchor = after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
+        self.playlist.arm_follow_add();
+        self.playlist.on_local_add(PlaylistEntryId::Series(id));
+        vec![UserAction::Mutate(Mutation::AddSeriesAfter {
+            anchor,
+            id,
+            cursor,
+            count: 1,
+        })]
+    }
+
+    /// Retarget an existing playlist series entry from the episode browser.
+    /// If the entry is currently playing and the chosen file differs, reloads
+    /// now-playing paused (and bumps `N = 0` to `1`).
+    fn series_retargeted(
+        &mut self,
+        entry_id: SeriesPlaylistId,
+        series: AniDbSeriesId,
+        episode: Option<EpisodeKey>,
+        hash: Ed2kHash,
+    ) -> Vec<UserAction> {
+        self.pop_modal();
+        self.sync_focus_attr();
+        let cursor = SeriesCursor {
+            season: series,
+            episode,
+            selected_file: Some(hash),
+            reference_filename: self.snapshot.view.filename_of(hash).map(str::to_owned),
+        };
+        let mut actions = vec![UserAction::Mutate(Mutation::SetSeriesCursor {
+            id: entry_id,
+            cursor,
+        })];
+        if self.snapshot.view.now_playing_entry == Some(PlaylistEntryId::Series(entry_id)) {
+            if self.snapshot.view.series_count_of(entry_id) == 0 {
+                actions.push(UserAction::Mutate(Mutation::SetSeriesCount {
+                    id: entry_id,
+                    count: 1,
+                }));
+            }
+            if self.snapshot.view.now_playing != Some(hash) {
+                actions.push(UserAction::Mutate(Mutation::SetNowPlaying {
+                    now_playing: Some(NowPlaying::series(entry_id, hash)),
+                }));
+                actions.push(UserAction::Mutate(Mutation::SetPlaybackIntent {
+                    intent: PlaybackIntent::Paused,
+                }));
+            }
+        }
+        actions
+    }
+
+    /// Current AniDB season id for a `Series` playlist entry (from its
+    /// cursor, falling back to its structural anchor).
+    fn series_entry_season(view: &StateView, sid: SeriesPlaylistId) -> Option<AniDbSeriesId> {
+        view.series_cursor_of(sid).map(|c| c.season).or_else(|| {
+            view.playlist
+                .iter()
+                .find(|entry| entry.id == PlaylistEntryId::Series(sid))
+                .and_then(|entry| match &entry.state.kind {
+                    PlaylistEntryKind::Series { anchor_series } => Some(*anchor_series),
+                    PlaylistEntryKind::File { .. } => None,
+                })
+        })
+    }
+
+    /// Open the episode browser in `Retarget` mode for a series playlist entry,
+    /// pre-focused on its current season and file.
+    fn pick_series_episode(&mut self, id: PlaylistEntryId) {
+        let PlaylistEntryId::Series(sid) = id else {
+            return;
+        };
+        let Some(season) = Self::series_entry_season(&self.snapshot.view, sid) else {
+            return;
+        };
+        let focus_hash = self
+            .snapshot
+            .view
+            .now_playing_pair()
+            .filter(|np| np.entry == id)
+            .map(|np| np.file)
+            .or_else(|| {
+                self.snapshot
+                    .view
+                    .series_cursor_of(sid)
+                    .and_then(|c| c.selected_file)
+            })
+            .or_else(|| self.resolve_series_head(sid));
+        let key = self
+            .franchise_cache
+            .get(&self.snapshot.view)
+            .iter()
+            .find(|franchise| franchise.members.contains(&season))
+            .map(|franchise| franchise.key.clone());
+        if let Some(key) = key {
+            self.open_episode_browser_with(
+                key,
+                EpisodeBrowseFor::Retarget { entry_id: sid },
+                Some(season),
+                focus_hash,
+            );
+            return;
+        }
+        // Fallback when the series has no cataloged files in any franchise yet.
+        let view = &self.snapshot.view;
+        let title = props::series_display_title(view, season);
+        let empty_season = Season::new(
+            title.clone(),
+            Vec::new(),
+            &self.snapshot.personal_watched,
+            view,
+        )
+        .with_series_id(season);
+        self.push_modal(Modal::Episodes(EpisodeBrowser::with_focus(
+            title,
+            vec![empty_season],
+            EpisodeBrowseFor::Retarget { entry_id: sid },
+            Some(season),
+            None,
+        )));
+        self.sync_focus_attr();
     }
 
     /// Save a List edit: write the entry, and -- only when the user
@@ -2345,6 +2601,8 @@ impl Ui {
             Msg::SendChat(_)
             | Msg::Command(_)
             | Msg::PlaySelected(_)
+            | Msg::SeriesChosen { .. }
+            | Msg::SeriesRetargeted { .. }
             | Msg::ListEntrySaved(..)
             | Msg::CycleSeriesWatch(_)
             | Msg::SetNotWatching(_)
@@ -2457,6 +2715,7 @@ impl Ui {
                     return self.update(Msg::EditListEntry(id));
                 }
                 let season = Season {
+                    series_id: None,
                     title: entry.name.clone(),
                     // Row 0 is always the synthetic Header; the best-ranked
                     // candidate (index 1) is where the cursor should open.
@@ -2509,11 +2768,68 @@ impl Ui {
                     state,
                 }))
             }
-            Msg::AddFileAfter(after) => {
-                // The browser wants the library index (recursive search,
-                // watched greying, cursor placement), which lives in
-                // storage — ask the main loop; the answer arrives as
-                // [`UiInput::Browse`] and opens the modal.
+            Msg::PickSeriesEpisode(id) => {
+                self.pick_series_episode(id);
+                None
+            }
+            Msg::AdjustSeriesCount { id, delta } => {
+                const MAX_SERIES_COUNT: u16 = 20;
+                let current = self.snapshot.view.series_count_of(id);
+                let next = (i32::from(current) + i32::from(delta))
+                    .clamp(0, i32::from(MAX_SERIES_COUNT)) as u16;
+                if next == current {
+                    return None;
+                }
+                Some(UserAction::Mutate(Mutation::SetSeriesCount {
+                    id,
+                    count: next,
+                }))
+            }
+            Msg::AddAfter(after) => {
+                if let Some(entry_id) = after {
+                    let (series, focus_hash) = match entry_id {
+                        PlaylistEntryId::Series(sid) => {
+                            let season = Self::series_entry_season(&self.snapshot.view, sid);
+                            let hash = self
+                                .snapshot
+                                .view
+                                .series_cursor_of(sid)
+                                .and_then(|c| c.selected_file)
+                                .or_else(|| self.resolve_series_head(sid));
+                            (season, hash)
+                        }
+                        PlaylistEntryId::File(hash) => {
+                            let season = self
+                                .snapshot
+                                .view
+                                .anidb_metadata
+                                .get(&hash)
+                                .and_then(|m| m.as_ref())
+                                .and_then(|m| m.series_id);
+                            (season, Some(hash))
+                        }
+                    };
+                    if let Some(series) = series
+                        && let Some(key) = self
+                            .franchise_cache
+                            .get(&self.snapshot.view)
+                            .iter()
+                            .find(|franchise| {
+                                franchise.members.contains(&series) && !franchise.files.is_empty()
+                            })
+                            .map(|franchise| franchise.key.clone())
+                    {
+                        self.open_episode_browser_with(
+                            key,
+                            EpisodeBrowseFor::Add { after },
+                            Some(series),
+                            focus_hash,
+                        );
+                        return None;
+                    }
+                }
+                // Fall back to the file/directory browser when the anchor has
+                // no cataloged AniDB series (unlinked files or `[Add New]`).
                 Some(UserAction::Browse(BrowseRequest::Add { after }))
             }
             Msg::OpenNyaa(after) => {
@@ -2524,7 +2840,7 @@ impl Ui {
                     ));
                 }
                 let after =
-                    after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.hash));
+                    after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
                 let active = self.nyaa_imports.values().cloned().collect();
                 self.push_modal(Modal::NyaaSearch(NyaaSearchModal::new(
                     after,
@@ -2533,22 +2849,16 @@ impl Ui {
                 )));
                 None
             }
-            Msg::MoveEntry { hash, after } => {
-                self.playlist_index(hash)?;
+            Msg::MoveEntry { id, after } => {
+                self.playlist_index(id)?;
                 Some(UserAction::Mutate(Mutation::MovePlaylistAfter {
-                    hash,
+                    id,
                     anchor: after,
                 }))
             }
-            Msg::RemoveEntry(hash) => Some(UserAction::Mutate(Mutation::RemovePlaylist { hash })),
+            Msg::RemoveEntry(id) => Some(UserAction::Mutate(Mutation::RemovePlaylist { id })),
             Msg::MapFile(hash) => {
-                let entry = self
-                    .snapshot
-                    .view
-                    .playlist
-                    .iter()
-                    .find(|e| e.hash == hash)?;
-                let target = entry.state.filename.clone();
+                let target = self.snapshot.view.filename_of(hash)?.to_owned();
                 // The series key lets the main loop start the browser at
                 // the series' last-used mapping directory.
                 Some(UserAction::Browse(BrowseRequest::Map {
@@ -2591,13 +2901,7 @@ impl Ui {
             Msg::CancelNyaaImport(id) => Some(UserAction::CancelNyaaImport { id }),
             Msg::NewNyaaSearch => None,
             Msg::ArchiveFile(hash) => {
-                let entry = self
-                    .snapshot
-                    .view
-                    .playlist
-                    .iter()
-                    .find(|e| e.hash == hash)?;
-                let filename = entry.state.filename.clone();
+                let filename = self.snapshot.view.filename_of(hash)?.to_owned();
                 let series_name = self
                     .snapshot
                     .view
@@ -2621,21 +2925,30 @@ impl Ui {
                 self.sync_focus_attr();
                 // `None` (from [Add New]) appends.
                 let after =
-                    after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.hash));
+                    after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
                 self.playlist.arm_follow_add();
                 Some(UserAction::HashAndAdd {
                     paths: vec![canonical_or_original(path)],
                     after,
                 })
             }
-            Msg::EpisodeChosen { hash } => {
+            Msg::EpisodeChosen { hash, after } => {
                 self.pop_modal();
                 self.sync_focus_attr();
-                // Already queued? Don't re-add (it would just reorder).
-                if self.snapshot.view.playlist.iter().any(|e| e.hash == hash) {
+                // Already queued as a standalone file? Don't re-add (it would
+                // just reorder).
+                if self
+                    .snapshot
+                    .view
+                    .playlist
+                    .iter()
+                    .any(|e| e.id == PlaylistEntryId::File(hash))
+                {
                     return None;
                 }
-                let after = self.snapshot.view.playlist.last().map(|entry| entry.hash);
+                let after =
+                    after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
+                self.playlist.arm_follow_add();
                 Some(UserAction::AddByHash { hash, after })
             }
             Msg::OpenDirPicker => {
@@ -2701,12 +3014,12 @@ impl Ui {
         }
     }
 
-    fn playlist_index(&self, hash: Ed2kHash) -> Option<usize> {
+    fn playlist_index(&self, id: PlaylistEntryId) -> Option<usize> {
         self.snapshot
             .view
             .playlist
             .iter()
-            .position(|entry| entry.hash == hash)
+            .position(|entry| entry.id == id)
     }
 
     /// The series key for a file, for remembering its mapping directory:
@@ -2896,20 +3209,60 @@ impl Ui {
         }
     }
 
-    /// Playlist `w`: cycle the given file's watch state Maybe -> Watching
-    /// -> NotWatching -> Maybe (absent = Maybe). Commit comes first: the
-    /// common press happens mid-show, so the first `w` from the default
+    /// Playlist `w`: cycle the given entry's series watch state Maybe ->
+    /// Watching -> NotWatching -> Maybe (absent = Maybe). Commit comes first:
+    /// the common press happens mid-show, so the first `w` from the default
     /// must mean "I'm watching this", not skip it. Auto-creates a List
-    /// entry (design.md, Series Identity) if nothing claims the file yet,
-    /// so this works even for a series AniDB doesn't know about -- unlike
-    /// `update()`'s single-action return, this can yield the create *and*
-    /// the preference write, so it is intercepted in `handle()`.
-    fn cycle_series_watch(&self, hash: Ed2kHash) -> Vec<UserAction> {
+    /// entry (design.md, Series Identity) if nothing claims the series yet,
+    /// so this works even for a series AniDB doesn't know about or a Series
+    /// entry parked at `N == 0`.
+    fn cycle_series_watch(&self, id: PlaylistEntryId) -> Vec<UserAction> {
         let view = &self.snapshot.view;
-        let Some((entry, create)) = crate::session::resolve_or_create_series_entry(view, hash)
-        else {
+        let resolved = match id {
+            PlaylistEntryId::File(hash) => {
+                crate::session::resolve_or_create_series_entry(view, hash)
+            }
+            PlaylistEntryId::Series(sid) => {
+                let season = Self::series_entry_season(view, sid);
+                season.map(|season| {
+                    if let Some(existing) =
+                        dessplay_core::series_identity::entries_claiming_series(view, season)
+                            .into_iter()
+                            .next()
+                    {
+                        (existing, None)
+                    } else {
+                        let entry_id =
+                            dessplay_core::series_identity::derive_entry_id(Some(season), "");
+                        let entry = SeriesListEntry {
+                            name: props::series_display_title(view, season),
+                            nero_name: None,
+                            genre: None,
+                            notes: Vec::new(),
+                            recommender: None,
+                            status: ListStatus::Active,
+                            status_note: None,
+                            source: None,
+                            watchers: BTreeSet::new(),
+                            anidb_series_id: Some(season),
+                            local_aliases: BTreeSet::new(),
+                            manual_files: BTreeSet::new(),
+                            anidb_unavailable: false,
+                        };
+                        (
+                            entry_id,
+                            Some(Mutation::PutListEntry {
+                                id: entry_id,
+                                entry,
+                            }),
+                        )
+                    }
+                })
+            }
+        };
+        let Some((entry, create)) = resolved else {
             return vec![UserAction::Notice(
-                "watch: no series info for that file yet".to_string(),
+                "watch: no series info for that entry yet".to_string(),
             )];
         };
         let mut actions: Vec<UserAction> = create.into_iter().map(UserAction::Mutate).collect();
@@ -2987,15 +3340,28 @@ impl Ui {
     }
 
     fn open_episode_browser(&mut self, key: FranchiseKey) {
-        let view = &self.snapshot.view;
-        let franchise = franchise::franchises(view)
-            .into_iter()
-            .find(|franchise| franchise.key == key);
+        self.open_episode_browser_with(key, EpisodeBrowseFor::Add { after: None }, None, None);
+    }
+
+    fn open_episode_browser_with(
+        &mut self,
+        key: FranchiseKey,
+        purpose: EpisodeBrowseFor,
+        focus_series: Option<AniDbSeriesId>,
+        focus_hash: Option<Ed2kHash>,
+    ) {
+        let franchise = self
+            .franchise_cache
+            .get(&self.snapshot.view)
+            .iter()
+            .find(|franchise| franchise.key == key)
+            .cloned();
         let Some(franchise) = franchise else { return };
+        let view = &self.snapshot.view;
         // Group a season's known files into rows (design.md #31/#11):
         // sorted and grouped by AniDB episode identity, muted by group
         // flag or personal history, with the browser's opening cursor on
-        // the first unwatched row.
+        // the first unwatched row (or the pre-focused season/file).
         let personal_watched = &self.snapshot.personal_watched;
         let build_season = |title: String, hashes: Vec<Ed2kHash>| -> Season {
             let episodes = props::episode_rows(view, &hashes, personal_watched);
@@ -3025,14 +3391,20 @@ impl Ui {
                             (metadata.series_id == Some(series)).then_some(*hash)
                         })
                         .collect();
-                    build_season(title, hashes).at_depth(depth)
+                    build_season(title, hashes)
+                        .with_series_id(series)
+                        .at_depth(depth)
                 })
                 .collect()
         };
-        self.push_modal(Modal::Episodes(EpisodeBrowser::new(
+        self.push_modal(Modal::Episodes(EpisodeBrowser::with_focus(
             franchise.title,
             seasons,
+            purpose,
+            focus_series,
+            focus_hash,
         )));
+        self.sync_focus_attr();
     }
 
     /// Render the whole screen (design.md, TUI Layout).
@@ -3851,14 +4223,18 @@ mod tests {
     #[test]
     fn playlist_search_ranks_then_resolves_the_hash_after_reordering() {
         let mut ui = ui_with_view(StateView::default());
-        let row = |i, title: &str| props::PlaylistRow {
-            hash: Ed2kHash([i; 16]),
-            title: title.into(),
-            tone: props::Tone::Muted,
-            is_now: false,
-            temporary: false,
-            download: None,
-            watch: SeriesWatchState::Maybe,
+        let row = |i, title: &str| {
+            let hash = Ed2kHash([i; 16]);
+            props::PlaylistRow {
+                id: PlaylistEntryId::File(hash),
+                kind: props::PlaylistRowKind::File { hash },
+                title: title.into(),
+                tone: props::Tone::Muted,
+                is_now: false,
+                temporary: false,
+                download: None,
+                watch: SeriesWatchState::Maybe,
+            }
         };
         let a = row(1, "f r i e r e n");
         let b = row(2, "Frieren");
@@ -3876,14 +4252,14 @@ mod tests {
         };
         assert_eq!(
             search.search.selected().unwrap().key,
-            super::super::modals::pane_search::Target::Playlist(b.hash)
+            super::super::modals::pane_search::Target::Playlist(b.id)
         );
         ui.playlist.set_props(props::PlaylistProps {
             rows: vec![b.clone(), a],
             now_index: None,
         });
         assert!(ui.handle(key(Key::Enter)).is_empty());
-        assert_eq!(ui.playlist.selected_hash(), Some(b.hash));
+        assert_eq!(ui.playlist.selected_id(), Some(b.id));
         assert!(!ui.modal_open());
     }
 
@@ -4209,7 +4585,11 @@ mod tests {
                 duration_millis: None,
             },
         );
-        state.set_now_playing(A, SharedTimestamp(2), Some(Ed2kHash([1; 16])));
+        state.set_now_playing(
+            A,
+            SharedTimestamp(2),
+            Some(NowPlaying::file(Ed2kHash([1; 16]))),
+        );
         state.set_playback_intent(A, SharedTimestamp(3), PlaybackIntent::Paused);
         state.set_anidb_metadata(
             A,
@@ -4916,7 +5296,7 @@ mod tests {
                 duration_millis: NonZeroU64::new(1_440_000),
             },
         );
-        state.set_now_playing(A, SharedTimestamp(2), Some(hash));
+        state.set_now_playing(A, SharedTimestamp(2), Some(NowPlaying::file(hash)));
         state.set_playback_position(
             A,
             SharedTimestamp(3),
@@ -5565,7 +5945,11 @@ mod tests {
         use crate::ui::houseguest::Busy;
         let state = |blocked: bool| {
             let mut state = CrdtState::new();
-            state.set_now_playing(A, SharedTimestamp(1), Some(Ed2kHash([1; 16])));
+            state.set_now_playing(
+                A,
+                SharedTimestamp(1),
+                Some(NowPlaying::file(Ed2kHash([1; 16]))),
+            );
             state.set_playback_intent(A, SharedTimestamp(2), PlaybackIntent::Playing);
             if blocked {
                 state.set_manual_override(A, SharedTimestamp(3), me(), Some(ManualState::Paused));
@@ -5639,7 +6023,11 @@ mod tests {
     fn ctrl_r_pauses_when_ready() {
         // No override and no NotWatching pref -> derived state is Ready.
         let mut state = CrdtState::new();
-        state.set_now_playing(A, SharedTimestamp(1), Some(Ed2kHash([1; 16])));
+        state.set_now_playing(
+            A,
+            SharedTimestamp(1),
+            Some(NowPlaying::file(Ed2kHash([1; 16]))),
+        );
         state.set_playback_intent(A, SharedTimestamp(2), PlaybackIntent::Playing);
         let ui = ui_with_view(state.view());
         let actions = ui.toggle_self_ready();
@@ -5781,7 +6169,11 @@ mod tests {
     fn skip_marks_now_playing_series_not_watching() {
         // A now-playing file with series id 7, no preference yet.
         let mut state = CrdtState::new();
-        state.set_now_playing(A, SharedTimestamp(1), Some(Ed2kHash([1; 16])));
+        state.set_now_playing(
+            A,
+            SharedTimestamp(1),
+            Some(NowPlaying::file(Ed2kHash([1; 16]))),
+        );
         state.set_anidb_metadata(
             A,
             SharedTimestamp(2),
@@ -6148,7 +6540,11 @@ mod tests {
         // design.md #7/#13: `/skip <name>` marks *another* user
         // NotWatching, attributed to the local user (`me`, i.e. "kim").
         let mut state = CrdtState::new();
-        state.set_now_playing(A, SharedTimestamp(1), Some(Ed2kHash([1; 16])));
+        state.set_now_playing(
+            A,
+            SharedTimestamp(1),
+            Some(NowPlaying::file(Ed2kHash([1; 16]))),
+        );
         state.set_anidb_metadata(
             A,
             SharedTimestamp(2),
@@ -6180,7 +6576,11 @@ mod tests {
         // design.md #7/#13: `n` on the Users pane mirrors `/skip <name>`
         // but is driven by row selection instead of a typed name.
         let mut state = CrdtState::new();
-        state.set_now_playing(A, SharedTimestamp(1), Some(Ed2kHash([1; 16])));
+        state.set_now_playing(
+            A,
+            SharedTimestamp(1),
+            Some(NowPlaying::file(Ed2kHash([1; 16]))),
+        );
         state.set_anidb_metadata(
             A,
             SharedTimestamp(2),
@@ -6305,7 +6705,7 @@ mod tests {
             (Some(SeriesWatchState::NotWatching), SeriesWatchState::Maybe),
         ] {
             let ui = ui_with_view(now_playing_state_with_pref(&me(), current));
-            let actions = ui.cycle_series_watch(Ed2kHash([1; 16]));
+            let actions = ui.cycle_series_watch(PlaylistEntryId::File(Ed2kHash([1; 16])));
             let muts = mutations(&actions);
             assert!(
                 muts.iter().any(|m| matches!(
@@ -6823,13 +7223,13 @@ mod tests {
         assert_eq!(
             moves(&actions),
             vec![&Mutation::MovePlaylistAfter {
-                hash: h[0],
-                anchor: Some(h[2]),
+                id: PlaylistEntryId::File(h[0]),
+                anchor: Some(PlaylistEntryId::File(h[2])),
             }]
         );
         // The cursor sits on the drop index, where the refreshed props
         // will put the moved entry (as with `J`/`K`).
-        assert_eq!(ui.playlist.selected_hash(), Some(h[2]));
+        assert_eq!(ui.playlist.selected_id(), Some(PlaylistEntryId::File(h[2])));
     }
 
     /// Clicking (press and release on the same row) selects and never
@@ -6852,7 +7252,7 @@ mod tests {
             ))
             .is_empty()
         );
-        assert_eq!(ui.playlist.selected_hash(), Some(h[1]));
+        assert_eq!(ui.playlist.selected_id(), Some(PlaylistEntryId::File(h[1])));
         render_test_buffer(&mut ui);
         let second = playlist_row(&mut ui, "show-02");
         ui.handle(mouse_at(
@@ -6944,7 +7344,7 @@ mod tests {
             column,
             first + 2,
         ));
-        assert_eq!(ui.playlist.selected_hash(), Some(h[0]));
+        assert_eq!(ui.playlist.selected_id(), Some(PlaylistEntryId::File(h[0])));
         assert!(moves(&release(&mut ui)).is_empty());
     }
 
@@ -7336,5 +7736,435 @@ mod tests {
             }
             other => panic!("Shift-Down must extend the selection: {other:?}"),
         }
+    }
+
+    // ---- Series playlist entries ---------------------------------------
+
+    /// Build a CRDT state with a 2-season franchise (S1=100 with ep1, ep2;
+    /// S2=200 with ep1) and return the state + file hashes.
+    fn franchise_series_state() -> (CrdtState, Ed2kHash, Ed2kHash, Ed2kHash) {
+        use dessplay_core::types::{
+            FileCatalogEntry, RelationKind, SeriesRelation, SeriesRelations,
+        };
+        let mut state = CrdtState::new();
+        let s1 = AniDbSeriesId(100);
+        let s2 = AniDbSeriesId(200);
+        let h1 = Ed2kHash([1; 16]);
+        let h2 = Ed2kHash([2; 16]);
+        let h3 = Ed2kHash([3; 16]);
+        state.set_series_relations(
+            A,
+            SharedTimestamp(1),
+            s1,
+            SeriesRelations {
+                title: "Frieren".into(),
+                short_titles: vec![],
+                year: Some(2023),
+                episode_count: None,
+                relations: [SeriesRelation {
+                    target: s2,
+                    kind: RelationKind::Sequel,
+                }]
+                .into_iter()
+                .collect(),
+            },
+        );
+        state.set_series_relations(
+            A,
+            SharedTimestamp(1),
+            s2,
+            SeriesRelations {
+                title: "Frieren S2".into(),
+                short_titles: vec![],
+                year: Some(2026),
+                episode_count: None,
+                relations: [SeriesRelation {
+                    target: s1,
+                    kind: RelationKind::Prequel,
+                }]
+                .into_iter()
+                .collect(),
+            },
+        );
+        for (h, sid, name, ep) in [
+            (h1, s1, "Frieren - 01.mkv", "1"),
+            (h2, s1, "Frieren - 02.mkv", "2"),
+            (h3, s2, "Frieren S2 - 01.mkv", "1"),
+        ] {
+            state.set_file_catalog(
+                A,
+                SharedTimestamp(2),
+                h,
+                FileCatalogEntry {
+                    filename: name.into(),
+                    size_bytes: 1000,
+                    duration_millis: None,
+                },
+            );
+            state.set_anidb_metadata(
+                A,
+                SharedTimestamp(2),
+                h,
+                Some(AniDbMetadata {
+                    source: MetadataSource::AniDb,
+                    series_name: "Frieren".into(),
+                    series_id: Some(sid),
+                    episode_number: Some(ep.into()),
+                }),
+            );
+        }
+        (state, h1, h2, h3)
+    }
+
+    /// Build a `Ui` with `view` applied through `apply_snapshot` (populating
+    /// playlist/series props) and focus placed on the Playlist pane.
+    fn playlist_focused_ui(view: StateView) -> Ui {
+        let mut ui = Ui::with_setup(me(), Settings::default(), vec![], false);
+        ui.apply_snapshot(UiSnapshot {
+            view: std::sync::Arc::new(view),
+            ..Default::default()
+        });
+        ui.focus = Focus::Playlist;
+        ui.sync_focus_attr();
+        ui
+    }
+
+    #[test]
+    fn series_enter_plays_bumps_zero_and_opens_picker_when_playing_or_parked() {
+        let (mut state, h1, _h2, _h3) = franchise_series_state();
+        let sid = SeriesPlaylistId(10);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: Some("Frieren - 01.mkv".into()),
+            },
+            0,
+        );
+
+        // N = 0 inactive series: Enter bumps count to 1, sets now_playing, and latches Paused.
+        let mut ui = playlist_focused_ui(state.view());
+        let actions = ui.handle(key(Key::Enter));
+        assert_eq!(
+            mutations(&actions),
+            vec![
+                &Mutation::SetSeriesCount { id: sid, count: 1 },
+                &Mutation::SetNowPlaying {
+                    now_playing: Some(NowPlaying::series(sid, h1)),
+                },
+                &Mutation::SetPlaybackIntent {
+                    intent: PlaybackIntent::Paused,
+                },
+            ]
+        );
+
+        // Already-playing series: Enter opens EpisodeBrowser in Retarget mode (no mutations).
+        state.set_series_count(A, SharedTimestamp(30), sid, 1);
+        state.set_now_playing(A, SharedTimestamp(31), Some(NowPlaying::series(sid, h1)));
+        let mut ui = playlist_focused_ui(state.view());
+        let actions = ui.handle(key(Key::Enter));
+        assert!(actions.is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+
+        // Parked series whose cursor resolves to 0 cataloged files: Enter opens picker.
+        state.set_now_playing(A, SharedTimestamp(32), None);
+        state.set_series_cursor(
+            A,
+            SharedTimestamp(33),
+            sid,
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(99)),
+                selected_file: None,
+                reference_filename: None,
+            },
+        );
+        let mut ui = playlist_focused_ui(state.view());
+        let actions = ui.handle(key(Key::Enter));
+        assert!(actions.is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+    }
+
+    #[test]
+    fn series_e_retargets_inactive_without_reload_and_active_with_reload() {
+        let (mut state, h1, h2, _h3) = franchise_series_state();
+        let sid = SeriesPlaylistId(11);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: Some("Frieren - 01.mkv".into()),
+            },
+            1,
+        );
+
+        // Inactive series: `e`, move down to ep2, Enter -> only SetSeriesCursor (no SetNowPlaying).
+        let mut ui = playlist_focused_ui(state.view());
+        assert!(ui.handle(key(Key::Char('e'))).is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Enter));
+        assert!(!ui.modal_open());
+        assert_eq!(
+            mutations(&actions),
+            vec![&Mutation::SetSeriesCursor {
+                id: sid,
+                cursor: SeriesCursor {
+                    season: AniDbSeriesId(100),
+                    episode: Some(EpisodeKey::regular(2)),
+                    selected_file: Some(h2),
+                    reference_filename: Some("Frieren - 02.mkv".into()),
+                },
+            }]
+        );
+
+        // Active series at N=0: retargeting to ep2 bumps count to 1 and reloads paused.
+        state.set_series_count(A, SharedTimestamp(30), sid, 0);
+        state.set_now_playing(A, SharedTimestamp(31), Some(NowPlaying::series(sid, h1)));
+        let mut ui = playlist_focused_ui(state.view());
+        ui.handle(key(Key::Char('e')));
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Enter));
+        assert_eq!(
+            mutations(&actions),
+            vec![
+                &Mutation::SetSeriesCursor {
+                    id: sid,
+                    cursor: SeriesCursor {
+                        season: AniDbSeriesId(100),
+                        episode: Some(EpisodeKey::regular(2)),
+                        selected_file: Some(h2),
+                        reference_filename: Some("Frieren - 02.mkv".into()),
+                    },
+                },
+                &Mutation::SetSeriesCount { id: sid, count: 1 },
+                &Mutation::SetNowPlaying {
+                    now_playing: Some(NowPlaying::series(sid, h2)),
+                },
+                &Mutation::SetPlaybackIntent {
+                    intent: PlaybackIntent::Paused,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn series_plus_minus_clamps_count_at_bounds() {
+        let (mut state, h1, _h2, _h3) = franchise_series_state();
+        let sid = SeriesPlaylistId(12);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: None,
+            },
+            0,
+        );
+
+        // At 0: `-` is a no-op, `+` raises to 1.
+        let mut ui = playlist_focused_ui(state.view());
+        assert!(ui.handle(key(Key::Char('-'))).is_empty());
+        assert_eq!(
+            mutations(&ui.handle(key(Key::Char('+')))),
+            vec![&Mutation::SetSeriesCount { id: sid, count: 1 }]
+        );
+
+        // At 20 (cap): `+` and `=` are no-ops, `-` lowers to 19.
+        state.set_series_count(A, SharedTimestamp(30), sid, 20);
+        let mut ui = playlist_focused_ui(state.view());
+        assert!(ui.handle(key(Key::Char('+'))).is_empty());
+        assert!(ui.handle(key(Key::Char('='))).is_empty());
+        assert_eq!(
+            mutations(&ui.handle(key(Key::Char('-')))),
+            vec![&Mutation::SetSeriesCount { id: sid, count: 19 }]
+        );
+    }
+
+    #[test]
+    fn playlist_a_opens_episode_browser_on_series_and_linked_file_else_file_browser() {
+        let (mut state, h1, h2, _h3) = franchise_series_state();
+        let unlinked = Ed2kHash([99; 16]);
+        state.push_playlist_entry(
+            A,
+            SharedTimestamp(10),
+            dessplay_core::playlist::NewPlaylistEntry {
+                hash: h1,
+                added_by: me(),
+                filename: "Frieren - 01.mkv".into(),
+                size_bytes: 1000,
+                duration_millis: None,
+            },
+        );
+        state.push_playlist_entry(
+            A,
+            SharedTimestamp(11),
+            dessplay_core::playlist::NewPlaylistEntry {
+                hash: unlinked,
+                added_by: me(),
+                filename: "random.mkv".into(),
+                size_bytes: 500,
+                duration_millis: None,
+            },
+        );
+
+        let mut ui = playlist_focused_ui(state.view());
+
+        // On linked file h1: `a` opens EpisodeBrowser directly (no Browse round-trip),
+        // pre-focused on h1; pressing Down + `f` adds h2 as a standalone file anchored after h1.
+        let actions = ui.handle(key(Key::Char('a')));
+        assert!(actions.is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Char('f')));
+        assert_eq!(
+            actions,
+            vec![UserAction::AddByHash {
+                hash: h2,
+                after: Some(PlaylistEntryId::File(h1)),
+            }]
+        );
+
+        // On unlinked file: `a` asks the main loop for the FileBrowser anchored after it.
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Char('a')));
+        assert_eq!(
+            actions,
+            vec![UserAction::Browse(BrowseRequest::Add {
+                after: Some(PlaylistEntryId::File(unlinked)),
+            })]
+        );
+
+        // On [Add New]: `a` opens the FileBrowser with `after: None`.
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Char('a')));
+        assert_eq!(
+            actions,
+            vec![UserAction::Browse(BrowseRequest::Add { after: None })]
+        );
+    }
+
+    #[test]
+    fn series_chosen_deduplicates_existing_franchise_on_playlist() {
+        let (mut state, h1, _h2, h3) = franchise_series_state();
+        let sid = SeriesPlaylistId(44);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: Some("Frieren - 01.mkv".into()),
+            },
+            0,
+        );
+
+        let mut ui = playlist_focused_ui(state.view());
+        // Open EpisodeBrowser via `a` on the existing S1 series entry, go back to
+        // season list, open S2, and press Enter on S2 ep1 -> retargets existing
+        // entry `sid` and bumps count 0->1 instead of creating a duplicate entry.
+        ui.handle(key(Key::Char('a')));
+        ui.handle(key(Key::Backspace));
+        ui.handle(key(Key::Down));
+        ui.handle(key(Key::Enter));
+        let actions = ui.handle(key(Key::Enter));
+        assert_eq!(
+            mutations(&actions),
+            vec![
+                &Mutation::SetSeriesCursor {
+                    id: sid,
+                    cursor: SeriesCursor {
+                        season: AniDbSeriesId(200),
+                        episode: Some(EpisodeKey::regular(1)),
+                        selected_file: Some(h3),
+                        reference_filename: Some("Frieren S2 - 01.mkv".into()),
+                    },
+                },
+                &Mutation::SetSeriesCount { id: sid, count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn w_cycles_watch_state_on_zero_count_series_entry() {
+        let (mut state, h1, _h2, _h3) = franchise_series_state();
+        let sid = SeriesPlaylistId(77);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: None,
+            },
+            0,
+        );
+
+        let mut ui = playlist_focused_ui(state.view());
+        let actions = ui.handle(key(Key::Char('w')));
+        let muts = mutations(&actions);
+        assert!(
+            muts.iter().any(|m| matches!(
+                m,
+                Mutation::PutListEntry { entry, .. }
+                    if entry.anidb_series_id == Some(AniDbSeriesId(100))
+            )),
+            "expected auto-created linked List entry, got {muts:?}"
+        );
+        assert!(
+            muts.iter().any(|m| matches!(
+                m,
+                Mutation::SetSeriesPreference {
+                    pref: SeriesWatchState::Watching,
+                    ..
+                }
+            )),
+            "expected first `w` from Maybe to commit Watching, got {muts:?}"
+        );
     }
 }

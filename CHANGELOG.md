@@ -9,6 +9,25 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-18
+
+- Added: Series entries in the playlist. Adding a show from the Episode Browser
+  now queues a single series entry with a per-evening episode count (`+`/`-`,
+  default 1; `0` parks the show without removing it or prefetching). At the end
+  of an episode, a series entry advances to the next episode (including
+  cataloged specials and direct sequels), ticking the count down when 2 or more
+  episodes are queued and moving on to the next playlist entry when 1 is left.
+  Only episodes in tonight's queued window are prefetched. Everyone needs to
+  update for this.
+- Added: Press `Enter` on an already-playing series entry (or `e` on any series
+  entry) to pick a different season, episode, or file variant. In the Episode
+  Browser, press `f` to add a single standalone file instead of a series entry.
+- Changed: Pressing `a` in the playlist while a series entry (or an AniDB-linked
+  file) is selected now opens the Episode Browser on that show instead of the
+  file browser. Existing AniDB-linked playlist entries are collapsed into series
+  entries once when the server upgrades (unlinked files stay as individual
+  entries).
+
 ## 2026-11-26
 
 - Added: You can now drag multiple files into the terminal at once to add

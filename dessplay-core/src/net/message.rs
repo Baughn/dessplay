@@ -32,7 +32,13 @@ use crate::types::{AniDbSeriesId, Ed2kHash, Epoch, UserId};
 /// v15 (2026-11-04): appended `PeerInfo::grace_until` — the outage grace
 /// window — and the `SeekAuthority::Laggard` / `Anchor` variants (appended,
 /// so v14-tagged snapshots still decode unchanged).
-pub const PROTOCOL_VERSION: u32 = 15;
+/// v16 (2026-12-18): reshaped `CrdtState::playlist` to
+/// `LwwMap<PlaylistEntryId, Option<PlaylistEntryState>>` (supporting
+/// AniDB-linked series entries alongside standalone files), reshaped
+/// `CrdtState::now_playing` to `LwwCell<Option<NowPlaying>>`, and added
+/// `series_cursor`, `series_count`, and `file_duration` maps + ops
+/// (v14–v15 decode through the frozen `CrdtStateV15` arm).
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Top-level wire message: only control traffic. File-transfer relay
 /// envelopes are **not** a `WireMessage` variant -- they are framed as

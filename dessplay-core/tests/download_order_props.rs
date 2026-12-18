@@ -4,12 +4,15 @@
 //! behind-anchor tail nearest-first.
 
 use dessplay_core::CrdtState;
-use dessplay_core::derive::anchored_download_order;
+use dessplay_core::derive::{anchored_download_order, anchored_download_order_for_entry};
 use dessplay_core::playlist::NewPlaylistEntry;
-use dessplay_core::types::{ActorId, Ed2kHash, SharedTimestamp, UserId};
+use dessplay_core::series_order::{ResolvedPlaylistFile, resolve_playlist_files_uncached};
+use dessplay_core::types::{
+    ActorId, Ed2kHash, PlaylistEntryId, SeriesPlaylistId, SharedTimestamp, UserId,
+};
 use proptest::prelude::*;
 
-fn playlist_of(n: u8) -> Vec<dessplay_core::playlist::PlaylistEntry> {
+fn playlist_of(n: u8) -> Vec<ResolvedPlaylistFile> {
     let mut state = CrdtState::new();
     for i in 1..=n {
         state.push_playlist_entry(
@@ -24,7 +27,7 @@ fn playlist_of(n: u8) -> Vec<dessplay_core::playlist::PlaylistEntry> {
             },
         );
     }
-    state.playlist_entries()
+    resolve_playlist_files_uncached(&state.view())
 }
 
 proptest! {
@@ -70,4 +73,39 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn anchored_order_deduplicates_shared_hashes_and_prefers_matching_entry() {
+    let h = |i: u8| Ed2kHash([i; 16]);
+    let s1 = PlaylistEntryId::Series(SeriesPlaylistId(1));
+    let f2 = PlaylistEntryId::File(h(2));
+    let f3 = PlaylistEntryId::File(h(3));
+    let make = |entry_id, hash, slot_index| ResolvedPlaylistFile {
+        entry_id,
+        hash,
+        filename: format!("ep{}.mkv", hash.0[0]),
+        size_bytes: 1,
+        duration_millis: None,
+        slot_index,
+    };
+    // h(2) appears both inside s1 (at index 1) and as standalone f2 (at index 3).
+    let files = vec![
+        make(s1, h(1), 0),
+        make(s1, h(2), 1),
+        make(f3, h(3), 0),
+        make(f2, h(2), 0),
+    ];
+
+    // Anchoring on (f2, h(2)) starts at index 3, then walks backwards [3, 2, 1(dup), 0].
+    let by_entry = anchored_download_order_for_entry(&files, Some(f2), Some(h(2)));
+    let hashes: Vec<u8> = by_entry.iter().map(|e| e.hash.0[0]).collect();
+    assert_eq!(hashes, vec![2, 3, 1]);
+    assert_eq!(by_entry[0].entry_id, f2);
+
+    // Anchoring on (s1, h(2)) starts at index 1, then [1, 2, 3(dup), 0].
+    let by_series = anchored_download_order_for_entry(&files, Some(s1), Some(h(2)));
+    let hashes: Vec<u8> = by_series.iter().map(|e| e.hash.0[0]).collect();
+    assert_eq!(hashes, vec![2, 3, 1]);
+    assert_eq!(by_series[0].entry_id, s1);
 }

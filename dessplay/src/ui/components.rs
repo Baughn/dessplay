@@ -2885,14 +2885,14 @@ static USERS_KEYMAP: Keymap<UsersPane, Msg> = Keymap(&[
 /// manual playlist cursor movement so we never yank the user away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FollowAdd {
-    /// A local add is in flight; follow the hash(es) reported by
+    /// A local add is in flight; follow the entry id(s) reported by
     /// [`PlaylistPane::on_local_add`].
     Armed,
-    /// Waiting for `hash` to land at its new position in `props.rows`.
-    Pending(dessplay_core::types::Ed2kHash),
-    /// `hash` is in `props.rows`; keep the cursor on it until the user moves
+    /// Waiting for `id` to land at its new position in `props.rows`.
+    Pending(dessplay_core::types::PlaylistEntryId),
+    /// `id` is in `props.rows`; keep the cursor on it until the user moves
     /// the cursor or the entry is removed from the playlist.
-    Tracking(dessplay_core::types::Ed2kHash),
+    Tracking(dessplay_core::types::PlaylistEntryId),
 }
 
 /// Shared playlist; trailing `[Add New]` row.
@@ -2906,7 +2906,7 @@ pub struct PlaylistPane {
     /// The row the last render centered on, so a drag can freeze it.
     center: Option<usize>,
     /// A held mouse drag reordering one entry (design.md, Mouse support).
-    drag: Option<DragReorder<dessplay_core::types::Ed2kHash>>,
+    drag: Option<DragReorder<dessplay_core::types::PlaylistEntryId>>,
     /// Follow a locally-added entry once it appears in the playlist.
     follow_add: Option<FollowAdd>,
 }
@@ -2919,38 +2919,38 @@ impl PlaylistPane {
             .rows
             .iter()
             .map(|row| super::widgets::search::Entry {
-                key: super::modals::pane_search::Target::Playlist(row.hash),
+                key: super::modals::pane_search::Target::Playlist(row.id),
                 text: row.title.clone(),
             })
             .collect()
     }
-    pub(crate) fn select_search(&mut self, hash: dessplay_core::types::Ed2kHash) {
-        if let Some(i) = self.props.rows.iter().position(|row| row.hash == hash) {
+    pub(crate) fn select_search(&mut self, id: dessplay_core::types::PlaylistEntryId) {
+        if let Some(i) = self.props.rows.iter().position(|row| row.id == id) {
             self.cursor.set(i);
             self.follow_add = None;
         }
     }
 
-    /// Arm cursor following for a locally-initiated playlist add (drag-and-drop
-    /// or file browser). Preserves an existing tracked/pending target until
-    /// the new add finishes hashing.
+    /// Arm cursor following for a locally-initiated playlist add (drag-and-drop,
+    /// file browser, or episode browser). Preserves an existing tracked/pending
+    /// target until the new add finishes.
     pub(crate) fn arm_follow_add(&mut self) {
         if self.follow_add.is_none() {
             self.follow_add = Some(FollowAdd::Armed);
         }
     }
 
-    /// A locally-initiated add published `hash`: follow it once the snapshot
+    /// A locally-initiated add published `id`: follow it once the snapshot
     /// arrives (or immediately if it is already present), unless the user
     /// moved the playlist cursor manually since initiating the add.
-    pub(crate) fn on_local_add(&mut self, hash: dessplay_core::types::Ed2kHash) {
+    pub(crate) fn on_local_add(&mut self, id: dessplay_core::types::PlaylistEntryId) {
         if self.follow_add.is_none() {
             return;
         }
-        if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+        if let Some(index) = self.props.rows.iter().position(|row| row.id == id) {
             self.cursor.set(index);
         }
-        self.follow_add = Some(FollowAdd::Pending(hash));
+        self.follow_add = Some(FollowAdd::Pending(id));
     }
 
     /// Replace props, clamping the selection (rows + the Add New row) and
@@ -2959,14 +2959,14 @@ impl PlaylistPane {
         self.props = props;
         self.cursor.clamp(self.props.rows.len() + 1);
         match self.follow_add {
-            Some(FollowAdd::Pending(hash)) => {
-                if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+            Some(FollowAdd::Pending(id)) => {
+                if let Some(index) = self.props.rows.iter().position(|row| row.id == id) {
                     self.cursor.set(index);
-                    self.follow_add = Some(FollowAdd::Tracking(hash));
+                    self.follow_add = Some(FollowAdd::Tracking(id));
                 }
             }
-            Some(FollowAdd::Tracking(hash)) => {
-                if let Some(index) = self.props.rows.iter().position(|row| row.hash == hash) {
+            Some(FollowAdd::Tracking(id)) => {
+                if let Some(index) = self.props.rows.iter().position(|row| row.id == id) {
                     self.cursor.set(index);
                 } else {
                     self.follow_add = None;
@@ -2976,11 +2976,15 @@ impl PlaylistPane {
         }
     }
 
-    /// The hash under the cursor, if it's a real row. `pub(crate)` so
+    fn selected_row(&self) -> Option<&crate::ui::props::PlaylistRow> {
+        self.props.rows.get(self.cursor.index())
+    }
+
+    /// The entry id under the cursor, if it's a real row. `pub(crate)` so
     /// `Ui::handle`'s paste-add path (design.md #33) can anchor a pasted
     /// path after the same entry the `a` key would.
-    pub(crate) fn selected_hash(&self) -> Option<dessplay_core::types::Ed2kHash> {
-        self.props.rows.get(self.cursor.index()).map(|row| row.hash)
+    pub(crate) fn selected_id(&self) -> Option<dessplay_core::types::PlaylistEntryId> {
+        self.selected_row().map(|row| row.id)
     }
 
     /// Keys shown in the keybinding bar (derived from the keymap).
@@ -2988,63 +2992,88 @@ impl PlaylistPane {
         PLAYLIST_KEYMAP.bar()
     }
 
-    /// Enter: play the selected entry, or add on the [Add New] row.
+    /// Enter: play the selected entry, open the episode picker on an
+    /// already-playing series entry, or add on the `[Add New]` row.
     fn act_play(&mut self) -> Option<Msg> {
-        Some(match self.selected_hash() {
-            Some(hash) => Msg::PlaySelected(hash),
-            None => Msg::AddFileAfter(None),
-        })
+        let Some(row) = self.selected_row() else {
+            return Some(Msg::AddAfter(None));
+        };
+        if row.is_now && row.series_entry_id().is_some() {
+            Some(Msg::PickSeriesEpisode(row.id))
+        } else {
+            Some(Msg::PlaySelected(row.id))
+        }
+    }
+
+    /// `e`: open the episode picker for the selected series entry without
+    /// changing `now_playing`.
+    fn act_pick_episode(&mut self) -> Option<Msg> {
+        let row = self.selected_row()?;
+        row.series_entry_id()?;
+        Some(Msg::PickSeriesEpisode(row.id))
+    }
+
+    /// `+`/`=`: increase evening episode count `N` on a series entry.
+    fn act_count_inc(&mut self) -> Option<Msg> {
+        let id = self.selected_row()?.series_entry_id()?;
+        Some(Msg::AdjustSeriesCount { id, delta: 1 })
+    }
+
+    /// `-`: decrease evening episode count `N` on a series entry.
+    fn act_count_dec(&mut self) -> Option<Msg> {
+        let id = self.selected_row()?.series_entry_id()?;
+        Some(Msg::AdjustSeriesCount { id, delta: -1 })
     }
 
     fn act_add(&mut self) -> Option<Msg> {
-        Some(Msg::AddFileAfter(self.selected_hash()))
+        Some(Msg::AddAfter(self.selected_id()))
     }
 
     fn act_nyaa(&mut self) -> Option<Msg> {
-        Some(Msg::OpenNyaa(self.selected_hash()))
+        Some(Msg::OpenNyaa(self.selected_id()))
     }
 
     fn act_remove(&mut self) -> Option<Msg> {
-        let hash = self.selected_hash()?;
+        let id = self.selected_id()?;
         self.follow_add = None;
-        Some(Msg::RemoveEntry(hash))
+        Some(Msg::RemoveEntry(id))
     }
 
     /// `w`: cycle the entry's series watch state: Maybe -> Watching ->
     /// NotWatching -> ...
     fn act_watch(&mut self) -> Option<Msg> {
-        self.selected_hash().map(Msg::CycleSeriesWatch)
+        self.selected_id().map(Msg::CycleSeriesWatch)
     }
 
     /// `j`/`J`: move the selected entry down, carrying the cursor with it
-    /// so repeated presses keep moving the same episode (the reorder is
+    /// so repeated presses keep moving the same entry (the reorder is
     /// reflected via the forced UI refresh, so the cursor lands on the
     /// moved entry). Declines on the bottom row / [Add New].
     fn act_move_down(&mut self) -> Option<Msg> {
-        let hash = self.selected_hash()?;
+        let id = self.selected_id()?;
         let index = self.cursor.index();
-        let after = self.props.rows.get(index + 1)?.hash; // None: the bottom row
+        let after = self.props.rows.get(index + 1)?.id; // None: the bottom row
         self.follow_add = None;
         self.cursor.set(index + 1);
         Some(Msg::MoveEntry {
-            hash,
+            id,
             after: Some(after),
         })
     }
 
     /// `k`/`K`: move the selected entry up (see `act_move_down`).
     fn act_move_up(&mut self) -> Option<Msg> {
-        let hash = self.selected_hash()?;
+        let id = self.selected_id()?;
         let index = self.cursor.index().checked_sub(1)?; // None: the top row
-        let after = index.checked_sub(1).map(|i| self.props.rows[i].hash);
+        let after = index.checked_sub(1).map(|i| self.props.rows[i].id);
         self.follow_add = None;
         self.cursor.set(index);
-        Some(Msg::MoveEntry { hash, after })
+        Some(Msg::MoveEntry { id, after })
     }
 
-    /// `M`: manually map the entry to a local file.
+    /// `M`: manually map the entry's active/head file to a local file.
     fn act_map(&mut self) -> Option<Msg> {
-        self.selected_hash().map(Msg::MapFile)
+        self.selected_row()?.active_hash().map(Msg::MapFile)
     }
 
     /// A left press at (column, row): select the row under the pointer
@@ -3054,9 +3083,9 @@ impl PlaylistPane {
     /// unfocused, the cursor while focused) — in the order it painted:
     /// a drag whose release never arrived left its preview on screen.
     pub(crate) fn mouse_down(&mut self, column: u16, row: u16) {
-        let mut painted: Vec<_> = self.props.rows.iter().map(|row| row.hash).collect();
+        let mut painted: Vec<_> = self.props.rows.iter().map(|row| row.id).collect();
         if let Some(stale) = self.drag.take() {
-            stale.preview(&mut painted, |hash| *hash);
+            stale.preview(&mut painted, |id| *id);
         }
         let keys: Vec<_> = painted.iter().copied().map(Some).collect();
         self.drag = DragReorder::grab(&self.rendered, column, row, self.center, &keys);
@@ -3065,7 +3094,7 @@ impl PlaylistPane {
         };
         let index = painted
             .get(index)
-            .and_then(|hash| self.props.rows.iter().position(|row| row.hash == *hash))
+            .and_then(|id| self.props.rows.iter().position(|row| row.id == *id))
             .unwrap_or(index); // [Add New]
         self.follow_add = None;
         self.cursor.set(index);
@@ -3090,14 +3119,14 @@ impl PlaylistPane {
     /// dropped, as with `J`/`K`.
     pub(crate) fn mouse_up(&mut self) -> Option<Msg> {
         let drag = self.drag.take()?;
-        let mut order: Vec<_> = self.props.rows.iter().map(|row| row.hash).collect();
-        let landed = drag.preview(&mut order, |hash| *hash);
-        let Move { key, after } = drag.release(&self.props.rows, |row| row.hash)?;
+        let mut order: Vec<_> = self.props.rows.iter().map(|row| row.id).collect();
+        let landed = drag.preview(&mut order, |id| *id);
+        let Move { key, after } = drag.release(&self.props.rows, |row| row.id)?;
         self.follow_add = None;
         if let Some(index) = landed {
             self.cursor.set(index);
         }
-        Some(Msg::MoveEntry { hash: key, after })
+        Some(Msg::MoveEntry { id: key, after })
     }
 
     /// Drop a held drag without committing (keys, resize, modals).
@@ -3114,10 +3143,11 @@ impl PlaylistPane {
         self.cursor.nav(key, self.props.rows.len() + 1);
     }
 
-    /// `A`: archive — only cache-only ("temporary") rows.
+    /// `A`: archive — only cache-only ("temporary") active/head files.
     fn act_archive(&mut self) -> Option<Msg> {
-        let row = self.props.rows.get(self.cursor.index())?;
-        row.temporary.then_some(Msg::ArchiveFile(row.hash))
+        self.selected_row()?
+            .active_temporary_hash()
+            .map(Msg::ArchiveFile)
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -3131,7 +3161,8 @@ impl PlaylistPane {
         area: Rect,
         renderer: &mut super::layout::Renderer,
     ) {
-        use super::layout::{Presentation, PresentedRow};
+        use super::layout::{Presentation, PresentedItem, PresentedRow};
+        use crate::ui::props::PlaylistRowKind;
         let mut data = Presentation::default().text("title", "Playlist");
         if self.focused {
             data = data.state("playlist-frame", "focus");
@@ -3156,14 +3187,68 @@ impl PlaylistPane {
         let dragged = self
             .drag
             .as_ref()
-            .and_then(|drag| drag.preview(&mut order, |row| row.hash));
+            .and_then(|drag| drag.preview(&mut order, |row| row.id));
         let mut rows = order
             .into_iter()
-            .map(|row| PresentedRow {
-                key: row.hash.to_string(),
-                data: Presentation::default()
-                    .text("marker", if row.is_now { "▶" } else { "" })
+            .map(|row| {
+                let row_key = match row.id {
+                    dessplay_core::types::PlaylistEntryId::File(hash) => hash.to_string(),
+                    dessplay_core::types::PlaylistEntryId::Series(id) => format!("series:{id}"),
+                };
+                let expanded = row.is_expanded();
+                let (is_series, empty_series, count_text, episodes) = match &row.kind {
+                    PlaylistRowKind::File { .. } => (false, false, String::new(), Vec::new()),
+                    PlaylistRowKind::Series {
+                        count, episodes, ..
+                    } => {
+                        let items = if expanded {
+                            episodes
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, ep)| PresentedItem {
+                                    key: format!("{row_key}:ep:{idx}:{}", ep.hash),
+                                    data: Presentation::default()
+                                        .text("marker", if ep.is_now { "▶" } else { "" })
+                                        .text("episode", ep.episode.as_deref().unwrap_or(""))
+                                        .text("title", &ep.title)
+                                        .text(
+                                            "download",
+                                            ep.download
+                                                .map(|bps| format!("{}%", bps / 100))
+                                                .unwrap_or_default(),
+                                        )
+                                        .text("temporary", if ep.temporary { "temp" } else { "" })
+                                        .boolean("has-episode", ep.episode.is_some())
+                                        .boolean("show-download", ep.download.is_some())
+                                        .boolean("show-temporary", ep.temporary)
+                                        .style("marker", theme::tone_style(ep.tone))
+                                        .style("episode", theme::tone_style(ep.tone))
+                                        .style("title", theme::tone_style(ep.tone))
+                                        .style("download", theme::tone_style(Tone::Transfer))
+                                        .style("temporary", theme::dim()),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (true, *count == 0, format!("({count})"), items)
+                    }
+                };
+                let sub_row_is_now = expanded
+                    && matches!(
+                        &row.kind,
+                        PlaylistRowKind::Series { episodes, .. }
+                            if episodes.iter().any(|ep| ep.is_now)
+                    );
+                let header_marker = if row.is_now && !sub_row_is_now {
+                    "▶"
+                } else {
+                    ""
+                };
+                let mut pres = Presentation::default()
+                    .text("marker", header_marker)
                     .text("title", &row.title)
+                    .text("count", count_text)
                     .text(
                         "download",
                         row.download
@@ -3174,14 +3259,25 @@ impl PlaylistPane {
                     .text("watch", watch_tag(row))
                     .intrinsic_width("watch", watch_width)
                     .boolean("entry", true)
+                    .boolean("series", is_series)
+                    .boolean("expanded", expanded)
+                    .boolean("empty-series", empty_series)
                     .boolean("show-download", show_download)
                     .boolean("show-temporary", show_temp)
                     .style("marker", theme::tone_style(row.tone))
                     .style("title", theme::tone_style(row.tone))
+                    .style("count", theme::dim())
                     .style("download", theme::tone_style(Tone::Transfer))
                     .style("temporary", theme::dim())
-                    .style("watch", theme::dim()),
-                gap_after: false,
+                    .style("watch", theme::dim());
+                if !episodes.is_empty() {
+                    pres = pres.list("episodes", episodes);
+                }
+                PresentedRow {
+                    key: row_key,
+                    data: pres,
+                    gap_after: false,
+                }
             })
             .collect::<Vec<_>>();
         rows.push(PresentedRow {
@@ -3241,6 +3337,21 @@ static PLAYLIST_KEYMAP: Keymap<PlaylistPane, Msg> = Keymap(&[
         pattern: KeyPattern::Plain(Key::Enter),
         bar: Some(("Enter", "Play")),
         action: PlaylistPane::act_play,
+    },
+    Binding {
+        pattern: KeyPattern::Char('e'),
+        bar: Some(("e", "Episodes")),
+        action: PlaylistPane::act_pick_episode,
+    },
+    Binding {
+        pattern: KeyPattern::Chars(&['+', '=']),
+        bar: Some(("+/-", "Count")),
+        action: PlaylistPane::act_count_inc,
+    },
+    Binding {
+        pattern: KeyPattern::Char('-'),
+        bar: None,
+        action: PlaylistPane::act_count_dec,
     },
     Binding {
         pattern: KeyPattern::Char('a'),
@@ -4654,8 +4765,8 @@ mod series_pane_tests {
 #[cfg(test)]
 mod playlist_pane_tests {
     use super::*;
-    use crate::ui::props::PlaylistRow;
-    use dessplay_core::types::Ed2kHash;
+    use crate::ui::props::{PlaylistEpisodeRow, PlaylistRow, PlaylistRowKind};
+    use dessplay_core::types::{AniDbSeriesId, Ed2kHash, PlaylistEntryId, SeriesPlaylistId};
     use tuirealm::event::{KeyEvent, KeyModifiers};
     use tuirealm::ratatui::Terminal;
     use tuirealm::ratatui::backend::TestBackend;
@@ -4686,13 +4797,40 @@ mod playlist_pane_tests {
 
     fn row(hash: Ed2kHash) -> PlaylistRow {
         PlaylistRow {
-            hash,
+            id: PlaylistEntryId::File(hash),
+            kind: PlaylistRowKind::File { hash },
             title: "ep.mkv".to_string(),
             tone: Tone::Normal,
             is_now: false,
             temporary: false,
             download: None,
             watch: dessplay_core::types::SeriesWatchState::Maybe,
+        }
+    }
+
+    fn series_row(
+        series_entry_id: SeriesPlaylistId,
+        count: u16,
+        episodes: Vec<PlaylistEpisodeRow>,
+    ) -> PlaylistRow {
+        PlaylistRow {
+            id: PlaylistEntryId::Series(series_entry_id),
+            kind: PlaylistRowKind::Series {
+                series_entry_id,
+                season: AniDbSeriesId(100),
+                count,
+                episodes,
+            },
+            title: "Frieren".to_string(),
+            tone: if count == 0 {
+                Tone::Muted
+            } else {
+                Tone::Normal
+            },
+            is_now: false,
+            temporary: false,
+            download: None,
+            watch: dessplay_core::types::SeriesWatchState::Watching,
         }
     }
 
@@ -4803,14 +4941,17 @@ mod playlist_pane_tests {
             .collect();
         assert!(text.contains("second.mkv"));
         pane.mouse_down(4, second);
-        assert_eq!(pane.act_play(), Some(Msg::PlaySelected(hashes[1])));
+        assert_eq!(
+            pane.act_play(),
+            Some(Msg::PlaySelected(PlaylistEntryId::File(hashes[1])))
+        );
         renderer.install(super::super::layout::LayoutBundle::builtin().unwrap());
         terminal
             .draw(|f| pane.render_layout(f, area, &mut renderer))
             .unwrap();
         assert_eq!(
-            pane.selected_hash(),
-            Some(hashes[1]),
+            pane.selected_id(),
+            Some(PlaylistEntryId::File(hashes[1])),
             "reload retains controller selection"
         );
     }
@@ -4871,13 +5012,14 @@ mod playlist_pane_tests {
     /// `hash` at `new_index` and push them back, exactly as `apply_snapshot`
     /// does after the forced UI refresh. The component keeps its `sel`.
     fn apply_reorder(p: &mut PlaylistPane, hash: Ed2kHash, new_index: usize) {
+        let target = PlaylistEntryId::File(hash);
         // All rows are identical except their hash, so drop the moved hash and
         // re-insert a fresh row for it at the target index (avoids an unwrap).
         let mut rows: Vec<PlaylistRow> = p
             .props
             .rows
             .iter()
-            .filter(|r| r.hash != hash)
+            .filter(|r| r.id != target)
             .cloned()
             .collect();
         rows.insert(new_index, row(hash));
@@ -4912,9 +5054,12 @@ mod playlist_pane_tests {
             })
         };
         p.on(&page(Key::PageDown));
-        assert_eq!(p.selected_hash(), Some(hashes[PAGE_STEP]));
+        assert_eq!(
+            p.selected_id(),
+            Some(PlaylistEntryId::File(hashes[PAGE_STEP]))
+        );
         p.on(&page(Key::PageUp));
-        assert_eq!(p.selected_hash(), Some(hashes[0]));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(hashes[0])));
     }
 
     /// The cursor follows the moved entry across the reorder: after `J` advances
@@ -4926,23 +5071,23 @@ mod playlist_pane_tests {
         assert_eq!(
             p.on(&typed_char('J')),
             Some(Msg::MoveEntry {
-                hash: h[0],
-                after: Some(h[1])
+                id: PlaylistEntryId::File(h[0]),
+                after: Some(PlaylistEntryId::File(h[1])),
             })
         );
         apply_reorder(&mut p, h[0], 1); // -> [1,0,2]
         assert_eq!(p.cursor.index(), 1);
-        assert_eq!(p.selected_hash(), Some(h[0])); // still on the moved entry
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(h[0]))); // still on the moved entry
         assert_eq!(
             p.on(&typed_char('J')),
             Some(Msg::MoveEntry {
-                hash: h[0],
-                after: Some(h[2])
+                id: PlaylistEntryId::File(h[0]),
+                after: Some(PlaylistEntryId::File(h[2])),
             })
         );
         apply_reorder(&mut p, h[0], 2); // -> [1,2,0]
         assert_eq!(p.cursor.index(), 2);
-        assert_eq!(p.selected_hash(), Some(h[0]));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(h[0])));
     }
 
     #[test]
@@ -4956,16 +5101,16 @@ mod playlist_pane_tests {
             rows: vec![row(h[0]), row(peer_added), row(h[1])],
             ..Default::default()
         });
-        assert_eq!(p.selected_hash(), Some(h[0]));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(h[0])));
 
         // Armed: local add lands -> cursor moves to `added`.
         p.arm_follow_add();
-        p.on_local_add(added);
+        p.on_local_add(PlaylistEntryId::File(added));
         p.set_props(PlaylistProps {
             rows: vec![row(h[0]), row(added), row(peer_added), row(h[1])],
             ..Default::default()
         });
-        assert_eq!(p.selected_hash(), Some(added));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(added)));
 
         // Manual cursor move while another add is in flight cancels follow-add.
         let added2 = Ed2kHash([100; 16]);
@@ -4974,8 +5119,8 @@ mod playlist_pane_tests {
             code: Key::Down,
             modifiers: KeyModifiers::NONE,
         }));
-        assert_eq!(p.selected_hash(), Some(peer_added));
-        p.on_local_add(added2);
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(peer_added)));
+        p.on_local_add(PlaylistEntryId::File(added2));
         p.set_props(PlaylistProps {
             rows: vec![
                 row(h[0]),
@@ -4987,8 +5132,8 @@ mod playlist_pane_tests {
             ..Default::default()
         });
         assert_eq!(
-            p.selected_hash(),
-            Some(added2),
+            p.selected_id(),
+            Some(PlaylistEntryId::File(added2)),
             "index stays at 2 because user navigated to index 2 before the insert shifted rows"
         );
         // More importantly, if the user navigated to h[1] (index 4), `added3` at
@@ -5001,14 +5146,14 @@ mod playlist_pane_tests {
             code: Key::Down,
             modifiers: KeyModifiers::NONE,
         }));
-        assert_eq!(p.selected_hash(), Some(h[1]));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(h[1])));
         let added3 = Ed2kHash([101; 16]);
         p.arm_follow_add();
         p.on(&Event::Keyboard(KeyEvent {
             code: Key::Up,
             modifiers: KeyModifiers::NONE,
         })); // cancels follow_add; now on peer_added (index 3)
-        p.on_local_add(added3);
+        p.on_local_add(PlaylistEntryId::File(added3));
         p.set_props(PlaylistProps {
             rows: vec![
                 row(h[0]),
@@ -5020,7 +5165,218 @@ mod playlist_pane_tests {
             ],
             ..Default::default()
         });
-        assert_ne!(p.selected_hash(), Some(added3));
+        assert_ne!(p.selected_id(), Some(PlaylistEntryId::File(added3)));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn series_row_renders_n_plus_one_lines_as_one_cursor_stop() {
+        let sid = SeriesPlaylistId(12);
+        let file_hash = Ed2kHash([99; 16]);
+        let ep = |i: u8, tag: &str, name: &str, is_now: bool| PlaylistEpisodeRow {
+            hash: Ed2kHash([i; 16]),
+            episode: Some(tag.into()),
+            title: name.into(),
+            tone: if is_now { Tone::Good } else { Tone::Normal },
+            is_now,
+            temporary: false,
+            download: None,
+        };
+        let mut s = series_row(
+            sid,
+            3,
+            vec![
+                ep(1, "E01", "frieren-01.mkv", true),
+                ep(2, "E02", "frieren-02.mkv", false),
+                ep(3, "E03", "frieren-03.mkv", false),
+            ],
+        );
+        s.is_now = true;
+        let mut f = row(file_hash);
+        f.title = "after.mkv".into();
+
+        let mut p = PlaylistPane {
+            focused: true,
+            ..Default::default()
+        };
+        p.set_props(PlaylistProps {
+            rows: vec![s, f],
+            now_index: Some(0),
+        });
+
+        let buffer = render(&mut p, 12);
+        let y_hdr = row_y(&buffer, "Frieren").expect("header row");
+        let y_ep1 = row_y(&buffer, "frieren-01.mkv").expect("ep1 sub-row");
+        let y_ep2 = row_y(&buffer, "frieren-02.mkv").expect("ep2 sub-row");
+        let y_ep3 = row_y(&buffer, "frieren-03.mkv").expect("ep3 sub-row");
+        let y_after = row_y(&buffer, "after.mkv").expect("trailing file");
+        assert_eq!(y_ep1, y_hdr + 1);
+        assert_eq!(y_ep2, y_hdr + 2);
+        assert_eq!(y_ep3, y_hdr + 3);
+        assert_eq!(y_after, y_hdr + 4);
+
+        let line = |y: u16| -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        assert!(line(y_hdr).contains("(3)"), "header line: {}", line(y_hdr));
+        assert!(
+            !line(y_hdr).contains('▶'),
+            "playing arrow moves to the active sub-row: {}",
+            line(y_hdr)
+        );
+        assert!(
+            line(y_ep1).contains('▶'),
+            "active sub-row carries ▶: {}",
+            line(y_ep1)
+        );
+
+        // Clicking any of the N+1 lines selects the single Series entry.
+        p.mouse_down(4, y_ep3);
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::Series(sid)));
+
+        // One Down press moves past the entire 4-line Series entry to after.mkv.
+        p.on(&Event::Keyboard(KeyEvent {
+            code: Key::Down,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(p.selected_id(), Some(PlaylistEntryId::File(file_hash)));
+    }
+
+    #[test]
+    fn playlist_series_keybindings_and_guards() {
+        let sid = SeriesPlaylistId(7);
+        let head = Ed2kHash([1; 16]);
+        let file_hash = Ed2kHash([2; 16]);
+        let mut s = series_row(
+            sid,
+            1,
+            vec![PlaylistEpisodeRow {
+                hash: head,
+                episode: Some("E01".into()),
+                title: "ep01.mkv".into(),
+                tone: Tone::Normal,
+                is_now: false,
+                temporary: true,
+                download: None,
+            }],
+        );
+        s.temporary = true;
+
+        let mut p = PlaylistPane {
+            focused: true,
+            ..Default::default()
+        };
+        p.set_props(PlaylistProps {
+            rows: vec![s.clone(), row(file_hash)],
+            now_index: None,
+        });
+
+        let enter = Event::Keyboard(KeyEvent {
+            code: Key::Enter,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            p.on(&enter),
+            Some(Msg::PlaySelected(PlaylistEntryId::Series(sid)))
+        );
+        assert_eq!(
+            p.on(&typed_char('e')),
+            Some(Msg::PickSeriesEpisode(PlaylistEntryId::Series(sid)))
+        );
+        assert_eq!(
+            p.on(&typed_char('+')),
+            Some(Msg::AdjustSeriesCount { id: sid, delta: 1 })
+        );
+        assert_eq!(
+            p.on(&typed_char('=')),
+            Some(Msg::AdjustSeriesCount { id: sid, delta: 1 })
+        );
+        assert_eq!(
+            p.on(&typed_char('-')),
+            Some(Msg::AdjustSeriesCount { id: sid, delta: -1 })
+        );
+        assert_eq!(p.on(&typed_char('M')), Some(Msg::MapFile(head)));
+        assert_eq!(p.on(&typed_char('A')), Some(Msg::ArchiveFile(head)));
+
+        // When already playing, Enter opens the episode picker instead of PlaySelected.
+        let mut playing = s;
+        playing.is_now = true;
+        p.set_props(PlaylistProps {
+            rows: vec![playing, row(file_hash)],
+            now_index: Some(0),
+        });
+        assert_eq!(
+            p.on(&enter),
+            Some(Msg::PickSeriesEpisode(PlaylistEntryId::Series(sid)))
+        );
+
+        // On a File row, e/+/- decline cleanly.
+        p.cursor.set(1);
+        assert_eq!(p.on(&typed_char('e')), None);
+        assert_eq!(p.on(&typed_char('+')), None);
+        assert_eq!(p.on(&typed_char('=')), None);
+        assert_eq!(p.on(&typed_char('-')), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn custom_playlist_row_template_without_episodes_still_compiles_and_renders_series() {
+        // Backward compatibility: an older user override of `playlist-row` that
+        // never mentions `episodes` or `playlist-episode-row` must still load
+        // and render a playlist containing expanded Series entries.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("templates")).unwrap();
+        std::fs::write(
+            dir.path().join("templates/playlist.xml"),
+            r#"<templates version="1"><template name="playlist-row"><row id="playlist-row"><text class="playlist-marker" bind="marker"/><text class="playlist-title" bind="title"/></row></template></templates>"#,
+        )
+        .unwrap();
+        let mut renderer = super::super::layout::Renderer::new(
+            super::super::layout::LayoutBundle::load(dir.path()).unwrap(),
+        );
+        let sid = SeriesPlaylistId(5);
+        let s = series_row(
+            sid,
+            2,
+            vec![
+                PlaylistEpisodeRow {
+                    hash: Ed2kHash([1; 16]),
+                    episode: Some("E01".into()),
+                    title: "ep1.mkv".into(),
+                    tone: Tone::Normal,
+                    is_now: false,
+                    temporary: false,
+                    download: None,
+                },
+                PlaylistEpisodeRow {
+                    hash: Ed2kHash([2; 16]),
+                    episode: Some("E02".into()),
+                    title: "ep2.mkv".into(),
+                    tone: Tone::Normal,
+                    is_now: false,
+                    temporary: false,
+                    download: None,
+                },
+            ],
+        );
+        let mut pane = PlaylistPane {
+            focused: true,
+            ..Default::default()
+        };
+        pane.set_props(PlaylistProps {
+            rows: vec![s, row(Ed2kHash([9; 16]))],
+            now_index: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let buffer = terminal
+            .draw(|f| pane.render_layout(f, f.area(), &mut renderer))
+            .unwrap()
+            .buffer
+            .clone();
+        assert!(row_y(&buffer, "Frieren").is_some());
+        assert!(row_y(&buffer, "ep.mkv").is_some());
     }
 }
 

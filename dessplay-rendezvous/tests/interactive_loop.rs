@@ -53,7 +53,7 @@ async fn browser_replies_survive_a_stalled_ui_without_blocking_quit() {
     let mut rig = loop_rig(&harness, "kim", 1, dir.path());
     let requests: Vec<_> = (0..128)
         .map(|index| dessplay::ui::msg::BrowseRequest::Add {
-            after: Some(hash(index)),
+            after: Some(dessplay_core::types::PlaylistEntryId::File(hash(index))),
         })
         .collect();
     for request in &requests {
@@ -172,7 +172,7 @@ async fn a_tv_still_is_asked_only_of_the_held_file_into_its_own_slot() {
             new: file_entry(&film, "kim"),
         },
         Mutation::SetNowPlaying {
-            file: Some(film.hash),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(film.hash)),
         },
     ] {
         rig.sync
@@ -314,10 +314,9 @@ async fn adds_keep_flowing_while_a_hash_is_stuck() {
             .await
             .expect("sync actor gone");
         let view = rx.await.expect("sync actor gone");
-        if view
-            .playlist
+        if dessplay_core::series_order::resolve_playlist_files_uncached(&view)
             .iter()
-            .any(|entry| entry.state.filename == "real.mkv")
+            .any(|entry| entry.filename == "real.mkv")
         {
             landed = true;
             break;

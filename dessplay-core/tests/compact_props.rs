@@ -7,10 +7,12 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::arb_step;
 use dessplay_core::compact::rebuild;
 use dessplay_core::test_support::{proptest_cases, run_script};
-use dessplay_core::types::{ActorId, SharedTimestamp};
+use dessplay_core::types::{ActorId, SeriesPlaylistId, SharedTimestamp};
 use dessplay_core::{CrdtState, StateView};
 use proptest::prelude::*;
 
@@ -42,6 +44,11 @@ fn expected_view(mut view: StateView) -> StateView {
     view.watched.retain(|_, watched| *watched);
     // A saved position of 0 resumes like none at all, so it drops.
     view.saved_position.retain(|_, millis| *millis > 0);
+    // Series cursor and count entries for removed SeriesPlaylistIds are dropped.
+    let live_series: BTreeSet<SeriesPlaylistId> =
+        view.playlist.iter().filter_map(|e| e.series_id()).collect();
+    view.series_cursor.retain(|id, _| live_series.contains(id));
+    view.series_count.retain(|id, _| live_series.contains(id));
     view
 }
 

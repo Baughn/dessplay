@@ -29,7 +29,10 @@ mod common;
 
 use common::arb_cluster_event;
 use dessplay_core::test_support::{ScriptOp, ScriptStep, deliver_via_datagram_lane, run_cluster};
-use dessplay_core::types::{ActorId, Ed2kHash, SeriesWatchState, SharedTimestamp, UserId};
+use dessplay_core::types::{
+    ActorId, AniDbSeriesId, Ed2kHash, EpisodeKey, NowPlaying, SeriesCursor, SeriesPlaylistId,
+    SeriesWatchState, SharedTimestamp, UserId,
+};
 use dessplay_core::{CrdtOp, CrdtState};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -226,8 +229,8 @@ fn order_free_ops_apply_in_any_order_and_are_idempotent() {
     // Two competing now-playing writes and a chat line, hand-built so the
     // LWW winner (highest timestamp) is unambiguous.
     let mut origin = CrdtState::new();
-    let np_early = origin.set_now_playing(ORIGIN, ts(5), Some(hash(1)));
-    let np_late = origin.set_now_playing(ORIGIN, ts(9), Some(hash(2)));
+    let np_early = origin.set_now_playing(ORIGIN, ts(5), Some(NowPlaying::file(hash(1))));
+    let np_late = origin.set_now_playing(ORIGIN, ts(9), Some(NowPlaying::file(hash(2))));
     let chat = origin.append_chat(dessplay_core::types::ChatMessage {
         timestamp: ts(7),
         sender: UserId::new("a"),
@@ -327,4 +330,55 @@ fn map_backed_series_preference_is_gap_checked() {
     assert!(replica.apply_if_orderly(op1));
     assert!(replica.apply_if_orderly(op2));
     assert_eq!(replica.view().series_preference.len(), 2);
+}
+
+#[test]
+fn map_backed_series_and_duration_ops_are_gap_checked() {
+    let mut origin = CrdtState::new();
+    let s1 = SeriesPlaylistId(1);
+    let s2 = SeriesPlaylistId(2);
+    let cursor = |ep: u64| SeriesCursor {
+        season: AniDbSeriesId(100),
+        episode: Some(EpisodeKey::regular(ep)),
+        selected_file: None,
+        reference_filename: None,
+    };
+
+    // SeriesCursor
+    let c1 = origin.set_series_cursor(ORIGIN, ts(1), s1, cursor(1));
+    let c2 = origin.set_series_cursor(ORIGIN, ts(2), s2, cursor(2));
+    let mut replica = CrdtState::new();
+    assert!(!replica.apply_if_orderly(c2.clone()));
+    assert!(replica.view().series_cursor.is_empty());
+    assert!(replica.apply_if_orderly(c1));
+    assert!(replica.apply_if_orderly(c2));
+    assert_eq!(replica.view().series_cursor.len(), 2);
+
+    // SeriesCount
+    let n1 = origin.set_series_count(ORIGIN, ts(3), s1, 2);
+    let n2 = origin.set_series_count(ORIGIN, ts(4), s2, 0);
+    assert!(!replica.apply_if_orderly(n2.clone()));
+    assert!(replica.view().series_count.is_empty());
+    assert!(replica.apply_if_orderly(n1));
+    assert!(replica.apply_if_orderly(n2));
+    assert_eq!(replica.view().series_count.len(), 2);
+
+    // FileDuration
+    let d1 = origin.set_file_duration(
+        ORIGIN,
+        ts(5),
+        hash(1),
+        std::num::NonZeroU64::new(1_000).unwrap(),
+    );
+    let d2 = origin.set_file_duration(
+        ORIGIN,
+        ts(6),
+        hash(2),
+        std::num::NonZeroU64::new(2_000).unwrap(),
+    );
+    assert!(!replica.apply_if_orderly(d2.clone()));
+    assert!(replica.view().file_duration.is_empty());
+    assert!(replica.apply_if_orderly(d1));
+    assert!(replica.apply_if_orderly(d2));
+    assert_eq!(replica.view().file_duration.len(), 2);
 }

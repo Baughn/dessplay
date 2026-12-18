@@ -72,22 +72,21 @@ fn normalize_name(name: &str) -> String {
     name.to_lowercase().replace(' ', "_")
 }
 
-/// Rank the library files that plausibly hold the target entry's episode.
+/// Rank the library files that plausibly hold the target file's episode.
 ///
 /// `library` is the live library index (`(path, ed2k root, mtime)` rows —
 /// vanished-root rows are already excluded at the source). Returns
 /// candidates strong-evidence-first, then by name distance, deduplicated
 /// by hash (several paths to identical content offer once). Empty when
-/// the target is not a playlist entry.
+/// the target has no known filename in the playlist or file catalog.
 pub fn local_copy_candidates(
     view: &StateView,
     target: Ed2kHash,
     library: &[(PathBuf, Ed2kHash, i64)],
 ) -> Vec<CopyCandidate> {
-    let Some(entry) = view.playlist.iter().find(|e| e.hash == target) else {
+    let Some(target_name) = view.filename_of(target) else {
         return Vec::new();
     };
-    let target_name = entry.state.filename.as_str();
     let target_normalized = normalize_name(target_name);
     let target_identity = episode_identity(view, target);
     let target_episode = episode_parse::parse_episode_number(target_name);

@@ -30,10 +30,7 @@ async fn eventually_ready(rig: &LoopRig, who: &str, file: Ed2kHash, budget: Dura
             tokio::time::Instant::now() < deadline,
             "{who} never became Ready for {file}; availability: {:?}; playlist: {:?}",
             view.file_availability,
-            view.playlist
-                .iter()
-                .map(|e| &e.state.filename)
-                .collect::<Vec<_>>()
+            view.playlist.iter().map(|e| e.id).collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

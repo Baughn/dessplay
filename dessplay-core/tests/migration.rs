@@ -36,9 +36,9 @@ use dessplay_core::state::SNAPSHOT_MAGIC;
 use dessplay_core::types::{
     ActorId, AniDbMetadata, AniDbSeriesId, ChatMessage, Ed2kHash, FileAvailability,
     FileCatalogEntry, FileHashInfo, ListEntryId, ListStatus, ManualState, MarqueeMessage,
-    MetadataSource, NextEpState, PlaybackIntent, PlaybackPosition, RelationKind, SeekAuthority,
-    SeriesListEntry, SeriesRelation, SeriesRelations, SeriesWatchState, SharedTimestamp, UserId,
-    UserSeek,
+    MetadataSource, NextEpState, NowPlaying, PlaybackIntent, PlaybackPosition, PlaylistEntryId,
+    RelationKind, SeekAuthority, SeriesListEntry, SeriesRelation, SeriesRelations,
+    SeriesWatchState, SharedTimestamp, UserId, UserSeek,
 };
 use dessplay_core::{CrdtState, NewPlaylistEntry, wire};
 
@@ -57,7 +57,7 @@ fn hash(i: u8) -> Ed2kHash {
 /// GList, GSet).
 fn sample_state() -> CrdtState {
     let mut state = CrdtState::new();
-    state.set_now_playing(A, ts(1), Some(hash(1)));
+    state.set_now_playing(A, ts(1), Some(NowPlaying::file(hash(1))));
     state.set_watched(A, ts(2), hash(1), true);
     state.acknowledge_absent(hash(1), UserId::new("baughn"));
     state.append_chat(ChatMessage {
@@ -111,7 +111,7 @@ fn rich_sample_state() -> CrdtState {
         },
     );
     state.set_watched(A, ts(12), hash(1), true);
-    state.set_now_playing(A, ts(13), Some(hash(2)));
+    state.set_now_playing(A, ts(13), Some(NowPlaying::file(hash(2))));
     state.set_seek_authority(
         A,
         ts(14),
@@ -995,6 +995,100 @@ proptest! {
         prop_assert_eq!(
             ba.view().series_relations,
             ab.view().series_relations,
+            "both merge directions must converge"
+        );
+    }
+}
+
+/// Build a state whose playlist holds the given standalone files.
+fn state_with_playlist(actor: ActorId, entries: &[(u8, u64, &str)]) -> CrdtState {
+    let mut state = CrdtState::new();
+    for &(file_idx, stamp, filename) in entries {
+        state.push_playlist_entry(
+            actor,
+            ts(stamp),
+            NewPlaylistEntry {
+                hash: hash(file_idx),
+                added_by: UserId::new("kim"),
+                filename: filename.into(),
+                size_bytes: 1_000 + u64::from(file_idx),
+                duration_millis: NonZeroU64::new(1_440_000),
+            },
+        );
+    }
+    state
+}
+
+/// Two replicas that independently migrate legacy playlist maps (v6–v15 →
+/// v16 `PlaylistEntryId`) must merge to the union in both directions
+/// without dropping entries on colliding dots.
+#[test]
+fn independently_migrated_playlist_merges_to_the_union() {
+    let server = state_with_playlist(A, &[(1, 10, "a.mkv"), (2, 11, "b.mkv"), (3, 12, "c.mkv")]);
+    let client = state_with_playlist(A, &[(2, 11, "b.mkv"), (3, 12, "c.mkv")]);
+
+    let migrated_server = migrate_via_v6(&server);
+    let migrated_client = migrate_via_v6(&client);
+
+    let mut server_merged = migrated_server.clone();
+    server_merged.merge(migrated_client.clone());
+    let mut client_merged = migrated_client;
+    client_merged.merge(migrated_server);
+
+    let mut ids: Vec<PlaylistEntryId> =
+        server_merged.view().playlist.iter().map(|e| e.id).collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            PlaylistEntryId::File(hash(1)),
+            PlaylistEntryId::File(hash(2)),
+            PlaylistEntryId::File(hash(3)),
+        ]
+    );
+    assert_eq!(
+        client_merged.view().playlist,
+        server_merged.view().playlist,
+        "both merge directions must converge on the same playlist"
+    );
+}
+
+proptest! {
+    /// Playlist migration (v6–v15 → v16 `PlaylistEntryId`) must commute
+    /// with CvRDT merge across arbitrary overlapping/disjoint playlists.
+    #[test]
+    fn migration_commutes_with_playlist_merge(
+        a_entries in proptest::collection::btree_map(
+            1u8..12, (1u64..100, "[a-z]{1,6}"), 0..6),
+        b_entries in proptest::collection::btree_map(
+            1u8..12, (1u64..100, "[a-z]{1,6}"), 0..6),
+    ) {
+        fn to_vec(m: &std::collections::BTreeMap<u8, (u64, String)>) -> Vec<(u8, u64, &str)> {
+            m.iter()
+                .map(|(&k, &(stamp, ref name))| (k, stamp, name.as_str()))
+                .collect()
+        }
+        let a = state_with_playlist(A, &to_vec(&a_entries));
+        let b = state_with_playlist(A2, &to_vec(&b_entries));
+
+        let mut direct = a.clone();
+        direct.merge(b.clone());
+
+        let migrated_a = migrate_via_v6(&a);
+        let migrated_b = migrate_via_v6(&b);
+        let mut ab = migrated_a.clone();
+        ab.merge(migrated_b.clone());
+        let mut ba = migrated_b;
+        ba.merge(migrated_a);
+
+        prop_assert_eq!(
+            ab.view().playlist,
+            direct.view().playlist,
+            "migrate-then-merge must equal merge-then-view for playlist"
+        );
+        prop_assert_eq!(
+            ba.view().playlist,
+            ab.view().playlist,
             "both merge directions must converge"
         );
     }

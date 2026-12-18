@@ -22,7 +22,7 @@ async fn playlist(kim: &ClientHandle, everyone: &[&ClientHandle]) {
     mutate(
         kim,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;
@@ -70,7 +70,13 @@ async fn positions_seen(everyone: &[&ClientHandle], file: Ed2kHash, n: usize) {
 }
 
 async fn switch_to(client: &ClientHandle, file: Ed2kHash) {
-    mutate(client, Mutation::SetNowPlaying { file: Some(file) }).await;
+    mutate(
+        client,
+        Mutation::SetNowPlaying {
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file)),
+        },
+    )
+    .await;
 }
 
 /// Switching away stores the median of the loaded interactive users. A

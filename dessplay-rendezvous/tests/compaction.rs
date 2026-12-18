@@ -34,7 +34,13 @@ async fn compaction_preserves_view_and_clients_keep_working() {
     for i in 1..=3 {
         mutate(&kim, Mutation::PushPlaylist { new: entry(i) }).await;
     }
-    mutate(&kim, Mutation::RemovePlaylist { hash: hash(2) }).await;
+    mutate(
+        &kim,
+        Mutation::RemovePlaylist {
+            id: dessplay_core::types::PlaylistEntryId::File(hash(2)),
+        },
+    )
+    .await;
     for i in 0..5 {
         mutate(
             &baughn,
@@ -60,7 +66,7 @@ async fn compaction_preserves_view_and_clients_keep_working() {
     mutate(
         &kim,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;
@@ -92,8 +98,12 @@ async fn compaction_preserves_view_and_clients_keep_working() {
     .await;
     // Preserved: playlist content & order (positions rebalanced, so
     // compare hashes), registers, the lot.
-    let hashes =
-        |v: &dessplay_core::StateView| v.playlist.iter().map(|e| e.hash).collect::<Vec<_>>();
+    let hashes = |v: &dessplay_core::StateView| {
+        v.playlist
+            .iter()
+            .filter_map(|e| e.hash())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(hashes(&after[0]), hashes(&before[0]));
     assert_eq!(after[0].now_playing, before[0].now_playing);
     assert_eq!(after[0].playback_intent, PlaybackIntent::Playing);

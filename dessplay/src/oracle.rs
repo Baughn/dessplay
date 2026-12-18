@@ -223,11 +223,7 @@ fn file_label(view: &StateView, file: Option<Ed2kHash>) -> (String, u8) {
         return ("nothing".into(), u8::MAX);
     };
     let metadata = view.anidb_metadata.get(&hash).and_then(|m| m.as_ref());
-    let filename = view
-        .playlist
-        .iter()
-        .find(|entry| entry.hash == hash)
-        .map(|entry| entry.state.filename.as_str());
+    let filename = view.filename_of(hash);
     let mut label = match metadata {
         Some(m) => match &m.episode_number {
             Some(episode) => format!("{} episode {episode}", m.series_name),
@@ -345,9 +341,10 @@ pub fn build_request<'a>(
 ) -> Option<OracleRequest> {
     let message = view.chat.get(index)?;
     let question = parse_trigger(&message.text)?.to_string();
-    let entry = view
+    let filename = view
         .now_playing
-        .and_then(|hash| view.playlist.iter().find(|entry| entry.hash == hash));
+        .and_then(|hash| view.filename_of(hash))
+        .map(str::to_owned);
     let metadata = view
         .now_playing
         .and_then(|hash| view.anidb_metadata.get(&hash))
@@ -383,7 +380,7 @@ pub fn build_request<'a>(
         question,
         series: metadata.map(|m| m.series_name.clone()),
         episode: metadata.and_then(|m| m.episode_number.clone()),
-        filename: entry.map(|entry| entry.state.filename.clone()),
+        filename,
         position_millis,
         chat,
     })

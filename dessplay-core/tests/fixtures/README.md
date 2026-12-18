@@ -12,7 +12,7 @@ encodes `multi_relations_sample_state()` (both in tests/migration.rs).
 |------|--------|
 | `snapshot-v7.bin` … `snapshot-v10.bin` | Tagged envelope, one per entry of `FROZEN_LAYOUT_SNAPSHOT_VERSIONS` (the shared v7–v10 layout, decoded via `CrdtStateV10`) |
 | `snapshot-v11.bin` … `snapshot-v13.bin` | Tagged envelope, frozen-layout entries decoded via `CrdtStateV13` (the shared v11–v13 layout; v11 and v12 were captured while layout-compatible) |
-| `snapshot-v14.bin` | Tagged envelope, an entry of `LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS` (decoded by the current `CrdtState`) |
+| `snapshot-v14.bin` … `snapshot-v15.bin` | Tagged envelope, frozen-layout entries decoded via `CrdtStateV15` (the shared v14–v15 layout; v14 was captured while layout-compatible, v15 right before the v16 playlist-series-entries bump) |
 | `snapshot-untagged-v6.bin` | The pre-envelope untagged v6 layout (`CrdtStateUntaggedV6`) |
 | `snapshot-multi-relations-untagged-v6.bin` | Untagged v6 layout again, but with a **three-entry** `series_relations` map (distinct keys, stamps, and actors) — the map-rebuild pin (`multi_relations_untagged_v6_fixture_decodes_to_the_expected_view`, `multi_relations_fixture_merges_with_an_independently_migrated_subset`) |
 | `snapshot-multi-relations-v12.bin` | Tagged envelope at v12 (current at capture), the only blob whose `series_relations` carries a **non-empty `short_titles`** (`multi_relations_current_fixture_pins_nonempty_short_titles`) |
@@ -93,6 +93,14 @@ frozen `CrdtStateV13` decode arm. Its body is byte-identical to
 `SeekAuthority::Laggard` / `Anchor` variants, which leave every v14 body
 decodable), when v14 entered `LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS` — the
 ordinary capture-test flow.
+
+`snapshot-v15.bin` was captured immediately **before** the v16 bump
+reshaped `playlist` (`Ed2kHash` → `PlaylistEntryId`, `PlaylistFileState`
+→ `PlaylistEntryState`), `now_playing` (`Option<Ed2kHash>` →
+`Option<NowPlaying>`), and appended `series_cursor`, `series_count`, and
+`file_duration` — the change that moved v14–v15 from
+`LAYOUT_COMPATIBLE_SNAPSHOT_VERSIONS` to the frozen `CrdtStateV15` decode
+arm. Its body is byte-identical to `snapshot-v14.bin`'s.
 
 The `snapshot-multi-relations-*.bin` pair was captured 2026-08-20
 (current version v12, `capture_missing_multi_relations_fixtures`),

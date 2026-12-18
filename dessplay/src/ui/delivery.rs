@@ -399,7 +399,9 @@ mod tests {
                 total_bytes: 0,
                 finished: true,
             },
-            UiInput::PlaylistAdded(Ed2kHash([2; 16])),
+            UiInput::PlaylistAdded(dessplay_core::types::PlaylistEntryId::File(Ed2kHash(
+                [2; 16],
+            ))),
             notice(999),
             UiInput::ChatImage {
                 url: "image".into(),

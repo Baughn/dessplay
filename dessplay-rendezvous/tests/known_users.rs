@@ -127,7 +127,7 @@ async fn committed_known_offline_user_blocks_playback_across_server_restart() {
         mutate(
             &kim,
             Mutation::SetNowPlaying {
-                file: Some(hash(1)),
+                now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
             },
         )
         .await;

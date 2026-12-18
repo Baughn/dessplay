@@ -27,7 +27,7 @@ async fn clients_converge_through_the_server() {
     mutate(
         &baughn,
         Mutation::SetNowPlaying {
-            file: Some(hash(1)),
+            now_playing: Some(dessplay_core::types::NowPlaying::file(hash(1))),
         },
     )
     .await;
