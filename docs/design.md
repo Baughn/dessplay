@@ -201,8 +201,10 @@ sync state with each other. See [network-design.md](network-design.md).
 
 **From the Series pane:**
 1. Press `Tab` to focus the **Series** pane (top-right)
-2. The pane has three modes, cycled with `m` (`Recent Series -> All Series ->
-   The List`, wrapping around), and **opens on The List by default**
+2. The pane has three modes shown as clickable tabs on its top line (`The List`,
+   `Recent`, `All` — active mode highlighted, the other two greyed out), cycled
+   with `m` (`The List -> Recent -> All`, wrapping around), and **opens on The
+   List by default**
    (why: [decisions](decisions.md#series-pane-opens-on-the-list)):
    - **The List** (default): see [The List](#the-list-series-tracker).
    - **Recent Series**: only franchises the user has *watched*, most
@@ -272,12 +274,20 @@ sync state with each other. See [network-design.md](network-design.md).
 
 **From scratch:**
 1. Press `Tab` to focus the **Playlist** pane (bottom-right)
-2. Press `a` to add an entry:
-   - If the selected playlist entry is a **Series entry**, or a standalone
-     **File entry** linked to an AniDB franchise with browsable episodes, `a`
-     opens the **Episode Browser** pre-focused on that show/season/file.
-   - Otherwise `a` opens the **File Browser** (starting on the selected entry's
-     local file when it has one, or at the media roots;
+2. Press `a` to insert after the selected entry (or activate the trailing
+   `[Add File]` / `[Add Series]` rows at the bottom of the playlist):
+   - On a **Series entry** (or `[Add Series]`): opens the searchable **Series
+     Picker** modal (reusing the All Series franchise list, filtered to
+     AniDB-linked shows with known files; type to search, `Tab` toggles
+     title/year sort). Picking a franchise opens the **Episode Browser** in
+     series-only mode (`Enter` adds a Series entry; `f` Add file is not
+     offered; `Esc`/`Backspace` returns to the Series Picker).
+   - On a standalone **File entry** linked to an AniDB franchise with browsable
+     episodes: opens the **Episode Browser** pre-focused on that show/file
+     (`Enter` adds a Series entry; `f` adds a standalone File entry).
+   - On an unlinked **File entry** (or `[Add File]`): opens the **File Browser**
+     (starting on the selected entry's local file when it has one, or at the
+     media roots;
      why: [decisions](decisions.md#add-browser-opens-on-the-selected-entrys-file)).
 3. In the File Browser, navigate your media root directories — directories are
    colorized, and files you (or the group) have watched are greyed out,
@@ -3846,9 +3856,10 @@ over an unfocused pane it is ignored. The one exception is the separate
 pointer is over it (its title shows the offset, e.g. `Subtitles (-6)`). It
 also accepts click/Tab focus, keyboard scrolling, and shared search.
 (why: [decisions](decisions.md#wheel-scrolls-only-the-focused-pane))
-Clicking never activates a row (no double-click Enter); the one
-click-driven action is the chat [spoiler](#chat) reveal, whose key
-equivalent is `/reveal`. **Resizable panes:** the four pane boundaries
+Clicking never activates a list row (no double-click Enter); click-driven
+actions are limited to the Series pane's top-line mode tabs (`The List`,
+`Recent`, `All` — also cycled with `m`) and the chat [spoiler](#chat) reveal
+(whose key equivalent is `/reveal`). **Resizable panes:** the four pane boundaries
 (chat | right column, Series/Users, Users/Playlist, and chat/subtitle
 pane when shown) are splitters — press on the shared border cells and
 drag. Each pane keeps a minimum 10% share, the Series/Users splitter
@@ -3864,7 +3875,8 @@ equivalent, with one exception: chat text selection (below) is
 mouse-native.
 (why: [decisions](decisions.md#mouse-actions-have-key-equivalents-except-resize-and-selection))
 
-**Drag to reorder:** pressing on a playlist entry (not `[Add New]`) or
+**Drag to reorder:** pressing on a playlist entry (not `[Add File]` or
+`[Add Series]`) or
 a settings media root and dragging moves it, like repeated `J`/`K`. While
 the button is held, the list holds still and the entry is drawn,
 highlighted, at the row under the pointer. Moving the pointer out of the
@@ -4076,10 +4088,10 @@ send only changed cells.
 | `s` | File Browser (directory picker) | Select the current directory |
 | `a` | Users | Mark selected user as Away (or clear an Away you set) |
 | `n` | Users | Mark selected user NotWatching for the now-playing series (works on a known-offline row too) |
-| `Enter` | Playlist | Play selected entry (bumping a `N = 0` Series to `1`; opens Episode Browser on an already-playing or parked Series; opens file browser on `[Add New]`) |
+| `Enter` | Playlist | Play selected entry (bumping a `N = 0` Series to `1`; opens Episode Browser on an already-playing or parked Series; opens File Browser on `[Add File]` and Series Picker on `[Add Series]`) |
 | `e` | Playlist | Open Episode Browser to pick a different season/episode/variant for the selected Series entry (without switching now-playing to a non-playing entry; if already playing, reloads paused on file change) |
 | `+` / `=` , `-` | Playlist | Increment / decrement the selected Series entry's evening episode count `N` (`0..=20`; `0` pauses/parks it) |
-| `a` | Playlist | Insert after selected entry: opens Episode Browser on a Series or an AniDB-linked File with browsable episodes, else File Browser |
+| `a` | Playlist | Insert after selected entry: opens Series Picker on a Series entry (or `[Add Series]`), Episode Browser on an AniDB-linked File with browsable episodes, else File Browser (or `[Add File]`) |
 | `n` | Playlist | Search Nyaa for a single-file anime torrent; reopen to manage/cancel active imports |
 | Paste | Playlist | Add a pasted existing-file path (insert after selected entry); any other paste goes to the chat input instead |
 | `d` | Playlist | Remove selected entry |

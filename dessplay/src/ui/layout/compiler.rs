@@ -135,6 +135,12 @@ impl Default for TemplateSchema {
                 &["title", "message"][..],
                 &["editing", "has-message", "has-results"][..],
             ),
+            (
+                "series-picker",
+                &["body", "editor"][..],
+                &["title", "message"][..],
+                &["editing", "has-message", "has-results"][..],
+            ),
             ("pane-search-result", &[][..], &["text"][..], &[][..]),
             (
                 "anidb-search",
@@ -403,6 +409,12 @@ impl Default for TemplateSchema {
                 &["filter-visible"][..],
             ),
             (
+                "series-tab",
+                &[][..],
+                &["separator", "label"][..],
+                &["separated"][..],
+            ),
+            (
                 "series-row",
                 &[][..],
                 &[
@@ -572,6 +584,10 @@ impl Default for TemplateSchema {
             .entry("series".into())
             .or_default()
             .insert("filter".into(), BindingType::Rich);
+        templates
+            .entry("series".into())
+            .or_default()
+            .insert("tabs".into(), BindingType::List("series-tab"));
         templates
             .entry("chat-message".into())
             .or_default()

@@ -2,7 +2,7 @@
 source: dessplay/src/ui/components.rs
 expression: render_list_pane(&mut p)
 ---
-┌The List──────────────────────────────────────────────────┐
+┌The List · Recent · All───────────────────────────────────┐
 │▾ Watching — kim (2)                                      │
 │  Akira                            movie?       K         │
 │  Frieren 2                        S2E05     ✓  KN        │

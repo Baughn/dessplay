@@ -1,5 +1,6 @@
 <templates version="1">
   <template name="pane-search"><box><use template="search-dialog"/></box></template>
+  <template name="series-picker"><box><use template="search-dialog"/></box></template>
   <template name="pane-search-result"><flow><text bind="text"/></flow></template>
   <template name="changelog"><box><overlay id="changelog-dialog" class="browser-dialog" placement="modal" title="title"><scroll><slot name="body"/></scroll><text id="changelog-ok" bind="ok"/></overlay></box></template>
   <template name="changelog-row"><column><text bind="date" if="day"/><flow class="changelog-entry" if="entry"><prefix><text bind="bullet"/><text bind="category" if="categorized"/></prefix><text bind="body"/></flow></column></template>
@@ -50,10 +51,11 @@
   </template>
   <template name="series">
     <scroll id="series-frame">
-      <overlay id="series-caption" placement="before"><flow separator=""><text bind="title"/><text bind="filter-label" if="filter-visible"/><rich bind="filter" if="filter-visible"/></flow></overlay>
+      <overlay id="series-caption" placement="before"><repeat id="series-tabs" bind="tabs"><use template="series-tab"/></repeat></overlay>
       <repeat id="series-items" bind="rows" virtual="true"><use template="series-row"/></repeat>
     </scroll>
   </template>
+  <template name="series-tab"><row class="series-tab"><text class="series-tab-separator" bind="separator" if="separated"/><text class="series-tab-label" bind="label"/></row></template>
   <template name="series-row">
     <box>
       <flow class="series-franchise" if="franchise"><text bind="title"/><text bind="year" if="has-year"/></flow>

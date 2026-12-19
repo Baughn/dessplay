@@ -30,7 +30,7 @@ use super::components::{
 use super::modals::{
     AniDbSearchModal, BrowserLibrary, ChangelogModal, ConfirmModal, EpisodeBrowseFor,
     EpisodeBrowser, FileBrowser, ListEditModal, LocalCopyOfferModal, NeroNameModal,
-    NyaaActiveImport, NyaaSearchModal, Season, SettingsModal,
+    NyaaActiveImport, NyaaSearchModal, Season, SeriesPickerModal, SettingsModal,
 };
 use super::msg::{BrowseRequest, Msg, UserAction};
 use super::props;
@@ -249,6 +249,7 @@ enum Modal {
     Files(FileBrowser),
     Settings(SettingsModal),
     Episodes(EpisodeBrowser),
+    SeriesPicker(SeriesPickerModal),
     ListEdit(ListEditModal),
     NeroName(NeroNameModal),
     AniDbSearch(AniDbSearchModal),
@@ -268,6 +269,7 @@ impl Modal {
             Modal::Files(modal) => modal,
             Modal::Settings(modal) => modal,
             Modal::Episodes(modal) => modal,
+            Modal::SeriesPicker(modal) => modal,
             Modal::ListEdit(modal) => modal,
             Modal::NeroName(modal) => modal,
             Modal::AniDbSearch(modal) => modal,
@@ -287,6 +289,7 @@ impl Modal {
             Modal::Files(modal) => modal.keybindings(),
             Modal::Settings(modal) => modal.keybindings(),
             Modal::Episodes(modal) => modal.keybindings(),
+            Modal::SeriesPicker(modal) => modal.keybindings(),
             Modal::ListEdit(modal) => modal.keybindings(),
             Modal::NeroName(modal) => modal.keybindings(),
             Modal::AniDbSearch(modal) => modal.keybindings(),
@@ -307,6 +310,7 @@ impl Modal {
             Modal::Files(_) => "Files",
             Modal::Settings(_) => "Settings",
             Modal::Episodes(_) => "Episodes",
+            Modal::SeriesPicker(_) => "SeriesPicker",
             Modal::ListEdit(_) => "ListEdit",
             Modal::NeroName(_) => "NeroName",
             Modal::AniDbSearch(_) => "AniDbSearch",
@@ -1388,13 +1392,26 @@ impl Ui {
         self.health.set_props(snapshot.health.clone());
         self.snapshot = snapshot;
         self.refresh_series();
-        // Open modals render derived state too: refresh episode
-        // browsers (anywhere in the stack) in place, so `w`'s
-        // round-trip — and other clients' watched toggles and download
+        // Open modals render derived state too: refresh episode browsers and
+        // series pickers (anywhere in the stack) in place, so `w`'s round-trip
+        // — and other clients' watched toggles, catalog arrivals, and download
         // completions — shows immediately instead of on reopen.
+        let has_picker = self
+            .modals
+            .iter()
+            .any(|modal| matches!(modal, Modal::SeriesPicker(_)));
+        let franchises = has_picker.then(|| self.franchise_cache.get(&self.snapshot.view).to_vec());
         for modal in &mut self.modals {
-            if let Modal::Episodes(browser) = modal {
-                browser.refresh(&self.snapshot.view, &self.snapshot.personal_watched);
+            match modal {
+                Modal::Episodes(browser) => {
+                    browser.refresh(&self.snapshot.view, &self.snapshot.personal_watched);
+                }
+                Modal::SeriesPicker(picker) => {
+                    if let Some(franchises) = &franchises {
+                        picker.refresh(franchises);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1641,12 +1658,17 @@ impl Ui {
             self.chat.clear_selection();
             // A press on a pane boundary arms a resize drag instead of
             // a click: the border cells are misses for every pane's
-            // own click handling anyway, so nothing is shadowed.
-            if let Some(splitter) = self
-                .split_regions
-                .iter()
-                .find(|s| s.handle.contains(position))
-                .cloned()
+            // own click handling anyway, except for Series pane's clickable
+            // top-line mode tabs (which win if a custom layout places Series
+            // below a splitter).
+            let on_series_tab = hit_pane == Some(Focus::Series)
+                && self.series.tab_at(mouse.column, mouse.row).is_some();
+            if !on_series_tab
+                && let Some(splitter) = self
+                    .split_regions
+                    .iter()
+                    .find(|s| s.handle.contains(position))
+                    .cloned()
             {
                 tracing::debug!(
                     ?splitter,
@@ -1698,7 +1720,11 @@ impl Ui {
                         self.chat.mouse_down(mouse.column, mouse.row);
                     }
                     Focus::Subtitles => {}
-                    Focus::Series => self.series.click(mouse.column, mouse.row),
+                    Focus::Series => {
+                        if self.series.click(mouse.column, mouse.row) {
+                            self.refresh_series();
+                        }
+                    }
                     Focus::Users => self.users.click(mouse.column, mouse.row),
                     Focus::Playlist => self.playlist.mouse_down(mouse.column, mouse.row),
                 }
@@ -2376,6 +2402,11 @@ impl Ui {
         after: Option<PlaylistEntryId>,
     ) -> Vec<UserAction> {
         self.pop_modal();
+        // When opened through the Series Picker modal, close the picker beneath
+        // the Episode Browser as well so focus returns straight to the playlist.
+        if matches!(self.modals.last(), Some(Modal::SeriesPicker(_))) {
+            self.pop_modal();
+        }
         self.sync_focus_attr();
         let cursor = SeriesCursor {
             season: series,
@@ -2818,52 +2849,61 @@ impl Ui {
                     count: next,
                 }))
             }
+            Msg::AddSeriesAfter(after) => {
+                self.open_series_picker(after);
+                None
+            }
+            Msg::SeriesPickerChosen { key, after } => {
+                self.open_episode_browser_with(
+                    key,
+                    EpisodeBrowseFor::AddSeries { after },
+                    None,
+                    None,
+                );
+                None
+            }
             Msg::AddAfter(after) => {
-                if let Some(entry_id) = after {
-                    let (series, focus_hash) = match entry_id {
-                        PlaylistEntryId::Series(sid) => {
-                            let season = Self::series_entry_season(&self.snapshot.view, sid);
-                            let hash = self
-                                .snapshot
-                                .view
-                                .series_cursor_of(sid)
-                                .and_then(|c| c.selected_file)
-                                .or_else(|| self.resolve_series_head(sid));
-                            (season, hash)
-                        }
-                        PlaylistEntryId::File(hash) => {
-                            let season = self
-                                .snapshot
-                                .view
-                                .anidb_metadata
-                                .get(&hash)
-                                .and_then(|m| m.as_ref())
-                                .and_then(|m| m.series_id);
-                            (season, Some(hash))
-                        }
-                    };
-                    if let Some(series) = series
-                        && let Some(key) = self
-                            .franchise_cache
-                            .get(&self.snapshot.view)
-                            .iter()
-                            .find(|franchise| {
-                                franchise.members.contains(&series) && !franchise.files.is_empty()
-                            })
-                            .map(|franchise| franchise.key.clone())
-                    {
-                        self.open_episode_browser_with(
-                            key,
-                            EpisodeBrowseFor::Add { after },
-                            Some(series),
-                            focus_hash,
-                        );
-                        return None;
+                match after {
+                    // On a Series entry, `a` always opens the Series Picker
+                    // modal — never offers to add a file.
+                    Some(PlaylistEntryId::Series(_)) => {
+                        self.open_series_picker(after);
+                        None
                     }
+                    // On an AniDB-linked standalone File entry with browsable
+                    // episodes, open the Episode Browser pre-focused on it;
+                    // otherwise fall back to the File Browser.
+                    Some(PlaylistEntryId::File(hash)) => {
+                        let series = self
+                            .snapshot
+                            .view
+                            .anidb_metadata
+                            .get(&hash)
+                            .and_then(|m| m.as_ref())
+                            .and_then(|m| m.series_id);
+                        if let Some(series) = series
+                            && let Some(key) = self
+                                .franchise_cache
+                                .get(&self.snapshot.view)
+                                .iter()
+                                .find(|franchise| {
+                                    franchise.members.contains(&series)
+                                        && !franchise.files.is_empty()
+                                })
+                                .map(|franchise| franchise.key.clone())
+                        {
+                            self.open_episode_browser_with(
+                                key,
+                                EpisodeBrowseFor::Add { after },
+                                Some(series),
+                                Some(hash),
+                            );
+                            return None;
+                        }
+                        Some(UserAction::Browse(BrowseRequest::Add { after }))
+                    }
+                    None => Some(UserAction::Browse(BrowseRequest::Add { after: None })),
                 }
-                // Fall back to the file/directory browser when the anchor has
-                // no cataloged AniDB series (unlinked files or `[Add New]`).
-                Some(UserAction::Browse(BrowseRequest::Add { after }))
             }
             Msg::OpenNyaa(after) => {
                 if !self.settings.torrent_enabled {
@@ -3357,6 +3397,16 @@ impl Ui {
         vec![UserAction::Summon(absent)]
     }
 
+    fn open_series_picker(&mut self, after: Option<PlaylistEntryId>) {
+        let franchises = self.franchise_cache.get(&self.snapshot.view).to_vec();
+        self.push_modal(Modal::SeriesPicker(SeriesPickerModal::new(
+            franchises,
+            self.series.sort(),
+            after,
+        )));
+        self.sync_focus_attr();
+    }
+
     fn open_episode_browser(&mut self, key: FranchiseKey) {
         self.open_episode_browser_with(key, EpisodeBrowseFor::Add { after: None }, None, None);
     }
@@ -3621,6 +3671,7 @@ impl Ui {
                 Modal::LocalCopyOffer(modal) => modal.render_layout(frame, frame.area(), renderer),
                 Modal::Files(modal) => modal.render_layout(frame, frame.area(), renderer),
                 Modal::Episodes(modal) => modal.render_layout(frame, frame.area(), renderer),
+                Modal::SeriesPicker(modal) => modal.render_layout(frame, frame.area(), renderer),
                 Modal::Settings(modal) => modal.render_layout(frame, frame.area(), renderer),
                 Modal::ListEdit(modal) => modal.render_layout(frame, frame.area(), renderer),
                 Modal::Changelog(modal) => modal.render_layout(frame, frame.area(), renderer),
@@ -8082,13 +8133,21 @@ mod tests {
             })]
         );
 
-        // On [Add New]: `a` opens the FileBrowser with `after: None`.
+        // On [Add File]: `a` opens the FileBrowser with `after: None`.
         ui.handle(key(Key::Down));
         let actions = ui.handle(key(Key::Char('a')));
         assert_eq!(
             actions,
             vec![UserAction::Browse(BrowseRequest::Add { after: None })]
         );
+
+        // On [Add Series]: `a` opens the SeriesPicker modal (never FileBrowser).
+        ui.handle(key(Key::Down));
+        let actions = ui.handle(key(Key::Char('a')));
+        assert!(actions.is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::SeriesPicker(_))));
+        ui.handle(key(Key::Esc));
+        assert!(ui.modals.is_empty());
     }
 
     #[test]
@@ -8115,14 +8174,21 @@ mod tests {
         );
 
         let mut ui = playlist_focused_ui(state.view());
-        // Open EpisodeBrowser via `a` on the existing S1 series entry, go back to
-        // season list, open S2, and press Enter on S2 ep1 -> retargets existing
-        // entry `sid` and bumps count 0->1 instead of creating a duplicate entry.
+        // `a` on the existing S1 series entry opens SeriesPickerModal; pressing
+        // Enter opens Frieren's EpisodeBrowser (season list in AddSeries mode),
+        // Down selects S2, Enter opens S2 episodes, Enter on S2 ep1 retargets
+        // existing entry `sid`, bumps count 0->1, and closes both modals.
         ui.handle(key(Key::Char('a')));
-        ui.handle(key(Key::Backspace));
-        ui.handle(key(Key::Down));
-        ui.handle(key(Key::Enter));
+        assert!(matches!(ui.modals.last(), Some(Modal::SeriesPicker(_))));
+        ui.handle(key(Key::Enter)); // Frieren -> EpisodeBrowser (season list)
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+        ui.handle(key(Key::Down)); // S2
+        ui.handle(key(Key::Enter)); // S2 episode list
+        // `f` (Add file) must be declined in AddSeries mode!
+        assert!(ui.handle(key(Key::Char('f'))).is_empty());
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
         let actions = ui.handle(key(Key::Enter));
+        assert!(ui.modals.is_empty(), "SeriesChosen pops both modals");
         assert_eq!(
             mutations(&actions),
             vec![
@@ -8138,6 +8204,117 @@ mod tests {
                 &Mutation::SetSeriesCount { id: sid, count: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn series_picker_anchors_after_series_returns_on_esc_and_refreshes_live() {
+        let (mut state, h1, _h2, _h3) = franchise_series_state();
+        // Add a second AniDB-linked franchise (Akira) to the catalog.
+        let akira_hash = Ed2kHash([50; 16]);
+        state.set_file_catalog(
+            A,
+            SharedTimestamp(5),
+            akira_hash,
+            dessplay_core::types::FileCatalogEntry {
+                filename: "Akira - 01.mkv".into(),
+                size_bytes: 2000,
+                duration_millis: None,
+            },
+        );
+        state.set_anidb_metadata(
+            A,
+            SharedTimestamp(6),
+            akira_hash,
+            Some(dessplay_core::types::AniDbMetadata {
+                series_id: Some(AniDbSeriesId(500)),
+                series_name: "Akira".into(),
+                episode_number: Some("1".into()),
+                source: dessplay_core::types::MetadataSource::AniDb,
+            }),
+        );
+        let sid = SeriesPlaylistId(55);
+        let mut t = 10u64;
+        state.add_series_after(
+            A,
+            || {
+                t += 1;
+                SharedTimestamp(t)
+            },
+            None,
+            sid,
+            me(),
+            SeriesCursor {
+                season: AniDbSeriesId(100),
+                episode: Some(EpisodeKey::regular(1)),
+                selected_file: Some(h1),
+                reference_filename: Some("Frieren - 01.mkv".into()),
+            },
+            1,
+        );
+
+        let mut ui = playlist_focused_ui(state.view());
+        // `a` on Series entry `sid` opens SeriesPickerModal anchored after `sid`.
+        ui.handle(key(Key::Char('a')));
+        assert!(matches!(ui.modals.last(), Some(Modal::SeriesPicker(_))));
+
+        // Live refresh while open: a newly cataloged third franchise (Lain) appears.
+        let lain_hash = Ed2kHash([60; 16]);
+        state.set_file_catalog(
+            A,
+            SharedTimestamp(20),
+            lain_hash,
+            dessplay_core::types::FileCatalogEntry {
+                filename: "Lain - 01.mkv".into(),
+                size_bytes: 1500,
+                duration_millis: None,
+            },
+        );
+        state.set_anidb_metadata(
+            A,
+            SharedTimestamp(21),
+            lain_hash,
+            Some(dessplay_core::types::AniDbMetadata {
+                series_id: Some(AniDbSeriesId(600)),
+                series_name: "Serial Experiments Lain".into(),
+                episode_number: Some("1".into()),
+                source: dessplay_core::types::MetadataSource::AniDb,
+            }),
+        );
+        ui.apply_snapshot(UiSnapshot {
+            view: std::sync::Arc::new(state.view()),
+            ..Default::default()
+        });
+
+        // Filter for "lain", enter EpisodeBrowser, then Esc back to SeriesPicker
+        // (preserving filter), then re-enter and select episode -> anchored after `sid`!
+        for ch in ['l', 'a', 'i', 'n'] {
+            ui.handle(key(Key::Char(ch)));
+        }
+        ui.handle(key(Key::Enter));
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+        // Esc pops only EpisodeBrowser, returning to SeriesPickerModal.
+        ui.handle(key(Key::Esc));
+        assert!(matches!(ui.modals.last(), Some(Modal::SeriesPicker(_))));
+        // Re-open Lain (still filtered and selected) and add it.
+        ui.handle(key(Key::Enter));
+        assert!(matches!(ui.modals.last(), Some(Modal::Episodes(_))));
+        let actions = ui.handle(key(Key::Enter));
+        assert!(ui.modals.is_empty());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::Mutate(Mutation::AddSeriesAfter {
+                anchor,
+                cursor,
+                count,
+                ..
+            }) => {
+                assert_eq!(*anchor, Some(PlaylistEntryId::Series(sid)));
+                assert_eq!(cursor.season, AniDbSeriesId(600));
+                assert_eq!(cursor.selected_file, Some(lain_hash));
+                assert_eq!(*count, 1);
+            }
+            other => panic!("expected AddSeriesAfter, got {other:?}"),
+        }
     }
 
     #[test]

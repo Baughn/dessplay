@@ -1604,6 +1604,25 @@ pub fn franchise_rows(
     franchise_rows_from(&franchise::franchises(view), sort, recency, filter)
 }
 
+/// AniDB-linked franchises with at least one known file — the eligible rows
+/// for adding a `Series` playlist entry — sorted and fuzzy-filtered with the
+/// shared All-Series [`franchise_rows_from`] logic.
+pub fn series_picker_rows_from(
+    franchises: &[franchise::Franchise],
+    sort: SeriesSort,
+    filter: &str,
+) -> Vec<FranchiseRow> {
+    let eligible: Vec<franchise::Franchise> = franchises
+        .iter()
+        .filter(|franchise| {
+            matches!(franchise.key, franchise::FranchiseKey::Series(_))
+                && !franchise.files.is_empty()
+        })
+        .cloned()
+        .collect();
+    franchise_rows_from(&eligible, sort, None, filter)
+}
+
 /// A human-readable label for a file in the episode browser. In order of
 /// preference:
 /// 1. the playlist entry's filename (the real on-disk name);

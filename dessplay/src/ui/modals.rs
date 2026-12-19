@@ -1814,6 +1814,13 @@ pub enum EpisodeBrowseFor {
         /// Playlist anchor entry (`None` = append at the end).
         after: Option<PlaylistEntryId>,
     },
+    /// Add a series entry only (`Enter`); never offers to add a standalone
+    /// file (`f` is unavailable). Used from `[Add Series]` and `a` on a
+    /// `Series` playlist entry.
+    AddSeries {
+        /// Playlist anchor entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
+    },
     /// Retarget an existing playlist series entry (`Enter`).
     Retarget {
         /// The existing playlist series entry to retarget.
@@ -1973,6 +1980,7 @@ impl EpisodeBrowser {
         }
         match self.purpose {
             EpisodeBrowseFor::Add { .. } => &EPISODES_ADD_KEYMAP,
+            EpisodeBrowseFor::AddSeries { .. } => &EPISODES_ADD_SERIES_KEYMAP,
             EpisodeBrowseFor::Retarget { .. } => &EPISODES_RETARGET_KEYMAP,
         }
     }
@@ -2014,6 +2022,18 @@ impl EpisodeBrowser {
                         } else {
                             Some(Msg::EpisodeChosen { hash, after })
                         }
+                    }
+                    EpisodeBrowseFor::AddSeries { after } => {
+                        let (Some(series), Some(episode)) = (season.series_id, row.episode_key())
+                        else {
+                            return Some(Msg::None);
+                        };
+                        Some(Msg::SeriesChosen {
+                            series,
+                            episode,
+                            hash,
+                            after,
+                        })
                     }
                     EpisodeBrowseFor::Retarget { entry_id } => {
                         let Some(series) = season.series_id else {
@@ -2332,6 +2352,30 @@ static EPISODES_ADD_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
     },
 ]);
 
+/// Episode-browser bindings on the episode list in `AddSeries` mode (no `f`).
+static EPISODES_ADD_SERIES_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
+    Binding {
+        pattern: KeyPattern::Plain(Key::Enter),
+        bar: Some(("Enter", "Add series")),
+        action: EpisodeBrowser::act_enter,
+    },
+    Binding {
+        pattern: KeyPattern::Char('w'),
+        bar: Some(("w", "Watched")),
+        action: EpisodeBrowser::act_toggle_watched,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Backspace),
+        bar: Some(("Bksp", "Back")),
+        action: EpisodeBrowser::act_back,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::Esc),
+        bar: Some(("Esc", "Close")),
+        action: EpisodeBrowser::act_close,
+    },
+]);
+
 /// Episode-browser bindings on the episode list in `Retarget` mode.
 static EPISODES_RETARGET_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
     Binding {
@@ -2355,6 +2399,203 @@ static EPISODES_RETARGET_KEYMAP: Keymap<EpisodeBrowser, Msg> = Keymap(&[
         action: EpisodeBrowser::act_close,
     },
 ]);
+
+// ---- Series Picker -----------------------------------------------------
+
+/// Searchable modal for picking an AniDB-linked franchise to add as a
+/// playlist `Series` entry. Reuses the All-Series browser's franchise row
+/// builder ([`props::series_picker_rows_from`]), presentation
+/// ([`super::components::franchise_row_presentation`]), and `"series-row"`
+/// template inside the shared `"search-dialog"` layout.
+pub struct SeriesPickerModal {
+    franchises: Vec<dessplay_core::franchise::Franchise>,
+    rows: Vec<props::FranchiseRow>,
+    sort: props::SeriesSort,
+    after: Option<PlaylistEntryId>,
+    editor: super::widgets::TextField,
+    cursor: ListCursor,
+}
+
+impl SeriesPickerModal {
+    /// Open on the current franchise list, seeded with the All-Series sort.
+    pub fn new(
+        franchises: Vec<dessplay_core::franchise::Franchise>,
+        sort: props::SeriesSort,
+        after: Option<PlaylistEntryId>,
+    ) -> Self {
+        let rows = props::series_picker_rows_from(&franchises, sort, "");
+        let mut cursor = ListCursor::default();
+        cursor.clamp(rows.len());
+        Self {
+            franchises,
+            rows,
+            sort,
+            after,
+            editor: super::widgets::TextField::new("Search series…"),
+            cursor,
+        }
+    }
+
+    /// Current sort order (`Title` or `Year`).
+    pub fn sort(&self) -> props::SeriesSort {
+        self.sort
+    }
+
+    /// Current filtered rows (tests observe filtering/refresh through this).
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[props::FranchiseRow] {
+        &self.rows
+    }
+
+    /// Refresh the franchise catalog in place on snapshot updates, keeping the
+    /// filter text, sort order, and selected franchise identity intact.
+    pub(crate) fn refresh(&mut self, franchises: &[dessplay_core::franchise::Franchise]) {
+        self.franchises = franchises.to_vec();
+        self.rebuild(true);
+    }
+
+    fn rebuild(&mut self, preserve_selection: bool) {
+        let selected_key = preserve_selection
+            .then(|| {
+                self.rows
+                    .get(self.cursor.visible_index()?)
+                    .map(|row| row.key.clone())
+            })
+            .flatten();
+        let query = self.editor.text();
+        self.rows = props::series_picker_rows_from(&self.franchises, self.sort, &query);
+        self.cursor.set_hidden(&[]);
+        if let Some(index) =
+            selected_key.and_then(|key| self.rows.iter().position(|row| row.key == key))
+        {
+            self.cursor.set(index);
+        } else {
+            self.cursor.reset();
+            self.cursor.clamp(self.rows.len());
+        }
+    }
+
+    /// Keys for the keybinding bar.
+    pub fn keybindings(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("type", "Search"),
+            ("↑↓", "Select"),
+            ("Tab", "Sort"),
+            ("Enter", "Open"),
+            ("Esc", "Close"),
+        ]
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        if let Ok(bundle) = super::layout::LayoutBundle::builtin() {
+            self.render_layout(frame, area, &mut super::layout::Renderer::new(bundle));
+        }
+    }
+
+    pub(crate) fn render_layout(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        renderer: &mut super::layout::Renderer,
+    ) {
+        use super::layout::Presentation;
+        let title = match self.sort {
+            props::SeriesSort::Title => "Add Series",
+            props::SeriesSort::Year => "Add Series (by year)",
+        };
+        let message = if self.rows.is_empty() {
+            if self.editor.text().trim().is_empty() {
+                "No series in library yet"
+            } else {
+                "No matches"
+            }
+        } else {
+            ""
+        };
+        let data = Presentation::default()
+            .text("title", title)
+            .text("message", message)
+            .boolean("editing", true)
+            .boolean("has-message", !message.is_empty())
+            .boolean("has-results", !self.rows.is_empty());
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(super::components::franchise_row_presentation)
+            .collect();
+        let Ok(scene) = renderer.arrange("series-picker", area, &data) else {
+            return;
+        };
+        let mut body_visible = false;
+        scene.paint_with_slots(frame, |name, frame, area, style| match name {
+            "editor" => self.editor.render_content_styled(
+                frame,
+                area,
+                true,
+                false,
+                style,
+                renderer.color_depth(),
+            ),
+            "body" => {
+                body_visible = true;
+                let _ = renderer.paint_cursor_collection(
+                    frame,
+                    area,
+                    "series-row",
+                    &rows,
+                    &mut self.cursor,
+                    rows.len(),
+                    style,
+                );
+            }
+            _ => {}
+        });
+        if !body_visible {
+            self.cursor.hide_all(rows.len());
+        }
+    }
+}
+
+passive_modal!(SeriesPickerModal);
+
+impl AppComponent<Msg, NoUserEvent> for SeriesPickerModal {
+    fn on(&mut self, ev: &Event<NoUserEvent>) -> Option<Msg> {
+        match plain(ev) {
+            Some(Key::Esc) => return Some(Msg::CloseModal),
+            Some(Key::Enter) => {
+                let Some(index) = self.cursor.visible_index() else {
+                    return Some(Msg::None);
+                };
+                let Some(row) = self.rows.get(index) else {
+                    return Some(Msg::None);
+                };
+                return Some(Msg::SeriesPickerChosen {
+                    key: row.key.clone(),
+                    after: self.after,
+                });
+            }
+            Some(Key::Tab) => {
+                self.sort = match self.sort {
+                    props::SeriesSort::Title => props::SeriesSort::Year,
+                    props::SeriesSort::Year => props::SeriesSort::Title,
+                };
+                self.rebuild(true);
+                return Some(Msg::None);
+            }
+            Some(key @ (Key::Up | Key::Down | Key::PageUp | Key::PageDown)) => {
+                self.cursor.nav(key, self.rows.len());
+                return Some(Msg::None);
+            }
+            _ => {}
+        }
+        let before = self.editor.text();
+        self.editor.edit(ev);
+        if before != self.editor.text() {
+            self.rebuild(false);
+        }
+        Some(Msg::None)
+    }
+}
 
 // ---- Confirmation ------------------------------------------------------
 
@@ -5524,5 +5765,166 @@ mod tests {
         );
         assert_eq!(browser.open, None);
         assert_eq!(browser.cursor.index(), 1);
+    }
+
+    #[test]
+    fn episode_browser_add_series_never_offers_or_dispatches_add_file() {
+        let anchor = PlaylistEntryId::Series(SeriesPlaylistId(3));
+        let numbered = EpisodeRow::Single {
+            episode: Some("Episode 01".into()),
+            copy: props::EpisodeCopy {
+                hash: hash(1),
+                filename: "Frieren - 01.mkv".into(),
+                watched: false,
+                holders: Vec::new(),
+                episode_key: Some(dessplay_core::types::EpisodeKey::regular(1)),
+            },
+        };
+        let unnumbered = single(hash(2), "bonus.mkv");
+        let s1 = season("Frieren", vec![numbered, unnumbered]).with_series_id(AniDbSeriesId(100));
+        let mut browser = EpisodeBrowser::with_focus(
+            "Frieren".into(),
+            vec![s1],
+            EpisodeBrowseFor::AddSeries {
+                after: Some(anchor),
+            },
+            None,
+            None,
+        );
+        // Keybar advertises Enter Add series, never f Add file.
+        assert!(
+            browser
+                .keybindings()
+                .iter()
+                .any(|(k, l)| *k == "Enter" && *l == "Add series")
+        );
+        assert!(!browser.keybindings().iter().any(|(k, _)| *k == "f"));
+        assert_eq!(browser.on(&char_key('f')), None);
+        // Enter on numbered episode emits SeriesChosen with anchor.
+        assert_eq!(
+            browser.on(&enter()),
+            Some(Msg::SeriesChosen {
+                series: AniDbSeriesId(100),
+                episode: dessplay_core::types::EpisodeKey::regular(1),
+                hash: hash(1),
+                after: Some(anchor),
+            })
+        );
+        // Enter on unnumbered file never falls back to EpisodeChosen.
+        browser.on(&key(Key::Down, KeyModifiers::NONE));
+        assert_eq!(browser.on(&enter()), Some(Msg::None));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn series_picker_filters_sorts_refreshes_and_excludes_unlinked_or_empty() {
+        use dessplay_core::franchise::{Franchise, FranchiseKey};
+        let make = |key: FranchiseKey, title: &str, year: Option<u16>, files: Vec<Ed2kHash>| {
+            let series = match &key {
+                FranchiseKey::Series(id) => vec![*id],
+                FranchiseKey::Name(_) => Vec::new(),
+            };
+            let members = series.iter().copied().collect();
+            Franchise {
+                key,
+                title: title.into(),
+                series,
+                members,
+                year,
+                files,
+            }
+        };
+        let frieren = make(
+            FranchiseKey::Series(AniDbSeriesId(100)),
+            "Frieren",
+            Some(2023),
+            vec![hash(1)],
+        );
+        let akira = make(
+            FranchiseKey::Series(AniDbSeriesId(50)),
+            "Akira",
+            Some(1988),
+            vec![hash(2)],
+        );
+        let empty_anidb = make(
+            FranchiseKey::Series(AniDbSeriesId(200)),
+            "Empty Show",
+            Some(2020),
+            Vec::new(),
+        );
+        let unlinked = make(
+            FranchiseKey::Name("Random Fansub".into()),
+            "Random Fansub",
+            None,
+            vec![hash(3)],
+        );
+
+        let anchor = PlaylistEntryId::Series(SeriesPlaylistId(9));
+        let mut modal = SeriesPickerModal::new(
+            vec![frieren.clone(), akira.clone(), empty_anidb, unlinked],
+            props::SeriesSort::Title,
+            Some(anchor),
+        );
+        // Only AniDB-linked franchises with files appear, sorted by title.
+        let titles: Vec<&str> = modal.rows().iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["Akira", "Frieren"]);
+
+        // Select Frieren, toggle sort to Year (Akira 1988 < Frieren 2023), selection follows.
+        modal.on(&key(Key::Down, KeyModifiers::NONE));
+        assert_eq!(
+            modal.on(&key(Key::Tab, KeyModifiers::NONE)),
+            Some(Msg::None)
+        );
+        assert_eq!(modal.sort(), props::SeriesSort::Year);
+        assert_eq!(
+            modal.on(&enter()),
+            Some(Msg::SeriesPickerChosen {
+                key: FranchiseKey::Series(AniDbSeriesId(100)),
+                after: Some(anchor),
+            })
+        );
+
+        // Typing filters live with fuzzy matching; Esc closes.
+        modal.on(&char_key('f'));
+        modal.on(&char_key('r'));
+        let filtered: Vec<&str> = modal.rows().iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(filtered, vec!["Frieren"]);
+
+        // Live refresh adds newly cataloged shows while keeping filter & selection.
+        let fruits = make(
+            FranchiseKey::Series(AniDbSeriesId(300)),
+            "Fruits Basket",
+            Some(2019),
+            vec![hash(4)],
+        );
+        modal.refresh(&[frieren, akira, fruits]);
+        let refreshed: Vec<&str> = modal.rows().iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(refreshed, vec!["Frieren", "Fruits Basket"]);
+        assert_eq!(
+            modal.on(&enter()),
+            Some(Msg::SeriesPickerChosen {
+                key: FranchiseKey::Series(AniDbSeriesId(100)),
+                after: Some(anchor),
+            })
+        );
+
+        // Rendering works cleanly with no matches too.
+        modal.on(&char_key('z'));
+        modal.on(&char_key('z'));
+        assert!(modal.rows().is_empty());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let buffer = terminal
+            .draw(|frame| modal.render(frame, frame.area()))
+            .unwrap()
+            .buffer
+            .clone();
+        let screen: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Add Series"), "{screen}");
+        assert!(screen.contains("No matches"), "{screen}");
+
+        assert_eq!(
+            modal.on(&key(Key::Esc, KeyModifiers::NONE)),
+            Some(Msg::CloseModal)
+        );
     }
 }

@@ -9,6 +9,18 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-19
+
+- Added: The Series pane now shows all three mode tabs (`The List`, `Recent`,
+  `All`) on its top line at all times, with the inactive modes greyed out. Click
+  any tab to switch directly to that mode (or keep using `m` to cycle).
+- Changed: The bottom of the playlist now has separate `[Add File]` and
+  `[Add Series]` rows instead of `[Add New]`. Pressing `a` on a Series entry
+  (or activating `[Add Series]`) now opens a searchable Series Picker modal to
+  add a series without offering to add a standalone file; `a` on an AniDB-linked
+  file still opens the Episode Browser and on an unlinked file opens the File
+  Browser.
+
 ## 2026-12-18
 
 - Added: Series entries in the playlist. Adding a show from the Episode Browser

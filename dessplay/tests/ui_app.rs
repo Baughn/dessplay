@@ -3800,3 +3800,246 @@ fn scrolled_image_crops_at_the_top_edge() {
     let line3: String = (1..30).map(|x| scrolled[(x, 3u16)].symbol()).collect();
     assert!(line3.contains("filler 0"), "got {line3:?}");
 }
+
+#[test]
+fn series_pane_tabs_click_switches_mode_and_focuses_pane() {
+    use dessplay_core::types::{AniDbMetadata, AniDbSeriesId, FileCatalogEntry, MetadataSource};
+    use tuirealm::ratatui::style::Color;
+
+    let mut state = CrdtState::new();
+    let h1 = hash(1);
+    state.set_file_catalog(
+        A,
+        ts(1),
+        h1,
+        FileCatalogEntry {
+            filename: "Frieren - 01.mkv".into(),
+            size_bytes: 1000,
+            duration_millis: None,
+        },
+    );
+    state.set_anidb_metadata(
+        A,
+        ts(2),
+        h1,
+        Some(AniDbMetadata {
+            series_id: Some(AniDbSeriesId(100)),
+            series_name: "Frieren".into(),
+            episode_number: Some("1".into()),
+            source: MetadataSource::AniDb,
+        }),
+    );
+
+    let mut ui = Ui::with_setup(UserId::new("kim"), Settings::default(), Vec::new(), false);
+    ui.apply_snapshot(UiSnapshot {
+        view: state.view().into(),
+        ..Default::default()
+    });
+
+    // Starts focused on Chat, with Series pane showing all 3 tabs on row 0.
+    let buf = render_buffer(&mut ui, 100, 30);
+    let top: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+    let list_x = top.split("The List").next().unwrap().chars().count() as u16;
+    let recent_x = top.split("Recent").next().unwrap().chars().count() as u16;
+    let all_x = top.split("All").next().unwrap().chars().count() as u16;
+    assert_ne!(buf[(list_x, 0)].fg, Color::DarkGray);
+    assert_eq!(buf[(recent_x, 0)].fg, Color::DarkGray);
+    assert_eq!(buf[(all_x, 0)].fg, Color::DarkGray);
+
+    // Clicking "All" focuses the Series pane, switches to All mode, and renders Frieren.
+    ui.handle(click(all_x, 0));
+    let buf = render_buffer(&mut ui, 100, 30);
+    let screen = buffer_to_string(&buf);
+    assert!(
+        screen.contains("Frieren"),
+        "All mode shows Frieren:\n{screen}"
+    );
+    assert_eq!(buf[(list_x, 0)].fg, Color::DarkGray);
+    assert_eq!(buf[(recent_x, 0)].fg, Color::DarkGray);
+    assert_ne!(buf[(all_x, 0)].fg, Color::DarkGray);
+    let keybar: String = (0..100).map(|x| buf[(x, 29)].symbol()).collect();
+    assert!(
+        keybar.contains("Sort"),
+        "All mode keybar shows Sort: {keybar}"
+    );
+
+    // Clicking "Recent" switches to Recent mode (no watched shows yet -> Frieren hidden).
+    ui.handle(click(recent_x, 0));
+    let buf = render_buffer(&mut ui, 100, 30);
+    assert_eq!(buf[(list_x, 0)].fg, Color::DarkGray);
+    assert_ne!(buf[(recent_x, 0)].fg, Color::DarkGray);
+    assert_eq!(buf[(all_x, 0)].fg, Color::DarkGray);
+
+    // Clicking "The List" switches back to The List mode (keybar shows Edit / Link).
+    ui.handle(click(list_x, 0));
+    let buf = render_buffer(&mut ui, 100, 30);
+    assert_ne!(buf[(list_x, 0)].fg, Color::DarkGray);
+    let keybar: String = (0..100).map(|x| buf[(x, 29)].symbol()).collect();
+    assert!(
+        keybar.contains("Edit"),
+        "The List keybar shows Edit: {keybar}"
+    );
+}
+
+#[test]
+fn playlist_context_a_and_bottom_add_rows_integration() {
+    use dessplay_core::types::{
+        AniDbMetadata, AniDbSeriesId, EpisodeKey, FileCatalogEntry, MetadataSource, SeriesCursor,
+        SeriesPlaylistId,
+    };
+
+    let mut state = CrdtState::new();
+    let h1 = hash(1);
+    let h2 = hash(2);
+    let unlinked = hash(99);
+    for (i, (h, name, series_id, series_name, ep)) in [
+        (
+            h1,
+            "Frieren - 01.mkv",
+            Some(AniDbSeriesId(100)),
+            "Frieren",
+            "1",
+        ),
+        (h2, "Akira - 01.mkv", Some(AniDbSeriesId(200)), "Akira", "1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.set_file_catalog(
+            A,
+            ts(1 + i as u64),
+            h,
+            FileCatalogEntry {
+                filename: name.into(),
+                size_bytes: 1000,
+                duration_millis: None,
+            },
+        );
+        state.set_anidb_metadata(
+            A,
+            ts(10 + i as u64),
+            h,
+            Some(AniDbMetadata {
+                series_id,
+                series_name: series_name.into(),
+                episode_number: Some(ep.into()),
+                source: MetadataSource::AniDb,
+            }),
+        );
+    }
+    let sid = SeriesPlaylistId(12);
+    let mut t = 20u64;
+    state.add_series_after(
+        A,
+        || {
+            t += 1;
+            ts(t)
+        },
+        None,
+        sid,
+        UserId::new("kim"),
+        SeriesCursor {
+            season: AniDbSeriesId(100),
+            episode: Some(EpisodeKey::regular(1)),
+            selected_file: Some(h1),
+            reference_filename: Some("Frieren - 01.mkv".into()),
+        },
+        1,
+    );
+    state.push_playlist_entry(
+        A,
+        ts(30),
+        NewPlaylistEntry {
+            hash: h2,
+            added_by: UserId::new("kim"),
+            filename: "Akira - 01.mkv".into(),
+            size_bytes: 1000,
+            duration_millis: None,
+        },
+    );
+    state.push_playlist_entry(
+        A,
+        ts(31),
+        NewPlaylistEntry {
+            hash: unlinked,
+            added_by: UserId::new("kim"),
+            filename: "misc.mkv".into(),
+            size_bytes: 500,
+            duration_millis: None,
+        },
+    );
+
+    let mut ui = Ui::with_setup(UserId::new("kim"), Settings::default(), Vec::new(), false);
+    ui.apply_snapshot(UiSnapshot {
+        view: state.view().into(),
+        ..Default::default()
+    });
+    // Focus Playlist (Chat -> Series -> Users -> Playlist).
+    for _ in 0..3 {
+        ui.handle(key(Key::Tab));
+    }
+    let screen = render(&mut ui, 100, 30);
+    assert!(screen.contains("[Add File]"), "{screen}");
+    assert!(screen.contains("[Add Series]"), "{screen}");
+
+    // 1. On Series entry: `a` opens SeriesPickerModal (never FileBrowser), and
+    //    selecting Akira opens EpisodeBrowser in AddSeries mode without `Add file`.
+    let actions = ui.handle(key(Key::Char('a')));
+    assert!(actions.is_empty());
+    let picker_screen = render(&mut ui, 100, 30);
+    assert!(picker_screen.contains("Add Series"), "{picker_screen}");
+    assert!(picker_screen.contains("Akira"), "{picker_screen}");
+    ui.handle(key(Key::Enter)); // Akira is first alphabetically
+    let ep_screen = render(&mut ui, 100, 30);
+    assert!(ep_screen.contains("Akira - 01.mkv"), "{ep_screen}");
+    assert!(
+        !ep_screen.contains("Add file"),
+        "AddSeries EpisodeBrowser must never offer Add file:\n{ep_screen}"
+    );
+    // Esc back to SeriesPicker, then Esc back to Playlist.
+    ui.handle(key(Key::Esc));
+    assert!(render(&mut ui, 100, 30).contains("Add Series"));
+    ui.handle(key(Key::Esc));
+
+    // 2. On AniDB-linked standalone File entry (Akira): `a` opens EpisodeBrowser
+    //    directly WITH `f Add file` still available.
+    ui.handle(key(Key::Down));
+    let actions = ui.handle(key(Key::Char('a')));
+    assert!(actions.is_empty());
+    let ep_screen = render(&mut ui, 100, 30);
+    assert!(ep_screen.contains("Add file"), "{ep_screen}");
+    ui.handle(key(Key::Esc));
+
+    // 3. On unlinked File entry: `a` requests FileBrowser anchored after it.
+    ui.handle(key(Key::Down));
+    assert_eq!(
+        ui.handle(key(Key::Char('a'))),
+        vec![UserAction::Browse(BrowseRequest::Add {
+            after: Some(PlaylistEntryId::File(unlinked)),
+        })]
+    );
+
+    // 4. On [Add File]: Enter requests FileBrowser (`after: None`).
+    ui.handle(key(Key::Down));
+    assert_eq!(
+        ui.handle(key(Key::Enter)),
+        vec![UserAction::Browse(BrowseRequest::Add { after: None })]
+    );
+
+    // 5. On [Add Series]: Enter opens SeriesPickerModal (`after: None`) and adding
+    //    appends after the tail entry (`unlinked`).
+    ui.handle(key(Key::Down));
+    assert!(ui.handle(key(Key::Enter)).is_empty());
+    assert!(render(&mut ui, 100, 30).contains("Add Series"));
+    ui.handle(key(Key::Enter)); // Akira
+    let actions = ui.handle(key(Key::Enter)); // Akira ep1 -> AddSeriesAfter(tail)
+    assert!(!ui.modal_open());
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        UserAction::Mutate(Mutation::AddSeriesAfter { anchor, cursor, .. }) => {
+            assert_eq!(*anchor, Some(PlaylistEntryId::File(unlinked)));
+            assert_eq!(cursor.season, AniDbSeriesId(200));
+        }
+        other => panic!("expected AddSeriesAfter, got {other:?}"),
+    }
+}

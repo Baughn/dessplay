@@ -2895,7 +2895,15 @@ enum FollowAdd {
     Tracking(dessplay_core::types::PlaylistEntryId),
 }
 
-/// Shared playlist; trailing `[Add New]` row.
+/// What the playlist cursor currently points at: a real entry, `[Add File]`, or
+/// `[Add Series]`.
+enum PlaylistCursorTarget<'a> {
+    Row(&'a crate::ui::props::PlaylistRow),
+    AddFile,
+    AddSeries,
+}
+
+/// Shared playlist; trailing `[Add File]` and `[Add Series]` rows.
 #[derive(Default)]
 pub struct PlaylistPane {
     props: PlaylistProps,
@@ -2953,11 +2961,26 @@ impl PlaylistPane {
         self.follow_add = Some(FollowAdd::Pending(id));
     }
 
-    /// Replace props, clamping the selection (rows + the Add New row) and
-    /// advancing the cursor onto any followed local add.
+    fn total_rows(&self) -> usize {
+        self.props.rows.len() + 2
+    }
+
+    fn cursor_target(&self) -> PlaylistCursorTarget<'_> {
+        let idx = self.cursor.index();
+        if let Some(row) = self.props.rows.get(idx) {
+            PlaylistCursorTarget::Row(row)
+        } else if idx == self.props.rows.len() {
+            PlaylistCursorTarget::AddFile
+        } else {
+            PlaylistCursorTarget::AddSeries
+        }
+    }
+
+    /// Replace props, clamping the selection (rows + `[Add File]` + `[Add Series]`)
+    /// and advancing the cursor onto any followed local add.
     pub fn set_props(&mut self, props: PlaylistProps) {
         self.props = props;
-        self.cursor.clamp(self.props.rows.len() + 1);
+        self.cursor.clamp(self.total_rows());
         match self.follow_add {
             Some(FollowAdd::Pending(id)) => {
                 if let Some(index) = self.props.rows.iter().position(|row| row.id == id) {
@@ -2993,15 +3016,18 @@ impl PlaylistPane {
     }
 
     /// Enter: play the selected entry, open the episode picker on an
-    /// already-playing series entry, or add on the `[Add New]` row.
+    /// already-playing series entry, or activate `[Add File]` / `[Add Series]`.
     fn act_play(&mut self) -> Option<Msg> {
-        let Some(row) = self.selected_row() else {
-            return Some(Msg::AddAfter(None));
-        };
-        if row.is_now && row.series_entry_id().is_some() {
-            Some(Msg::PickSeriesEpisode(row.id))
-        } else {
-            Some(Msg::PlaySelected(row.id))
+        match self.cursor_target() {
+            PlaylistCursorTarget::Row(row) => {
+                if row.is_now && row.series_entry_id().is_some() {
+                    Some(Msg::PickSeriesEpisode(row.id))
+                } else {
+                    Some(Msg::PlaySelected(row.id))
+                }
+            }
+            PlaylistCursorTarget::AddFile => Some(Msg::AddAfter(None)),
+            PlaylistCursorTarget::AddSeries => Some(Msg::AddSeriesAfter(None)),
         }
     }
 
@@ -3026,7 +3052,17 @@ impl PlaylistPane {
     }
 
     fn act_add(&mut self) -> Option<Msg> {
-        Some(Msg::AddAfter(self.selected_id()))
+        match self.cursor_target() {
+            PlaylistCursorTarget::Row(row) => {
+                if row.series_entry_id().is_some() {
+                    Some(Msg::AddSeriesAfter(Some(row.id)))
+                } else {
+                    Some(Msg::AddAfter(Some(row.id)))
+                }
+            }
+            PlaylistCursorTarget::AddFile => Some(Msg::AddAfter(None)),
+            PlaylistCursorTarget::AddSeries => Some(Msg::AddSeriesAfter(None)),
+        }
     }
 
     fn act_nyaa(&mut self) -> Option<Msg> {
@@ -3077,10 +3113,10 @@ impl PlaylistPane {
     }
 
     /// A left press at (column, row): select the row under the pointer
-    /// (the trailing [Add New] row included) and, on an entry, arm a
-    /// reorder drag. Both hit-test the recorded last-render viewport —
-    /// which already embodies the centering policy (now-playing while
-    /// unfocused, the cursor while focused) — in the order it painted:
+    /// (the trailing `[Add File]` / `[Add Series]` rows included) and, on an
+    /// entry, arm a reorder drag. Both hit-test the recorded last-render
+    /// viewport — which already embodies the centering policy (now-playing
+    /// while unfocused, the cursor while focused) — in the order it painted:
     /// a drag whose release never arrived left its preview on screen.
     pub(crate) fn mouse_down(&mut self, column: u16, row: u16) {
         let mut painted: Vec<_> = self.props.rows.iter().map(|row| row.id).collect();
@@ -3095,7 +3131,8 @@ impl PlaylistPane {
         let index = painted
             .get(index)
             .and_then(|id| self.props.rows.iter().position(|row| row.id == *id))
-            .unwrap_or(index); // [Add New]
+            .unwrap_or(index)
+            .min(self.total_rows().saturating_sub(1));
         self.follow_add = None;
         self.cursor.set(index);
     }
@@ -3140,7 +3177,7 @@ impl PlaylistPane {
     pub(crate) fn scroll_wheel(&mut self, up: bool) {
         let key = if up { Key::Up } else { Key::Down };
         self.follow_add = None;
-        self.cursor.nav(key, self.props.rows.len() + 1);
+        self.cursor.nav(key, self.total_rows());
     }
 
     /// `A`: archive — every cache-only ("temporary") file on the selected
@@ -3282,9 +3319,16 @@ impl PlaylistPane {
             })
             .collect::<Vec<_>>();
         rows.push(PresentedRow {
-            key: "add".into(),
+            key: "add-file".into(),
             data: Presentation::default()
-                .text("title", "[Add New]")
+                .text("title", "[Add File]")
+                .style("title", theme::dim()),
+            gap_after: false,
+        });
+        rows.push(PresentedRow {
+            key: "add-series".into(),
+            data: Presentation::default()
+                .text("title", "[Add Series]")
                 .style("title", theme::dim()),
             gap_after: false,
         });
@@ -3308,7 +3352,7 @@ impl PlaylistPane {
             }
         });
         self.cursor
-            .reconcile_visible(self.props.rows.len() + 1, self.rendered.hidden());
+            .reconcile_visible(self.total_rows(), self.rendered.hidden());
     }
 }
 
@@ -3316,11 +3360,11 @@ passive_component!(PlaylistPane);
 
 impl AppComponent<Msg, NoUserEvent> for PlaylistPane {
     fn on(&mut self, ev: &Event<NoUserEvent>) -> Option<Msg> {
-        // Rows plus the trailing [Add New].
+        // Rows plus the trailing `[Add File]` and `[Add Series]`.
         if let Some(key) = plain(ev)
             && self
                 .cursor
-                .nav_visible(key, self.props.rows.len() + 1, self.rendered.hidden())
+                .nav_visible(key, self.total_rows(), self.rendered.hidden())
         {
             self.follow_add = None;
             return Some(Msg::None);
@@ -3431,6 +3475,24 @@ enum ListAnchor {
     Entry { heading: String, id: ListEntryId },
 }
 
+/// Shared `series-row` presentation for a franchise entry, reused by both
+/// [`SeriesPane`] (Recent / All modes) and the searchable Series Picker modal.
+pub(crate) fn franchise_row_presentation(row: &FranchiseRow) -> super::layout::PresentedRow {
+    use super::layout::{Presentation, PresentedRow};
+    PresentedRow {
+        key: format!("franchise/{:?}", row.key),
+        data: Presentation::default()
+            .boolean("franchise", true)
+            .text("title", &row.title)
+            .boolean("has-year", row.year.is_some())
+            .text(
+                "year",
+                row.year.map(|year| format!("({year})")).unwrap_or_default(),
+            ),
+        gap_after: false,
+    }
+}
+
 /// Series pane: Recent / All / The List.
 #[derive(Default)]
 pub struct SeriesPane {
@@ -3447,6 +3509,8 @@ pub struct SeriesPane {
     focused: bool,
     /// The viewport of the last render, for mouse hit-testing.
     rendered: super::layout::RenderedCollection,
+    /// Clickable top-line mode tab bounds from the last render.
+    tab_rects: Vec<(SeriesMode, Rect)>,
 }
 
 impl SeriesPane {
@@ -3723,13 +3787,33 @@ impl SeriesPane {
         }
     }
 
-    /// A left-click at (column, row): select the row under the pointer
-    /// (headings included — Enter toggles them, same as keyboard
-    /// selection), per the recorded last-render viewport.
-    pub(crate) fn click(&mut self, column: u16, row: u16) {
+    /// Which mode tab (if any) lies under `(column, row)` in the last render.
+    pub(crate) fn tab_at(&self, column: u16, row: u16) -> Option<SeriesMode> {
+        let pos = tuirealm::ratatui::layout::Position::new(column, row);
+        self.tab_rects
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|(mode, _)| *mode)
+    }
+
+    /// A left-click at (column, row): switch mode when clicking a top-line tab,
+    /// otherwise select the row under the pointer (headings included — Enter
+    /// toggles them, same as keyboard selection), per the recorded last-render
+    /// viewport. Returns `true` when the active [`SeriesMode`] changed so the
+    /// dispatcher refreshes the pane's rows.
+    pub(crate) fn click(&mut self, column: u16, row: u16) -> bool {
+        if let Some(mode) = self.tab_at(column, row) {
+            if mode != self.mode {
+                self.mode = mode;
+                self.cursor.reset();
+                return true;
+            }
+            return false;
+        }
         if let Some(index) = self.rendered.hit(column, row) {
             self.cursor.set(index);
         }
+        false
     }
 
     /// A mouse-wheel tick over the pane: move the selection like Up/Down.
@@ -3749,13 +3833,44 @@ impl SeriesPane {
         area: Rect,
         renderer: &mut super::layout::Renderer,
     ) {
-        use super::layout::{Presentation, PresentedRow};
+        use super::layout::{Presentation, PresentedItem, PresentedRow};
+        const TABS: &[(&str, SeriesMode, &str)] = &[
+            ("list", SeriesMode::TheList, "The List"),
+            ("recent", SeriesMode::Recent, "Recent"),
+            ("all", SeriesMode::All, "All"),
+        ];
         let base = match self.mode {
             SeriesMode::Recent => "Recent Series",
             SeriesMode::All => "All Series",
             SeriesMode::TheList => "The List",
         };
-        let mut data = Presentation::default().text("title", base);
+        let tab_items: Vec<PresentedItem> = TABS
+            .iter()
+            .enumerate()
+            .map(|(idx, &(key, mode, label))| {
+                let active = self.mode == mode;
+                PresentedItem {
+                    key: key.into(),
+                    data: Presentation::default()
+                        .boolean("separated", idx > 0)
+                        .text("separator", "·")
+                        .style("separator", theme::dim())
+                        .text("label", label)
+                        .style(
+                            "label",
+                            if active {
+                                Style::default()
+                            } else {
+                                theme::dim()
+                            },
+                        )
+                        .selected(active),
+                }
+            })
+            .collect();
+        let mut data = Presentation::default()
+            .text("title", base)
+            .list("tabs", tab_items);
         if self.focused {
             data = data.state("series-frame", "focus");
         }
@@ -3763,18 +3878,7 @@ impl SeriesPane {
             SeriesMode::Recent | SeriesMode::All => self
                 .franchises
                 .iter()
-                .map(|row| PresentedRow {
-                    key: format!("franchise/{:?}", row.key),
-                    data: Presentation::default()
-                        .boolean("franchise", true)
-                        .text("title", &row.title)
-                        .boolean("has-year", row.year.is_some())
-                        .text(
-                            "year",
-                            row.year.map(|year| format!("({year})")).unwrap_or_default(),
-                        ),
-                    gap_after: false,
-                })
+                .map(franchise_row_presentation)
                 .collect(),
             SeriesMode::TheList => self
                 .nav_rows()
@@ -3853,6 +3957,28 @@ impl SeriesPane {
             return;
         };
         renderer.record_controller("series", &scene);
+        self.tab_rects = scene
+            .items
+            .iter()
+            .filter(|item| item.binding == "tabs")
+            .filter_map(|item| {
+                let mode = TABS
+                    .iter()
+                    .find(|(key, _, _)| *key == item.key)
+                    .map(|(_, mode, _)| *mode)?;
+                // Prefer the label's exact text region so clicking a separator
+                // between tabs does not accidentally select the next tab.
+                let rect = scene
+                    .text_regions
+                    .iter()
+                    .find(|region| {
+                        region.binding == "label" && region.node.starts_with(&item.instance)
+                    })
+                    .map(|region| region.bounds.intersection(region.clip))
+                    .unwrap_or_else(|| item.bounds.intersection(item.clip));
+                (!rect.is_empty()).then_some((mode, rect))
+            })
+            .collect();
         self.rendered = scene.collection("rows", &rows);
         scene.paint_with_slots(frame, |name, frame, area, style| {
             if name == "body" {
@@ -4761,6 +4887,103 @@ mod series_pane_tests {
             .unwrap();
         assert_eq!(pane.act_list_edit(), Some(Msg::EditListEntry(expected)));
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn series_tabs_render_all_three_modes_with_active_highlighted_and_inactive_dim() {
+        use tuirealm::ratatui::style::Color;
+        let mut pane = SeriesPane {
+            focused: true,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        let draw_top = |pane: &mut SeriesPane, terminal: &mut Terminal<TestBackend>| {
+            let buf = terminal
+                .draw(|frame| pane.render(frame, frame.area()))
+                .unwrap()
+                .buffer
+                .clone();
+            let top: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
+            (buf, top)
+        };
+
+        for (mode, active_label, inactive_labels) in [
+            (SeriesMode::TheList, "The List", ["Recent", "All"]),
+            (SeriesMode::Recent, "Recent", ["The List", "All"]),
+            (SeriesMode::All, "All", ["The List", "Recent"]),
+        ] {
+            pane.mode = mode;
+            let (buf, top) = draw_top(&mut pane, &mut terminal);
+            assert!(
+                top.contains("The List") && top.contains("Recent") && top.contains("All"),
+                "top line must always show all three tabs: {top:?}"
+            );
+            let col_of = |needle: &str| top.split(needle).next().unwrap().chars().count() as u16;
+            let active_x = col_of(active_label);
+            assert_ne!(
+                buf[(active_x, 0)].fg,
+                Color::DarkGray,
+                "active tab {active_label:?} should not be dim"
+            );
+            for label in inactive_labels {
+                let x = col_of(label);
+                assert_eq!(
+                    buf[(x, 0)].fg,
+                    Color::DarkGray,
+                    "inactive tab {label:?} should be dim"
+                );
+            }
+        }
+
+        // Clicking each tab switches mode and resets cursor; clicking the
+        // separator between tabs hits nothing; clicking the active tab is a no-op.
+        pane.mode = SeriesMode::TheList;
+        let (_, top) = draw_top(&mut pane, &mut terminal);
+        let col_of = |needle: &str| top.split(needle).next().unwrap().chars().count() as u16;
+        let list_x = col_of("The List");
+        let sep_x = col_of("·");
+        let recent_x = col_of("Recent");
+        let all_x = col_of("All");
+
+        assert_eq!(pane.tab_at(sep_x, 0), None);
+        assert!(!pane.click(list_x, 0), "already on The List");
+        assert!(pane.click(recent_x, 0));
+        assert_eq!(pane.mode(), SeriesMode::Recent);
+        assert!(pane.click(all_x, 0));
+        assert_eq!(pane.mode(), SeriesMode::All);
+        assert!(pane.click(list_x, 0));
+        assert_eq!(pane.mode(), SeriesMode::TheList);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn custom_series_layout_without_tabs_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("templates")).unwrap();
+        std::fs::write(
+            dir.path().join("templates/series.xml"),
+            r#"<templates version="1"><template name="series"><scroll id="series-frame"><overlay id="series-caption" placement="before"><flow separator=""><text bind="title"/></flow></overlay><repeat id="series-items" bind="rows" virtual="true"><use template="series-row"/></repeat></scroll></template></templates>"#,
+        )
+        .unwrap();
+        let mut renderer = super::super::layout::Renderer::new(
+            super::super::layout::LayoutBundle::load(dir.path()).unwrap(),
+        );
+        let mut pane = SeriesPane {
+            focused: true,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        let buf = terminal
+            .draw(|frame| pane.render_layout(frame, frame.area(), &mut renderer))
+            .unwrap()
+            .buffer
+            .clone();
+        let top: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(top.contains("The List"), "{top:?}");
+        assert_eq!(pane.tab_at(2, 0), None);
+        assert_eq!(pane.on(&key(Key::Char('m'))), Some(Msg::CycleSeriesMode));
+        assert_eq!(pane.mode(), SeriesMode::Recent);
+    }
 }
 
 #[cfg(test)]
@@ -5453,6 +5676,83 @@ mod playlist_pane_tests {
             .clone();
         assert!(row_y(&buffer, "Frieren").is_some());
         assert!(row_y(&buffer, "ep.mkv").is_some());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn playlist_bottom_has_add_file_and_add_series_with_context_a_and_drag_bounds() {
+        let sid = SeriesPlaylistId(19);
+        let file_hash = Ed2kHash([3; 16]);
+        let s = series_row(sid, 1, Vec::new());
+        let f = row(file_hash);
+
+        let mut p = PlaylistPane {
+            focused: true,
+            ..Default::default()
+        };
+        p.set_props(PlaylistProps {
+            rows: vec![s, f],
+            now_index: None,
+        });
+
+        let buffer = render(&mut p, 10);
+        let y_file = row_y(&buffer, "[Add File]").expect("[Add File] row");
+        let y_series = row_y(&buffer, "[Add Series]").expect("[Add Series] row");
+        assert_eq!(y_series, y_file + 1);
+
+        let enter = Event::Keyboard(KeyEvent {
+            code: Key::Enter,
+            modifiers: KeyModifiers::NONE,
+        });
+        let down = Event::Keyboard(KeyEvent {
+            code: Key::Down,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        // Row 0 (Series): `a` emits AddSeriesAfter(Some(Series)), never AddAfter.
+        assert_eq!(
+            p.on(&typed_char('a')),
+            Some(Msg::AddSeriesAfter(Some(PlaylistEntryId::Series(sid))))
+        );
+        // Row 1 (File): `a` emits AddAfter(Some(File)).
+        p.on(&down);
+        assert_eq!(
+            p.on(&typed_char('a')),
+            Some(Msg::AddAfter(Some(PlaylistEntryId::File(file_hash))))
+        );
+        // Row 2 ([Add File]): Enter and `a` both open FileBrowser (after: None).
+        p.on(&down);
+        assert_eq!(p.on(&enter), Some(Msg::AddAfter(None)));
+        assert_eq!(p.on(&typed_char('a')), Some(Msg::AddAfter(None)));
+        // Row 3 ([Add Series]): Enter and `a` both open SeriesPicker (after: None).
+        p.on(&down);
+        assert_eq!(p.on(&enter), Some(Msg::AddSeriesAfter(None)));
+        assert_eq!(p.on(&typed_char('a')), Some(Msg::AddSeriesAfter(None)));
+        // Another Down clamps on [Add Series].
+        p.on(&down);
+        assert_eq!(p.on(&enter), Some(Msg::AddSeriesAfter(None)));
+
+        // Clicking [Add File] / [Add Series] selects them without arming a drag.
+        p.mouse_down(4, y_file);
+        assert!(!p.dragging());
+        assert_eq!(p.on(&enter), Some(Msg::AddAfter(None)));
+        p.mouse_down(4, y_series);
+        assert!(!p.dragging());
+        assert_eq!(p.on(&enter), Some(Msg::AddSeriesAfter(None)));
+
+        // Dragging row 0 down over [Add Series] clamps to row 1 (never drops
+        // onto or between the trailing action rows).
+        let y_row0 = row_y(&buffer, "Frieren").expect("series row");
+        p.mouse_down(4, y_row0);
+        assert!(p.dragging());
+        p.mouse_drag(y_series);
+        assert_eq!(
+            p.mouse_up(),
+            Some(Msg::MoveEntry {
+                id: PlaylistEntryId::Series(sid),
+                after: Some(PlaylistEntryId::File(file_hash)),
+            })
+        );
     }
 }
 
@@ -6852,7 +7152,8 @@ mod chat_layout_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("[Add New]"), "{text}");
+        assert!(text.contains("[Add File]"), "{text}");
+        assert!(text.contains("[Add Series]"), "{text}");
     }
 
     fn message(millis: u64, text: &str) -> ChatLine {

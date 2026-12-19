@@ -75,10 +75,24 @@ pub enum Msg {
         /// Signed step (`+1` or `-1`).
         delta: i8,
     },
-    /// Open the series browser (when the selected entry has a series in a
-    /// franchise with known files) or the file browser to add after this entry
-    /// (`None` = append from the `[Add New]` row).
+    /// Context-dependent add anchored after `after`:
+    /// - `Some(Series(_))` -> opens the Series Picker modal;
+    /// - `Some(File(_))` with a browsable AniDB franchise -> opens the Episode
+    ///   Browser pre-focused on that show/file;
+    /// - `Some(File(_))` (unlinked) or `None` (`[Add File]`) -> opens the File
+    ///   Browser.
     AddAfter(Option<PlaylistEntryId>),
+    /// Open the searchable Series Picker modal to add a Series entry after
+    /// `after` (`None` = append from `[Add Series]`).
+    AddSeriesAfter(Option<PlaylistEntryId>),
+    /// Series Picker modal: a franchise was chosen; open the Episode Browser
+    /// in series-only add mode anchored after `after`.
+    SeriesPickerChosen {
+        /// The chosen AniDB-linked franchise.
+        key: FranchiseKey,
+        /// Insert after this playlist entry (`None` = append at the end).
+        after: Option<PlaylistEntryId>,
+    },
     /// Open the Nyaa search/active-import modal, anchored after this row.
     OpenNyaa(Option<PlaylistEntryId>),
     /// Episode browser (`f`, or `Enter` on an unlinked/unnumbered file): add a
@@ -263,6 +277,8 @@ impl Msg {
             Msg::PickSeriesEpisode(_) => "PickSeriesEpisode",
             Msg::AdjustSeriesCount { .. } => "AdjustSeriesCount",
             Msg::AddAfter(_) => "AddAfter",
+            Msg::AddSeriesAfter(_) => "AddSeriesAfter",
+            Msg::SeriesPickerChosen { .. } => "SeriesPickerChosen",
             Msg::OpenNyaa(_) => "OpenNyaa",
             Msg::EpisodeChosen { .. } => "EpisodeChosen",
             Msg::SeriesChosen { .. } => "SeriesChosen",
@@ -305,7 +321,7 @@ impl Msg {
 /// library listing so the answer opens the right browser.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrowseRequest {
-    /// The playlist-add browser (`a`, or Enter on [Add New]).
+    /// The playlist-add browser (`a` on an unlinked file, or Enter/`a` on `[Add File]`).
     Add {
         /// Anchor entry; `None` = append at the end.
         after: Option<PlaylistEntryId>,
