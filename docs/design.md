@@ -1,6 +1,6 @@
 # DessPlay Design Document
 
-Last updated: 2026-12-18
+Last updated: 2026-12-21
 
 A synchronized video player for watch parties. Terminal-first, built for
 reliability over flaky connections. Server-coordinated, including relayed
@@ -407,8 +407,14 @@ ordinary text) is treated as ordinary text and lands in the chat input
 instead, exactly as if typed
 (why: [decisions](decisions.md#paste-to-add-anchoring-and-in-place-registration)).
 While a modal is open, a paste goes to its active text editor (e.g. the
-settings screen's token field) as if typed. Either way control
-characters are dropped. The chat display also strips control characters
+settings screen's token field) as if typed — except in the **File Browser**
+(both the Add File `a` dialog and the manual-map `M` dialog), where pasting
+(dragging) existing regular file paths selects them directly even when they
+live outside every media root (in the `M` dialog, a single file maps the
+entry and a multi-file paste is ignored rather than polluting the search
+filter; in `a`, one or more files add in order anchored at the dialog's
+playlist anchor; any non-file paste still goes to type-to-search). Either way
+control characters are dropped. The chat display also strips control characters
 from inbound synced and IRC-bridged lines
 (why: [decisions](decisions.md#control-characters-are-stripped-from-pastes-and-inbound-chat)).
 
@@ -448,9 +454,15 @@ When someone adds a file, everyone needs to find their local copy:
    - Select the red entry, press `M` to open browser
    - Browser opens to the directory most recently used for files from that
      series (the main loop supplies it from `series_map_dirs` when the
-     browser is requested; unknown series open at the media roots)
+     browser is requested; unknown or vanished directories open at the media
+     roots)
    - Files are sorted by edit distance to the target filename by default;
      `Tab` switches to newest-mtime-first
+   - Or **drag-and-drop (paste) a file** onto the Map dialog: a single
+     existing regular file path (in any of the terminal drag shapes accepted
+     by paste-to-add) maps the entry directly, even if the file lives
+     outside every media root. Multiple files dropped at once are ignored;
+     any non-file paste still goes to the browser's type-to-search filter
    - The chosen path is canonicalized at the boundary (as is a dragged-in
      path), so the durable mapping row never depends on the working
      directory. A mapping whose file has vanished falls back to normal

@@ -2978,15 +2978,15 @@ impl Ui {
                 self.sync_focus_attr();
                 None
             }
-            Msg::FileChosen { path, after } => {
+            Msg::FileChosen { paths, after } => {
                 self.pop_modal();
                 self.sync_focus_attr();
-                // `None` (from [Add New]) appends.
+                // `None` (from [Add File]) appends.
                 let after =
                     after.or_else(|| self.snapshot.view.playlist.last().map(|entry| entry.id));
                 self.playlist.arm_follow_add();
                 Some(UserAction::HashAndAdd {
-                    paths: vec![canonical_or_original(path)],
+                    paths: paths.into_iter().map(canonical_or_original).collect(),
                     after,
                 })
             }
@@ -3932,7 +3932,7 @@ impl Ui {
 /// missing file, an unclosed quote) is rejected so it lands in the chat input
 /// instead. Existence is the arbiter, so text that merely *looks* escaped or
 /// quoted still adds fine when the literal path exists.
-fn pasted_file_paths(text: &str) -> Option<Vec<PathBuf>> {
+pub(crate) fn pasted_file_paths(text: &str) -> Option<Vec<PathBuf>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;

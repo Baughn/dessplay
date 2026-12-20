@@ -9,6 +9,12 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-21
+
+- Added: You can now drag-and-drop a file onto the `M` (Map) dialog — or the
+  `a` (Add File) dialog — to pick it directly, even if the file lives outside
+  your media roots.
+
 ## 2026-12-19
 
 - Added: The Series pane now shows all three mode tabs (`The List`, `Recent`,

@@ -374,7 +374,7 @@ impl FileBrowser {
             purpose: BrowseFor::Map { file, target },
             after: None,
             roots,
-            cwd: start,
+            cwd: start.filter(|dir| dir.is_dir()),
             entries: Vec::new(),
             cursor: ListCursor::default(),
             library,
@@ -712,7 +712,7 @@ impl FileBrowser {
                 path: row.path.clone(),
             }),
             _ => Some(Msg::FileChosen {
-                path: row.path.clone(),
+                paths: vec![row.path.clone()],
                 after: self.after,
             }),
         }
@@ -847,6 +847,37 @@ passive_modal!(FileBrowser);
 
 impl AppComponent<Msg, NoUserEvent> for FileBrowser {
     fn on(&mut self, ev: &Event<NoUserEvent>) -> Option<Msg> {
+        // Drag-and-drop (bracketed paste) onto the Map or Add File browser:
+        // accept existing regular file paths even when they live outside
+        // every media root, falling through to type-to-search for ordinary
+        // text pastes.
+        if let Event::Paste(text) = ev {
+            match &self.purpose {
+                BrowseFor::Map { file, .. } => {
+                    if let Some(paths) = super::app::pasted_file_paths(text) {
+                        return match <[PathBuf; 1]>::try_from(paths) {
+                            Ok([path]) => Some(Msg::FileMapped { file: *file, path }),
+                            Err(paths) => {
+                                tracing::debug!(
+                                    count = paths.len(),
+                                    "map browser: ignoring multi-file paste"
+                                );
+                                Some(Msg::None)
+                            }
+                        };
+                    }
+                }
+                BrowseFor::File => {
+                    if let Some(paths) = super::app::pasted_file_paths(text) {
+                        return Some(Msg::FileChosen {
+                            paths,
+                            after: self.after,
+                        });
+                    }
+                }
+                BrowseFor::Directory => {}
+            }
+        }
         if let Some(key) = plain(ev)
             && self.cursor.nav(key, self.entries.len())
         {
@@ -4515,6 +4546,123 @@ mod tests {
         // Enter on the note row does nothing.
         browser.cursor.set(super::SEARCH_CAP);
         assert_eq!(browser.on(&enter()), Some(Msg::None));
+    }
+
+    #[test]
+    fn map_browser_accepts_dropped_file_outside_media_roots() {
+        let media = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir_with_space = outside.path().join("My Show");
+        std::fs::create_dir_all(&dir_with_space).unwrap();
+        let file = dir_with_space.join("ep 01.mkv");
+        std::fs::write(&file, b"video").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        let mut browser = FileBrowser::for_mapping(
+            vec![media.path().to_path_buf()],
+            hash(7),
+            "target.mkv".into(),
+            None,
+            BrowserLibrary::default(),
+        );
+        // Even with active filter text, dragging a single file maps it.
+        browser.on(&key(Key::Char('x'), KeyModifiers::NONE));
+        assert!(browser.searching());
+
+        let escaped = file.display().to_string().replace(' ', "\\ ");
+        assert_eq!(
+            browser.on(&Event::Paste(escaped)),
+            Some(Msg::FileMapped {
+                file: hash(7),
+                path: canonical,
+            })
+        );
+    }
+
+    #[test]
+    fn map_browser_ignores_multi_file_drop_without_polluting_search() {
+        let outside = tempfile::tempdir().unwrap();
+        let f1 = outside.path().join("ep1.mkv");
+        let f2 = outside.path().join("ep2.mkv");
+        std::fs::write(&f1, b"a").unwrap();
+        std::fs::write(&f2, b"b").unwrap();
+
+        let mut browser = FileBrowser::for_mapping(
+            vec![],
+            hash(7),
+            "target.mkv".into(),
+            None,
+            BrowserLibrary::default(),
+        );
+        let pasted = format!("{} {}", f1.display(), f2.display());
+        assert_eq!(browser.on(&Event::Paste(pasted)), Some(Msg::None));
+        assert!(
+            !browser.searching(),
+            "multi-file drop must not dump raw paths into the search filter"
+        );
+    }
+
+    #[test]
+    fn map_browser_non_file_paste_still_searches_library() {
+        let root = PathBuf::from("/anime");
+        let mut browser = FileBrowser::for_mapping(
+            vec![root.clone()],
+            hash(7),
+            "target.mkv".into(),
+            None,
+            library(&root),
+        );
+        assert_eq!(browser.on(&Event::Paste("haibane".into())), Some(Msg::None));
+        assert!(browser.searching());
+        assert!(
+            browser
+                .entries
+                .iter()
+                .any(|row| row.name.contains("Haibane Renmei"))
+        );
+    }
+
+    #[test]
+    fn map_browser_vanished_start_dir_falls_back_to_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("does-not-exist");
+        let browser = FileBrowser::for_mapping(
+            vec![root.path().to_path_buf()],
+            hash(7),
+            "target.mkv".into(),
+            Some(missing),
+            BrowserLibrary::default(),
+        );
+        assert_eq!(browser.cwd, None);
+        assert_eq!(browser.entries.len(), 1);
+        assert_eq!(browser.entries[0].path, root.path());
+    }
+
+    #[test]
+    fn add_browser_accepts_dropped_files_outside_media_roots() {
+        let media = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let f1 = outside.path().join("a.mkv");
+        let f2 = outside.path().join("b.mkv");
+        std::fs::write(&f1, b"a").unwrap();
+        std::fs::write(&f2, b"b").unwrap();
+        let c1 = std::fs::canonicalize(&f1).unwrap();
+        let c2 = std::fs::canonicalize(&f2).unwrap();
+
+        let anchor = Some(PlaylistEntryId::File(hash(3)));
+        let mut browser = FileBrowser::for_file(
+            vec![media.path().to_path_buf()],
+            anchor,
+            BrowserLibrary::default(),
+        );
+        let pasted = format!("'{}' '{}'", f1.display(), f2.display());
+        assert_eq!(
+            browser.on(&Event::Paste(pasted)),
+            Some(Msg::FileChosen {
+                paths: vec![c1, c2],
+                after: anchor,
+            })
+        );
     }
 
     #[test]

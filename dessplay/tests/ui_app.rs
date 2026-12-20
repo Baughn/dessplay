@@ -1996,6 +1996,122 @@ fn map_file_opens_browser_ranked_by_edit_distance_and_maps() {
 }
 
 #[test]
+fn map_dialog_accepts_drag_and_drop_outside_media_roots() {
+    let media_root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().join("Unsorted Show");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let dropped = outside_dir.join("ep 01.mkv");
+    std::fs::write(&dropped, b"video").unwrap();
+    let canonical = std::fs::canonicalize(&dropped).unwrap();
+
+    let mut state = CrdtState::new();
+    state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
+    state.set_anidb_metadata(
+        A,
+        ts(2),
+        hash(1),
+        Some(dessplay_core::types::AniDbMetadata {
+            source: dessplay_core::types::MetadataSource::AniDb,
+            series_name: "Frieren".into(),
+            series_id: Some(dessplay_core::types::AniDbSeriesId(42)),
+            episode_number: Some("1".into()),
+        }),
+    );
+
+    let mut ui = Ui::new(
+        UserId::new("kim"),
+        Settings {
+            username: Some("kim".into()),
+            password: Some("x".into()),
+            ..Settings::default()
+        },
+        vec![media_root.path().to_path_buf()],
+    );
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+    for _ in 0..3 {
+        ui.handle(key(Key::Tab)); // focus Playlist
+    }
+    let series = Some(dessplay::storage::SeriesKey::AniDb(
+        dessplay_core::types::AniDbSeriesId(42),
+    ));
+    let _ = ui.handle(shift('M'));
+    ui.open_file_browser(
+        BrowseRequest::Map {
+            file: hash(1),
+            target: "ep1.mkv".into(),
+            series: series.clone(),
+        },
+        vec![],
+        Default::default(),
+        None,
+    );
+    assert!(ui.modal_open());
+
+    // Drag-and-drop multiple files onto the Map dialog: ignored, modal stays open.
+    let extra = outside_dir.join("ep 02.mkv");
+    std::fs::write(&extra, b"video2").unwrap();
+    let multi = format!("'{}' '{}'", dropped.display(), extra.display());
+    assert!(ui.handle(paste(&multi)).is_empty());
+    assert!(ui.modal_open());
+
+    // Drag-and-drop a single out-of-root file (shell-escaped with spaces):
+    // closes the Map dialog and emits MapFile with canonical path + series key.
+    let escaped = dropped.display().to_string().replace(' ', "\\ ");
+    let actions = ui.handle(paste(&escaped));
+    assert_eq!(
+        actions,
+        vec![UserAction::MapFile {
+            file: hash(1),
+            path: canonical,
+            series,
+        }]
+    );
+    assert!(!ui.modal_open());
+}
+
+#[test]
+fn add_file_dialog_accepts_drag_and_drop_outside_media_roots() {
+    let media_root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let dropped = outside.path().join("bonus.mkv");
+    std::fs::write(&dropped, b"video").unwrap();
+    let canonical = std::fs::canonicalize(&dropped).unwrap();
+
+    let mut state = CrdtState::new();
+    state.push_playlist_entry(A, ts(1), entry(1, "ep1.mkv"));
+
+    let mut ui = Ui::new(
+        UserId::new("kim"),
+        Settings {
+            username: Some("kim".into()),
+            password: Some("x".into()),
+            ..Settings::default()
+        },
+        vec![media_root.path().to_path_buf()],
+    );
+    ui.apply_snapshot(snapshot(state.view(), vec![peer("kim")]));
+    let anchor = Some(PlaylistEntryId::File(hash(1)));
+    ui.open_file_browser(
+        BrowseRequest::Add { after: anchor },
+        vec![],
+        Default::default(),
+        None,
+    );
+    assert!(ui.modal_open());
+
+    let actions = ui.handle(paste(&format!("'{}'", dropped.display())));
+    assert_eq!(
+        actions,
+        vec![UserAction::HashAndAdd {
+            paths: vec![canonical],
+            after: anchor,
+        }]
+    );
+    assert!(!ui.modal_open());
+}
+
+#[test]
 fn users_pane_toggles_away() {
     let mut state = CrdtState::new();
     state.set_manual_override(

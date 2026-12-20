@@ -181,10 +181,12 @@ pub enum Msg {
     /// Confirm modal: yes — the dispatcher closes the modal and routes
     /// the wrapped message.
     Confirmed(Box<Msg>),
-    /// File browser: a file was chosen (to hash + add to playlist).
+    /// File browser: one or more files were chosen (Enter picks one;
+    /// dragging/pasting files onto the browser can pick several) to hash +
+    /// add to playlist.
     FileChosen {
-        /// The chosen file.
-        path: PathBuf,
+        /// The chosen file paths, in order.
+        paths: Vec<PathBuf>,
         /// Insert after this entry (`None` = append at the end).
         after: Option<PlaylistEntryId>,
     },
