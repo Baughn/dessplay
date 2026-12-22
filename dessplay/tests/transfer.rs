@@ -40,6 +40,15 @@ fn clock() -> dessplay::actors::network::Clock {
 }
 
 fn spawn_actor(name: &str, media_files: &[(&str, &[u8])]) -> Actor {
+    spawn_actor_with(name, media_files, clock(), DownloadConfig::default())
+}
+
+fn spawn_actor_with(
+    name: &str,
+    media_files: &[(&str, &[u8])],
+    clock: dessplay::actors::network::Clock,
+    download: DownloadConfig,
+) -> Actor {
     let media = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     for (filename, bytes) in media_files {
@@ -54,8 +63,8 @@ fn spawn_actor(name: &str, media_files: &[(&str, &[u8])]) -> Actor {
             retention: CacheRetention::default(),
             archive: dessplay::actors::file::ArchivePolicy::default(),
             cache_dir: cache.path().to_path_buf(),
-            clock: clock(),
-            download: DownloadConfig::default(),
+            clock,
+            download,
             upload_limit: None,
             scan_interval: None,
             scan_transfer_quiet: dessplay::actors::file::SCAN_TRANSFER_QUIET_DEFAULT,
@@ -503,7 +512,7 @@ async fn single_seed_transfer_completes_with_full_goodput() {
         .await
         .unwrap();
 
-    let mut actors = vec![seeder, leecher];
+    let mut actors = [seeder, leecher];
     let outcome = pump_until_complete(&mut actors, "leech", Duration::from_secs(30)).await;
 
     let path = outcome.completed_path.expect("leecher should complete");
@@ -768,7 +777,7 @@ async fn a_failed_stream_open_is_retried_and_the_transfer_completes() {
         .unwrap();
 
     // The first open fails (link down); the transfer must still finish.
-    let mut actors = vec![seeder, leecher];
+    let mut actors = [seeder, leecher];
     let outcome = pump_transfer(&mut actors, "leech", Duration::from_secs(30), 1).await;
     let path = outcome
         .completed_path
@@ -851,7 +860,7 @@ async fn a_stalled_downloader_does_not_starve_another() {
         .await
         .unwrap();
 
-    let mut actors = vec![seeder, leecher];
+    let mut actors = [seeder, leecher];
     let outcome = pump_until_complete(&mut actors, "leech", Duration::from_secs(30)).await;
     let path = outcome
         .completed_path
@@ -862,4 +871,700 @@ async fn a_stalled_downloader_does_not_starve_another() {
         "assembled file matches"
     );
     drop(far);
+}
+
+/// Regression (2026-12-22): when a slow/stalled source trips the snub
+/// timeout, the downloader must **close** its data stream instead of
+/// sending `PeerMessage::Cancel` on the still-open stream. Pre-fix,
+/// `serve_transfer` had already popped the full request window and
+/// written it into QUIC's 16 MiB send buffer (where `Cancel` is a
+/// no-op), `snub` removed the source without closing the stream, and
+/// the session's next snapshot re-added the source and re-requested the
+/// exact same chunks on the same still-open stream behind the buffered
+/// data — uploading the entire window twice per snub.
+#[tokio::test]
+async fn a_snubbed_stream_is_closed_and_does_not_re_request_behind_buffered_chunks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bytes = data(2 * ED2K_BLOCK_SIZE as usize + 50_000); // 3 blocks
+    let hash = ed2k_hash_bytes(&bytes);
+    let filename = "slow_snub.mkv";
+
+    let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clk: dessplay::actors::network::Clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::Relaxed))
+    };
+    let dl_cfg = DownloadConfig {
+        pipeline_depth: 8,
+        max_sources: 4,
+        snub_timeout_millis: 5_000,
+        urgent_age_millis: u64::MAX,
+        ..DownloadConfig::default()
+    };
+
+    let mut seeder = spawn_actor_with("seed", &[(filename, &bytes)], Arc::clone(&clk), dl_cfg);
+    let leecher = spawn_actor_with("leech", &[], Arc::clone(&clk), dl_cfg);
+    make_seeder_ready(&mut seeder, filename, hash.root).await;
+
+    let fetch =
+        || FileCommand::fetch_only(hash.root, hash.size_bytes, vec![PeerId::new("seed")], 0);
+    leecher.commands.send(fetch()).await.unwrap();
+
+    let mut actors = [seeder, leecher];
+    let senders: HashMap<String, mpsc::Sender<FileCommand>> = actors
+        .iter()
+        .map(|a| (a.name.clone(), a.commands.clone()))
+        .collect();
+
+    let streams_opened = Arc::new(AtomicUsize::new(0));
+    let first_stream_closed = Arc::new(AtomicBool::new(false));
+    let first_stream_buffered = Arc::new(AtomicU64::new(0));
+    let release_first_stream = Arc::new(tokio::sync::Notify::new());
+    let mut snub_triggered = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut completed_path = None;
+    let mut last_refresh = tokio::time::Instant::now();
+
+    while tokio::time::Instant::now() < deadline {
+        // Mirror the real session's periodic SetDownloads refresh (~100ms).
+        if last_refresh.elapsed() >= Duration::from_millis(100) {
+            last_refresh = tokio::time::Instant::now();
+            let _ = senders["leech"].send(fetch()).await;
+        }
+        // Once stream #1 has chunks buffered from the uploader (just like
+        // QUIC's 16 MiB send window), jump the clock past the snub timeout.
+        if !snub_triggered
+            && streams_opened.load(Ordering::Relaxed) == 1
+            && first_stream_buffered.load(Ordering::Relaxed) >= dessplay_core::net::CHUNK_SIZE
+        {
+            snub_triggered = true;
+            now.fetch_add(6_000, Ordering::Relaxed);
+            // Also mirror a snapshot refresh right after the snub tick.
+            let _ = senders["leech"].send(fetch()).await;
+        }
+        // After snub has fired and the actor had ticks to act, check
+        // whether stream #1 was closed; advance past backoff so stream #2
+        // opens and completes cleanly.
+        if snub_triggered && first_stream_closed.load(Ordering::Relaxed) {
+            now.fetch_add(2_000, Ordering::Relaxed);
+        }
+
+        let mut idle = true;
+        for actor in actors.iter_mut() {
+            let from = actor.name.clone();
+            let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(20), actor.outputs.recv()).await
+            else {
+                continue;
+            };
+            idle = false;
+            match event {
+                FileOutput::SendPeer { to, message } => {
+                    if let Some(target) = senders.get(&to.to_string()) {
+                        let _ = target
+                            .send(FileCommand::PeerMessage {
+                                from: PeerId::new(&from),
+                                message,
+                            })
+                            .await;
+                    }
+                }
+                FileOutput::OpenTransfer { to, file } => {
+                    let Some(target) = senders.get(&to.to_string()) else {
+                        continue;
+                    };
+                    let idx = streams_opened.fetch_add(1, Ordering::Relaxed);
+                    if idx == 0 {
+                        // Stream #1: hold uploader->downloader bytes in a
+                        // large buffer until released, and observe whether
+                        // the downloader closes the stream on snub.
+                        let (down_local, down_far) = bistream_pair();
+                        let (up_local, up_far) = {
+                            let (a, b) = tokio::io::duplex(4 * 1024 * 1024);
+                            let (ar, aw) = tokio::io::split(a);
+                            let (br, bw) = tokio::io::split(b);
+                            (
+                                dessplay_core::net::BiStream {
+                                    send: Box::new(aw),
+                                    recv: Box::new(ar),
+                                },
+                                dessplay_core::net::BiStream {
+                                    send: Box::new(bw),
+                                    recv: Box::new(br),
+                                },
+                            )
+                        };
+                        let dessplay_core::net::BiStream {
+                            send: mut up_send,
+                            recv: mut up_recv,
+                        } = up_far;
+                        let dessplay_core::net::BiStream {
+                            send: mut down_send,
+                            recv: mut down_recv,
+                        } = down_far;
+                        let closed = Arc::clone(&first_stream_closed);
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut down_recv, &mut up_send).await;
+                            closed.store(true, Ordering::Relaxed);
+                        });
+                        let buffered = Arc::clone(&first_stream_buffered);
+                        let release = Arc::clone(&release_first_stream);
+                        let closed_data = Arc::clone(&first_stream_closed);
+                        tokio::spawn(async move {
+                            let mut held = Vec::new();
+                            let mut buf = [0u8; 16 * 1024];
+                            // Drain into our in-flight buffer while holding
+                            // delivery, mimicking bytes queued in QUIC.
+                            loop {
+                                tokio::select! {
+                                    n = up_recv.read(&mut buf) => match n {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            held.extend_from_slice(&buf[..n]);
+                                            buffered.fetch_add(n as u64, Ordering::Relaxed);
+                                        }
+                                    },
+                                    _ = release.notified() => {
+                                        let _ = down_send.write_all(&held).await;
+                                        let _ = tokio::io::copy(&mut up_recv, &mut down_send).await;
+                                        break;
+                                    }
+                                }
+                                if closed_data.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                            }
+                        });
+                        let _ = senders[&from]
+                            .send(FileCommand::TransferStream {
+                                peer: to.clone(),
+                                file,
+                                outbound: true,
+                                stream: down_local,
+                            })
+                            .await;
+                        let _ = target
+                            .send(FileCommand::TransferStream {
+                                peer: PeerId::new(&from),
+                                file,
+                                outbound: false,
+                                stream: up_local,
+                            })
+                            .await;
+                    } else {
+                        let counter = Arc::new(AtomicU64::new(0));
+                        let (down, up) = pumped_stream_pair(counter);
+                        let _ = senders[&from]
+                            .send(FileCommand::TransferStream {
+                                peer: to.clone(),
+                                file,
+                                outbound: true,
+                                stream: down,
+                            })
+                            .await;
+                        let _ = target
+                            .send(FileCommand::TransferStream {
+                                peer: PeerId::new(&from),
+                                file,
+                                outbound: false,
+                                stream: up,
+                            })
+                            .await;
+                    }
+                }
+                FileOutput::DownloadComplete { path, .. } if from == "leech" => {
+                    completed_path = Some(path);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if completed_path.is_some() {
+            break;
+        }
+        if idle {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    release_first_stream.notify_waiters();
+    assert!(
+        first_stream_closed.load(Ordering::Relaxed),
+        "snub must close the stalled data stream rather than keeping it open behind buffered chunks"
+    );
+    assert!(
+        streams_opened.load(Ordering::Relaxed) >= 2,
+        "after closing the snubbed stream, recovery must open a fresh stream"
+    );
+    let path = completed_path.expect("transfer must complete on the replacement stream");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// Regression (2026-12-22 Deca-Dence 4x upload incident): when one slow
+/// interactive peer (`dagger`) holds the sole copy and a colocated seeder
+/// (`tsugumi`) plus two interactive peers (`nero`, `baughn`) all need it,
+/// `tsugumi` serves verified ed2k blocks incrementally while still
+/// downloading, and `nero`/`baughn` prefer `tsugumi` over `dagger`.
+/// Result: `dagger` uploads ~1x the file size instead of 3x, and all
+/// three downloaders finish byte-for-byte intact.
+#[tokio::test]
+async fn seeder_relayed_fanout_limits_origin_upload_to_one_copy() {
+    use dessplay::download::DownloadSource;
+    use dessplay_core::types::FileAvailability;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 3 ed2k blocks (~19.5 MB, 77 chunks) so multiple blocks verify and
+    // push incremental FileAvailability updates while tsugumi downloads.
+    let bytes = data(2 * ED2K_BLOCK_SIZE as usize + 50_000);
+    let hash = ed2k_hash_bytes(&bytes);
+    let filename = "deca_dence_01.mkv";
+
+    let mut dagger = spawn_actor("dagger", &[(filename, &bytes)]);
+    let tsugumi = spawn_actor("tsugumi", &[]);
+    let nero = spawn_actor("nero", &[]);
+    let baughn = spawn_actor("baughn", &[]);
+    make_seeder_ready(&mut dagger, filename, hash.root).await;
+
+    // Tsugumi downloads from dagger; nero and baughn start with dagger as
+    // fallback and switch to preferring tsugumi the instant tsugumi
+    // announces Downloading (at 0% on BlockHashes::Have).
+    tsugumi
+        .commands
+        .send(FileCommand::fetch_only_sources(
+            hash.root,
+            hash.size_bytes,
+            vec![DownloadSource::ready(PeerId::new("dagger"))],
+            0,
+        ))
+        .await
+        .unwrap();
+    // Start nero & baughn with tsugumi already known as preferred_partial
+    // alongside dagger as fallback (the steady-state fanout topology).
+    let interactive_sources = |tsugumi_ready: bool| {
+        vec![
+            if tsugumi_ready {
+                DownloadSource::preferred_ready(PeerId::new("tsugumi"))
+            } else {
+                DownloadSource::preferred_partial(PeerId::new("tsugumi"))
+            },
+            DownloadSource::ready(PeerId::new("dagger")),
+        ]
+    };
+    for name in [&nero, &baughn] {
+        name.commands
+            .send(FileCommand::fetch_only_sources(
+                hash.root,
+                hash.size_bytes,
+                interactive_sources(false),
+                0,
+            ))
+            .await
+            .unwrap();
+    }
+
+    let mut actors = [dagger, tsugumi, nero, baughn];
+    let senders: HashMap<String, mpsc::Sender<FileCommand>> = actors
+        .iter()
+        .map(|a| (a.name.clone(), a.commands.clone()))
+        .collect();
+
+    let mut bytes_from: HashMap<String, Arc<AtomicU64>> = HashMap::new();
+    for name in ["dagger", "tsugumi", "nero", "baughn"] {
+        bytes_from.insert(name.to_string(), Arc::new(AtomicU64::new(0)));
+    }
+    let mut completed: HashMap<String, PathBuf> = HashMap::new();
+    let mut tsugumi_served_while_downloading = false;
+    let mut tsugumi_announced_zero_pct = false;
+    let mut tsugumi_complete = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline && completed.len() < 3 {
+        let mut idle = true;
+        for actor in actors.iter_mut() {
+            let from = actor.name.clone();
+            let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(10), actor.outputs.recv()).await
+            else {
+                continue;
+            };
+            idle = false;
+            match event {
+                FileOutput::SendPeer { to, message } => {
+                    if from == "tsugumi"
+                        && !tsugumi_complete
+                        && matches!(*message, PeerMessage::FileAvailability { .. })
+                    {
+                        tsugumi_served_while_downloading = true;
+                    }
+                    if let Some(target) = senders.get(&to.to_string()) {
+                        let _ = target
+                            .send(FileCommand::PeerMessage {
+                                from: PeerId::new(&from),
+                                message,
+                            })
+                            .await;
+                    }
+                }
+                FileOutput::OpenTransfer { to, file } => {
+                    let uploader = to.to_string();
+                    if uploader == "tsugumi" && !tsugumi_complete {
+                        tsugumi_served_while_downloading = true;
+                    }
+                    let Some(target) = senders.get(&uploader) else {
+                        continue;
+                    };
+                    let counter = Arc::clone(&bytes_from[&uploader]);
+                    let (down, up) = pumped_stream_pair(counter);
+                    let _ = senders[&from]
+                        .send(FileCommand::TransferStream {
+                            peer: to.clone(),
+                            file,
+                            outbound: true,
+                            stream: down,
+                        })
+                        .await;
+                    let _ = target
+                        .send(FileCommand::TransferStream {
+                            peer: PeerId::new(&from),
+                            file,
+                            outbound: false,
+                            stream: up,
+                        })
+                        .await;
+                }
+                FileOutput::Availability { availability, .. } if from == "tsugumi" => {
+                    if matches!(
+                        availability,
+                        FileAvailability::Downloading { progress_bps: 0 }
+                    ) {
+                        tsugumi_announced_zero_pct = true;
+                    }
+                    if availability == FileAvailability::Ready {
+                        for peer in ["nero", "baughn"] {
+                            let _ = senders[peer]
+                                .send(FileCommand::fetch_only_sources(
+                                    hash.root,
+                                    hash.size_bytes,
+                                    interactive_sources(true),
+                                    0,
+                                ))
+                                .await;
+                        }
+                    }
+                }
+                FileOutput::DownloadComplete { path, .. } => {
+                    if from == "tsugumi" {
+                        tsugumi_complete = true;
+                    }
+                    completed.insert(from, path);
+                }
+                _ => {}
+            }
+        }
+        if idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    for who in ["tsugumi", "nero", "baughn"] {
+        let path = completed
+            .get(who)
+            .unwrap_or_else(|| panic!("{who} did not complete"));
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            bytes,
+            "{who}'s assembled file must match byte-for-byte"
+        );
+    }
+    assert!(
+        tsugumi_announced_zero_pct,
+        "seeder must emit initial 0% Downloading on BlockHashes::Have so peers discover it immediately"
+    );
+    assert!(
+        tsugumi_served_while_downloading,
+        "seeder must serve partial availability / chunks before reaching DownloadComplete"
+    );
+
+    let dagger_up = bytes_from["dagger"].load(Ordering::Relaxed);
+    let tsugumi_up = bytes_from["tsugumi"].load(Ordering::Relaxed);
+    let file_len = bytes.len() as u64;
+    // Dagger must upload ~1x the file (only to tsugumi), never ~3x.
+    assert!(
+        dagger_up <= (file_len as f64 * 1.05) as u64,
+        "dagger uploaded {dagger_up} bytes for a {file_len}-byte file ({:.2}x); expected ~1.0x",
+        dagger_up as f64 / file_len as f64
+    );
+    // Tsugumi must carry the fanout (~2x: once to nero, once to baughn).
+    assert!(
+        tsugumi_up >= file_len * 2,
+        "tsugumi uploaded only {tsugumi_up} bytes; expected >= 2x ({}) for nero + baughn",
+        file_len * 2
+    );
+}
+
+/// If the partial-serving seeder crashes mid-download after serving part
+/// of the file, interactive peers fall back cleanly to the origin peer
+/// and finish with exact bytes.
+#[tokio::test]
+async fn seeder_crash_mid_download_falls_back_to_origin_peer() {
+    use dessplay::download::DownloadSource;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let bytes = data(2 * ED2K_BLOCK_SIZE as usize + 50_000);
+    let hash = ed2k_hash_bytes(&bytes);
+    let filename = "seeder_crash.mkv";
+
+    let mut dagger = spawn_actor("dagger", &[(filename, &bytes)]);
+    let tsugumi = spawn_actor("tsugumi", &[]);
+    let nero = spawn_actor("nero", &[]);
+    make_seeder_ready(&mut dagger, filename, hash.root).await;
+
+    tsugumi
+        .commands
+        .send(FileCommand::fetch_only_sources(
+            hash.root,
+            hash.size_bytes,
+            vec![DownloadSource::ready(PeerId::new("dagger"))],
+            0,
+        ))
+        .await
+        .unwrap();
+    nero.commands
+        .send(FileCommand::fetch_only_sources(
+            hash.root,
+            hash.size_bytes,
+            vec![
+                DownloadSource::preferred_partial(PeerId::new("tsugumi")),
+                DownloadSource::ready(PeerId::new("dagger")),
+            ],
+            0,
+        ))
+        .await
+        .unwrap();
+
+    let mut actors = vec![dagger, tsugumi, nero];
+    let mut senders: HashMap<String, mpsc::Sender<FileCommand>> = actors
+        .iter()
+        .map(|a| (a.name.clone(), a.commands.clone()))
+        .collect();
+
+    let tsugumi_up = Arc::new(AtomicU64::new(0));
+    let dagger_up = Arc::new(AtomicU64::new(0));
+    let mut crashed = false;
+    let mut nero_path = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline && nero_path.is_none() {
+        // Crash tsugumi once it has served at least one chunk to nero.
+        if !crashed && tsugumi_up.load(Ordering::Relaxed) >= dessplay_core::net::CHUNK_SIZE {
+            crashed = true;
+            senders.remove("tsugumi");
+            actors.retain(|a| a.name != "tsugumi");
+            let _ = senders["nero"]
+                .send(FileCommand::fetch_only_sources(
+                    hash.root,
+                    hash.size_bytes,
+                    vec![DownloadSource::ready(PeerId::new("dagger"))],
+                    0,
+                ))
+                .await;
+        }
+        let mut idle = true;
+        for actor in actors.iter_mut() {
+            let from = actor.name.clone();
+            let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(10), actor.outputs.recv()).await
+            else {
+                continue;
+            };
+            idle = false;
+            match event {
+                FileOutput::SendPeer { to, message } => {
+                    if let Some(target) = senders.get(&to.to_string()) {
+                        let _ = target
+                            .send(FileCommand::PeerMessage {
+                                from: PeerId::new(&from),
+                                message,
+                            })
+                            .await;
+                    }
+                }
+                FileOutput::OpenTransfer { to, file } => {
+                    let uploader = to.to_string();
+                    let Some(target) = senders.get(&uploader) else {
+                        let _ = senders[&from]
+                            .send(FileCommand::TransferStreamFailed { peer: to, file })
+                            .await;
+                        continue;
+                    };
+                    let counter = if uploader == "tsugumi" {
+                        Arc::clone(&tsugumi_up)
+                    } else {
+                        Arc::clone(&dagger_up)
+                    };
+                    let (down, up) = pumped_stream_pair(counter);
+                    let _ = senders[&from]
+                        .send(FileCommand::TransferStream {
+                            peer: to.clone(),
+                            file,
+                            outbound: true,
+                            stream: down,
+                        })
+                        .await;
+                    let _ = target
+                        .send(FileCommand::TransferStream {
+                            peer: PeerId::new(&from),
+                            file,
+                            outbound: false,
+                            stream: up,
+                        })
+                        .await;
+                }
+                FileOutput::DownloadComplete { path, .. } if from == "nero" => {
+                    nero_path = Some(path);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    assert!(crashed, "tsugumi must have served chunks before crashing");
+    let path = nero_path.expect("nero must recover via dagger after tsugumi crashes");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// An older/broken seeder that advertises `Downloading` but ignores
+/// `BlockHashRequest` triggers fallback to the origin peer after a
+/// single `snub_timeout` (not the longer `preferred_stall_timeout`).
+#[tokio::test]
+async fn unresponsive_partial_seeder_falls_back_to_origin_peer() {
+    use dessplay::download::DownloadSource;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let bytes = data(ED2K_BLOCK_SIZE as usize + 50_000);
+    let hash = ed2k_hash_bytes(&bytes);
+    let filename = "old_seeder.mkv";
+
+    let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clk: dessplay::actors::network::Clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::Relaxed))
+    };
+    let dl_cfg = DownloadConfig {
+        snub_timeout_millis: 5_000,
+        preferred_stall_timeout_millis: 180_000,
+        ..DownloadConfig::default()
+    };
+
+    let mut dagger = spawn_actor_with("dagger", &[(filename, &bytes)], Arc::clone(&clk), dl_cfg);
+    let nero = spawn_actor_with("nero", &[], Arc::clone(&clk), dl_cfg);
+    make_seeder_ready(&mut dagger, filename, hash.root).await;
+
+    // Nero lists an unresponsive "old-tsugumi" as preferred_partial and
+    // dagger as fallback.
+    nero.commands
+        .send(FileCommand::fetch_only_sources(
+            hash.root,
+            hash.size_bytes,
+            vec![
+                DownloadSource::preferred_partial(PeerId::new("old-tsugumi")),
+                DownloadSource::ready(PeerId::new("dagger")),
+            ],
+            0,
+        ))
+        .await
+        .unwrap();
+
+    let mut actors = [dagger, nero];
+    let senders: HashMap<String, mpsc::Sender<FileCommand>> = actors
+        .iter()
+        .map(|a| (a.name.clone(), a.commands.clone()))
+        .collect();
+
+    let mut saw_solicit_to_old = false;
+    let mut jumped = false;
+    let mut nero_path = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline && nero_path.is_none() {
+        if saw_solicit_to_old && !jumped {
+            jumped = true;
+            // Jump past 1 snub_timeout (5s), well short of 180s stall timeout.
+            now.fetch_add(6_000, Ordering::Relaxed);
+        }
+        let mut idle = true;
+        for actor in actors.iter_mut() {
+            let from = actor.name.clone();
+            let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(20), actor.outputs.recv()).await
+            else {
+                continue;
+            };
+            idle = false;
+            match event {
+                FileOutput::SendPeer { to, message } => {
+                    if to.to_string() == "old-tsugumi"
+                        && matches!(*message, PeerMessage::BlockHashRequest { .. })
+                    {
+                        // Old seeder drops the request silently.
+                        saw_solicit_to_old = true;
+                        continue;
+                    }
+                    if let Some(target) = senders.get(&to.to_string()) {
+                        let _ = target
+                            .send(FileCommand::PeerMessage {
+                                from: PeerId::new(&from),
+                                message,
+                            })
+                            .await;
+                    }
+                }
+                FileOutput::OpenTransfer { to, file } => {
+                    let Some(target) = senders.get(&to.to_string()) else {
+                        continue;
+                    };
+                    let (down, up) = pumped_stream_pair(Arc::new(AtomicU64::new(0)));
+                    let _ = senders[&from]
+                        .send(FileCommand::TransferStream {
+                            peer: to.clone(),
+                            file,
+                            outbound: true,
+                            stream: down,
+                        })
+                        .await;
+                    let _ = target
+                        .send(FileCommand::TransferStream {
+                            peer: PeerId::new(&from),
+                            file,
+                            outbound: false,
+                            stream: up,
+                        })
+                        .await;
+                }
+                FileOutput::DownloadComplete { path, .. } if from == "nero" => {
+                    nero_path = Some(path);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    assert!(saw_solicit_to_old, "nero must have solicited old-tsugumi");
+    let path = nero_path.expect("nero must fall back to dagger after one snub timeout");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

@@ -1,6 +1,6 @@
 # DessPlay Decision Log
 
-Last updated: 2026-12-18
+Last updated: 2026-12-22
 
 The reasoning behind the rules in [design.md](design.md): the failure that
 motivated each one, the alternatives that were rejected, and the date it
@@ -15,6 +15,88 @@ and links back to the section that states it; design.md links here with
 remembering (a bug, a review finding, a user decision), the rule goes in
 design.md and the reason goes here, in the same commit. Entries are never
 deleted; a superseded decision gets a note saying what replaced it.
+
+## Seeder-relayed fanout and snub stream close (2026-12-22)
+
+**Rule:** (design.md, Seeder Behavior; network-design.md, Finding Sources,
+Availability Tracking, Chunk Selection, Scheduling) active seeders serve
+verified ed2k blocks incrementally while still downloading (advertising
+`Downloading(0%)` as soon as `BlockHashes` validate and pushing throttled
+≤1/s `FileAvailability` updates as blocks verify). Interactive clients prefer
+present `Role::Seeder` sources (both `Ready` and actively `Downloading`) over
+interactive `Ready` peers, demoting and closing any in-flight interactive
+fallback when a seeder appears, and automatically falling back to interactive
+peers if every seeder departs, is snubbed, fails solicitation (1 `snub_timeout`),
+or stalls without verifying a new block for 3 minutes
+(`preferred_stall_timeout`). On snub — as well as source removal, `CannotServe`,
+invalid `BlockHashes`, and fallback demotion — the downloader **closes the
+data stream** (`DownloadAction::CloseStream`) and keeps the snubbed source in
+place with exponential backoff rather than sending `Cancel` on an open stream
+and dropping the source.
+
+**Why (the Deca-Dence 4× upload incident):** During a watch session where
+Dagger (slow uplink) held the sole copy of Deca-Dence ep 1 and Nero, Baughn,
+and the colocated seeder `tsugumi` all needed it, Dagger measured ~4× the
+episode's size uploaded. Investigation found two compounding causes:
+
+1. **3× baseline — lockstep downloads from the origin:** Leecher-to-leecher
+   chunk sharing was never wired up (`session.rs` and `seeder.rs` only
+   admitted `FileAvailability::Ready` sources, and `file.rs` only served
+   complete `local_files`). All three downloaders (Nero, Baughn, `tsugumi`)
+   pulled the entire file independently from Dagger — and because chunk
+   selection uses a sequential 20% window plus deterministic index-tiebroken
+   rarest-first, all three requested the exact same chunks in lockstep.
+2. **Extra ~1× — the snub-on-open-stream amplification bug:** When Dagger's
+   slow uplink divided across 3 streams tripped the 30s snub timeout,
+   `Downloads::snub` sent `PeerMessage::Cancel` on the **still-open** data
+   stream and removed Dagger from `d.sources` without closing the stream.
+   Meanwhile `serve_transfer` had already popped the full 64-chunk (16 MiB)
+   window and fed it into QUIC's 16 MiB send buffer, where `Cancel` is a
+   no-op. On the very next session snapshot, `set_sources` re-added Dagger
+   and re-requested the exact same 64 chunks *on the same still-open stream*
+   behind the buffered bytes — uploading the same window twice per snub.
+
+**Why seeder-relayed fanout over interactive-to-interactive P2P swarming:**
+DessPlay is intentionally hub-and-spoke with no NAT hole-punching
+(network-design.md, Overview), and `tsugumi` sits on the same host as the
+rendezvous server over loopback with a 250 Mbit/s uplink. Routing interactive
+peers through `tsugumi` while `tsugumi` downloads from the origin cuts the
+origin's upload from `N×` to `1×` without asking interactive peers to upload
+at all, requires zero `PROTOCOL_VERSION` bump (every required `PeerMessage`
+and `FileAvailability` variant already existed), and adds no NAT/P2P state
+machine.
+
+**Design details that matter:**
+
+- *Verified-only partial serving.* `serve_transfer` checks every chunk read
+  against the download's live `verified_bitfield: Arc<RwLock<Bitfield>>`, so
+  corrupt unverified blocks are never relayed downstream. Because `ChunkStore`
+  writes directly to `<cache>/<hash>` and completes in place, open serve
+  streams survive the partial→complete transition uninterrupted.
+- *Initial `0%` `Downloading` announcement on `BlockHashes::Have`.* Without
+  this, `tsugumi` would not advertise `Downloading` until block 0 (~9.28 MB)
+  finished verifying — up to a minute on a slow uplink during which Nero and
+  Baughn would already be pulling directly from Dagger. Emitting `0%` on
+  `BlockHashes::Have` makes `tsugumi` discoverable in ~1 RTT; any interactive
+  fallback stream opened during that brief race is immediately demoted and
+  closed.
+- *3-minute `preferred_stall_timeout`, 30s solicitation fallback.* One ed2k
+  block is 9.28 MB (~77.8 Mbit), taking 52–78s at 1–1.5 Mbit/s; a 3-minute
+  stall timeout avoids premature fallback on slow origin uplinks down to
+  ~430 Kbps. Conversely, an older or broken seeder that ignores
+  `BlockHashRequest` trips `solicit_attempts > 0` after one 30s
+  `snub_timeout` and falls back promptly.
+- *`oracle` exclusion.* The oracle connects with `Role::Seeder` but serves no
+  files and writes no `FileAvailability` entries; filtering sources through
+  `view.file_availability.get(&(p.username, file))` naturally excludes it.
+- *No two-seeder cycles.* Seeders pull only from `Ready` sources (preferring
+  other `Ready` seeders over interactive peers), never from partial seeders.
+- *Fixing the snub / stream-lifecycle bug class.* Closing the stream on snub
+  (`STOP_SENDING` cancels buffered bytes in QUIC), keeping snubbed sources in
+  place with backoff so `set_sources` preserves it, re-arming `last_progress`
+  when `in_flight` transitions from empty to non-empty, requiring exact
+  generation matches on `DownloadClosed`, and requeuing immediately on
+  `send_on_stream` write failure close all sibling paths of the same class.
 
 ## Playlist series entries: unified enum with split LWW maps (2026-12-18)
 

@@ -1,6 +1,6 @@
 # Network Design
 
-Last updated: 2026-11-05
+Last updated: 2026-12-22
 
 This document covers connection establishment, wire protocols, relay, and file
 transfer. For the replicated data types built on top of this layer, see
@@ -673,9 +673,20 @@ relay-transported in its mechanics; see [Relay Mechanics](#relay-mechanics).
 ### Finding Sources
 
 When a client needs a file:
-1. Check the file availability CRDTs to see who has it (or has chunks of it)
+1. Check the file availability CRDTs to see who has it (or, for seeders, is
+   actively downloading it)
 2. Filter against the `PeerList` for peers that are currently Present
-3. Exchange availability bitfields and request chunks via relay
+3. Partition into **preferred** and **fallback** tiers:
+   - Interactive clients treat present `Role::Seeder` peers advertising
+     `Ready`, `Downloading`, or `DownloadingPlayable` as **preferred**
+     sources (with `Downloading`/`DownloadingPlayable` tagged as partial),
+     and present `Role::Interactive` peers advertising `Ready` as **fallback**
+     sources. Non-serving `Role::Seeder` clients (such as `oracle`, which
+     writes no `FileAvailability` entries) are excluded automatically.
+   - Seeders pull only from `Ready` sources (preferring other `Ready`
+     seeders over interactive peers; never from partial seeders, avoiding
+     two-seeder cycles).
+4. Exchange availability bitfields and request chunks via relay
 
 ### Peer Messages
 
@@ -762,11 +773,19 @@ unthrottled. Seeders typically leave this unset.
 Each peer maintains a bitfield per file indicating which chunks it has
 (1 = have chunk), exchanged via `PeerMessage::FileAvailability`:
 
-- Sent when a peer begins serving a file (complete bitfield)
-- Updated when a downloading peer completes new chunks
-- Update frequency: at most every 1s during active transfer
+- Sent when a peer begins serving a complete file (complete bitfield)
+- For an active partial download (used by seeders during relayed fanout),
+  only chunks belonging to **verified ed2k blocks** are advertised and
+  served (data-stream reads are guarded against the live verified bitfield,
+  so corrupt unverified blocks are never forwarded). If a peer solicits
+  before upstream block hashes arrive, the request is deferred and answered
+  as soon as the hashes validate.
+- Updated and pushed to subscribed peers when new ed2k blocks verify
+- Update frequency: at most every 1s during active transfer (flushed on the
+  next tick if throttled, and flushed immediately with the full bitfield on
+  completion)
 
-### Chunk Selection: Rarest First
+### Chunk Selection: Rarest First and Seeder-Relayed Fanout
 
 The download scheduler (`dessplay/src/download.rs`) is a synchronous,
 deterministic policy core (events in, actions out — like the player
@@ -778,9 +797,21 @@ wiring), so it is unit-testable without async or real time. Chunk order:
    each missing chunk and request the rarest; ties break by index
    (deterministic, not random — reproducible tests).
 
-This maximizes the rate at which rare chunks propagate. With 1 seeder and 3
-leechers, the seeder sends different chunks to each leecher; those leechers
-can then serve each other.
+**Seeder-relayed fanout:** Because all transfer is hub-and-spoke through the
+server and the primary seeder is colocated with it, interactive clients do
+not swarm directly from other interactive leechers. Instead, while any
+**preferred** (seeder) source is active and healthy, **fallback**
+(interactive `Ready`) sources are held idle — and any fallback stream
+already in flight from a startup race is demoted and closed as soon as a
+preferred seeder arrives. Fallback sources unlock automatically whenever no
+preferred source is healthy: every preferred source departs, is snubbed,
+fails solicitation (after one `snub_timeout` with no `BlockHashes` answer,
+covering older seeders that do not serve partials), or stalls without
+growing its verified bitfield for `preferred_stall_timeout` (default 3
+minutes, allowing a 9.28 MB ed2k block to complete over slow origin uplinks
+down to ~430 Kbps). When a preferred partial seeder finishes and flips to
+`Ready` while the downloader's cached bitfield for it is still incomplete,
+the downloader re-solicits its complete bitfield immediately.
 
 ### Scheduling: request window, snub, urgent set
 
@@ -813,15 +844,29 @@ chunks whose absence gates a deadline:
   near-complete resumed partial in endgame behind a higher-priority
   bulk transfer) is planned on the 250ms tick's urgent sweep, so
   per-event refills never have to touch parked files.
-- **Snub for silence.** A source that sends *nothing* for 30s is dropped
-  and its outstanding chunks are `Cancel`led and requeued to other
-  sources. A bulk chunk in transit is never re-requested — only a
-  silent *source* is. A **closed or reset data stream is the same
-  signal, acted on immediately**: the source's in-flight chunks requeue
-  and re-plan at once (`Downloads::on_source_stream_lost`) rather than
-  sitting dead until the 30s timeout — the source itself is kept (the
-  stream, not the peer, died; the next request toward it opens a fresh
-  one, see [Transfer Resumption](#transfer-resumption)).
+- **Snub for silence.** A source that sends *nothing* for 30s while it has
+  chunks in flight has its **data stream closed** (`DownloadAction::CloseStream`,
+  which drops the QUIC stream and sends `STOP_SENDING`, cancelling bytes still
+  buffered in the uploader's 16 MiB send window — unlike `PeerMessage::Cancel`
+  on an open stream, which cannot abort already-queued stream bytes). Its
+  in-flight chunks requeue immediately to other sources, and the snubbed
+  source stays in place under exponential snub backoff (`snub_timeout / 30`
+  — 1s at the 30s timeout — doubling up to `snub_timeout`, cleared on any
+  delivered chunk) so periodic session
+  source refreshes cannot clear the backoff and re-request behind buffered
+  data. The same stream-close action fires whenever a source is removed,
+  answers `CannotServe`, supplies invalid `BlockHashes`, or is demoted as a
+  fallback. A bulk chunk in transit is never re-requested — only a silent
+  *source* is. A **closed or reset data stream** (matched by exact stream
+  generation) or a **data-stream write error** is the same signal, acted on
+  immediately: the source's in-flight chunks requeue and re-plan at once
+  (`Downloads::on_source_stream_lost`) rather than sitting dead until the
+  30s timeout — the source itself is kept (the stream, not the peer, died;
+  the next request toward it opens a fresh one, see
+  [Transfer Resumption](#transfer-resumption)). Entering `in_flight` from
+  idle always re-arms the source's snub clock, so a partial source waiting
+  between verified blocks (or a source emerging from backoff) gets a full
+  `snub_timeout` window.
 - **Back off a source whose streams keep dying.** Only the *first*
   data-less loss re-plans toward the same source at once. Each further
   loss with no chunk landing in between bars the source from new

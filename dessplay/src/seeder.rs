@@ -130,7 +130,7 @@ impl SeederTransfer {
                 let fetch = (self.have.get(&file) == Some(&false)).then(|| DownloadFetch {
                     size_bytes: entry.size_bytes,
                     sources: self.sources(view, peers, file),
-                    play_chunk: 0,
+                    play_chunk: seeder_play_chunk(view, peers, file, entry.size_bytes),
                 });
                 WantedDownload { file, fetch }
             })
@@ -256,7 +256,16 @@ impl SeederTransfer {
     }
 
     /// Present peers (any role) advertising `file` Ready, excluding us.
-    fn sources(&self, view: &StateView, peers: &[PeerInfo], file: Ed2kHash) -> Vec<PeerId> {
+    /// Other `Ready` seeders are preferred over interactive peers; seeders
+    /// never pull from *partial* seeders (avoiding any two-seeder cycle).
+    fn sources(
+        &self,
+        view: &StateView,
+        peers: &[PeerInfo],
+        file: Ed2kHash,
+    ) -> Vec<crate::download::DownloadSource> {
+        use crate::download::DownloadSource;
+        use dessplay_core::net::Role;
         peers
             .iter()
             .filter(|p| {
@@ -265,7 +274,10 @@ impl SeederTransfer {
                     && view.file_availability.get(&(p.username.clone(), file))
                         == Some(&FileAvailability::Ready)
             })
-            .map(|p| p.username.clone())
+            .map(|p| match p.role {
+                Role::Seeder => DownloadSource::preferred_ready(p.username.clone()),
+                Role::Interactive => DownloadSource::ready(p.username.clone()),
+            })
             .collect()
     }
 
@@ -277,6 +289,31 @@ impl SeederTransfer {
             )))
             .await;
     }
+}
+
+/// Sequential-window anchor for a seeder: `0` for non-now-playing files,
+/// or the group's earliest loaded position / saved resume position for
+/// `now_playing`, so a mid-episode resume or seek pulls the exact 20%
+/// window the group needs first.
+fn seeder_play_chunk(view: &StateView, peers: &[PeerInfo], file: Ed2kHash, size_bytes: u64) -> u32 {
+    if view.now_playing != Some(file) || size_bytes == 0 {
+        return 0;
+    }
+    let Some(duration) = view.duration_of(file) else {
+        return 0;
+    };
+    let pos_millis = dessplay_core::derive::loaded_positions(view, peers, file)
+        .into_iter()
+        .map(|(_, pos)| pos.position_millis)
+        .min()
+        .or_else(|| view.saved_position.get(&file).copied())
+        .unwrap_or(0);
+    if pos_millis == 0 {
+        return 0;
+    }
+    let frac = (pos_millis as f64 / duration.get() as f64).clamp(0.0, 1.0);
+    let byte = (frac * size_bytes as f64) as u64;
+    (byte / dessplay_core::net::CHUNK_SIZE) as u32
 }
 
 /// The order a seeder starts downloads in — and the fill order it hands
@@ -466,5 +503,184 @@ mod tests {
             .map(|e| e.hash.0[0])
             .collect();
         assert_eq!(order, vec![4, 5, 3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn seeder_sources_prefers_ready_seeders_and_ignores_partial_seeders() {
+        use crate::download::DownloadSource;
+        use dessplay_core::net::Role;
+        use dessplay_core::state::CrdtState;
+        use dessplay_core::types::{ActorId, SharedTimestamp};
+
+        let (sync_tx, _sync_rx) = mpsc::channel(8);
+        let (net_tx, _net_rx) = mpsc::channel(8);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = seeder_file_config(
+            crate::storage::Storage::open_in_memory().unwrap(),
+            vec![dir.path().to_path_buf()],
+            dir.path().to_path_buf(),
+            std::sync::Arc::new(|| 0),
+            None,
+            crate::download::DownloadConfig::default(),
+        );
+        let (driver, _out) = SeederTransfer::new(UserId::new("tsugumi"), cfg, sync_tx, net_tx);
+
+        let a = ActorId(1);
+        let file = Ed2kHash([9; 16]);
+        let mut state = CrdtState::new();
+        state.set_file_availability(
+            a,
+            SharedTimestamp(1),
+            UserId::new("backup-seed"),
+            file,
+            FileAvailability::Ready,
+        );
+        state.set_file_availability(
+            a,
+            SharedTimestamp(2),
+            UserId::new("other-partial-seed"),
+            file,
+            FileAvailability::Downloading { progress_bps: 2500 },
+        );
+        state.set_file_availability(
+            a,
+            SharedTimestamp(3),
+            UserId::new("dagger"),
+            file,
+            FileAvailability::Ready,
+        );
+        state.set_file_availability(
+            a,
+            SharedTimestamp(4),
+            UserId::new("nero"),
+            file,
+            FileAvailability::Downloading { progress_bps: 5000 },
+        );
+        // oracle has Role::Seeder but writes no FileAvailability.
+        let mk_peer = |name: &str, role: Role, presence: Presence| PeerInfo {
+            username: UserId::new(name),
+            role,
+            presence,
+            addresses: vec![],
+            connected_since: 0,
+            grace_until: None,
+        };
+        let peers = vec![
+            mk_peer("tsugumi", Role::Seeder, Presence::Present),
+            mk_peer("backup-seed", Role::Seeder, Presence::Present),
+            mk_peer("other-partial-seed", Role::Seeder, Presence::Present),
+            mk_peer("oracle", Role::Seeder, Presence::Present),
+            mk_peer("dagger", Role::Interactive, Presence::Present),
+            mk_peer("nero", Role::Interactive, Presence::Present),
+            mk_peer("offline-seed", Role::Seeder, Presence::Lost),
+        ];
+        let view = state.view();
+        let sources = driver.sources(&view, &peers, file);
+        assert_eq!(
+            sources,
+            vec![
+                DownloadSource::preferred_ready(PeerId::new("backup-seed")),
+                DownloadSource::ready(PeerId::new("dagger")),
+            ]
+        );
+    }
+
+    #[test]
+    fn seeder_play_chunk_anchors_on_loaded_or_saved_position() {
+        use dessplay_core::net::Role;
+        use dessplay_core::playlist::NewPlaylistEntry;
+        use dessplay_core::state::CrdtState;
+        use dessplay_core::types::{ActorId, NowPlaying, PlaybackPosition, SharedTimestamp};
+        use std::num::NonZeroU64;
+
+        let a = ActorId(1);
+        let file = Ed2kHash([7; 16]);
+        let other = Ed2kHash([8; 16]);
+        let size_bytes = 100 * dessplay_core::net::CHUNK_SIZE;
+        let mut state = CrdtState::new();
+        state.push_playlist_entry(
+            a,
+            SharedTimestamp(1),
+            NewPlaylistEntry {
+                hash: file,
+                filename: "ep.mkv".into(),
+                size_bytes,
+                duration_millis: NonZeroU64::new(1_000_000),
+                added_by: UserId::new("dagger"),
+            },
+        );
+        state.set_now_playing(a, SharedTimestamp(2), Some(NowPlaying::file(file)));
+        state.set_saved_position(a, SharedTimestamp(3), file, 500_000); // 50%
+
+        let peers = vec![
+            PeerInfo {
+                username: UserId::new("dagger"),
+                role: Role::Interactive,
+                presence: Presence::Present,
+                addresses: vec![],
+                connected_since: 0,
+                grace_until: None,
+            },
+            PeerInfo {
+                username: UserId::new("nero"),
+                role: Role::Interactive,
+                presence: Presence::Present,
+                addresses: vec![],
+                connected_since: 0,
+                grace_until: None,
+            },
+        ];
+
+        // Non-now-playing always anchors at 0.
+        assert_eq!(
+            seeder_play_chunk(&state.view(), &peers, other, size_bytes),
+            0
+        );
+        // No loaded positions yet: uses saved_position (50% -> chunk 50).
+        assert_eq!(
+            seeder_play_chunk(&state.view(), &peers, file, size_bytes),
+            50
+        );
+
+        // Once interactive peers have loaded positions, anchors at the
+        // earliest loaded position (20% < 40% -> chunk 20).
+        state.set_file_availability(
+            a,
+            SharedTimestamp(4),
+            UserId::new("dagger"),
+            file,
+            FileAvailability::Ready,
+        );
+        state.set_file_availability(
+            a,
+            SharedTimestamp(4),
+            UserId::new("nero"),
+            file,
+            FileAvailability::DownloadingPlayable { progress_bps: 3000 },
+        );
+        state.set_playback_position(
+            a,
+            SharedTimestamp(5),
+            UserId::new("dagger"),
+            PlaybackPosition {
+                position_millis: 400_000,
+                timestamp: SharedTimestamp(5),
+                file,
+            },
+        );
+        state.set_playback_position(
+            a,
+            SharedTimestamp(5),
+            UserId::new("nero"),
+            PlaybackPosition {
+                position_millis: 200_000,
+                timestamp: SharedTimestamp(5),
+                file,
+            },
+        );
+        assert_eq!(
+            seeder_play_chunk(&state.view(), &peers, file, size_bytes),
+            20
+        );
     }
 }

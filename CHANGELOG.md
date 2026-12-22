@@ -17,6 +17,13 @@ Add new days at the top. Add new entries at the bottom of existing days.
 - Fixed: An active Nyaa torrent download now stops automatically if the exact
   same file is acquired via a regular P2P download (or arrives locally in your
   library) before the torrent finishes.
+- Changed: When only one person has a file and a seeder is connected, the
+  seeder now relays verified blocks to everyone else as they arrive instead
+  of everyone pulling separate copies from the original uploader (and falls
+  back automatically if the seeder drops or stalls).
+- Fixed: Slow or stalled peer downloads now close the stalled data stream and
+  back off cleanly instead of re-requesting the same chunks behind buffered
+  data, which could multiply upload traffic on slow links.
 
 ## 2026-12-21
 

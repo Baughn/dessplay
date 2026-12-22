@@ -104,6 +104,7 @@ fuzz_target!(|events: Vec<Event>| {
         max_sources: 2,
         snub_timeout_millis: 500,
         urgent_age_millis: 250,
+        preferred_stall_timeout_millis: 1_000,
     };
     let mut downloads = Downloads::new(config);
     let mut now: u64 = 1000;

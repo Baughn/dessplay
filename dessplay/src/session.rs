@@ -1182,21 +1182,47 @@ impl PlayerWiring {
     /// download can pull from. Used both to start downloads and to
     /// decide a missing file is obtainable (so it downloads rather than
     /// flipping us to NotWatching).
+    /// Present peers (not us) we may pull `file` from, with preference
+    /// tiers for seeder-relayed fanout:
+    /// - A present `Role::Seeder` advertising `Ready` → preferred complete.
+    /// - A present `Role::Seeder` advertising `Downloading` /
+    ///   `DownloadingPlayable` → preferred partial (serves verified blocks
+    ///   as they arrive from the uploader, keeping a slow interactive
+    ///   uploader at ~1× total upload).
+    /// - A present `Role::Interactive` advertising `Ready` → fallback.
+    ///
+    /// A utility seeder-role node such as `oracle` writes no
+    /// `FileAvailability` entry at all (`None`), so it is excluded.
     fn download_sources(
         &self,
         view: &StateView,
         peers: &[PeerInfo],
         file: Ed2kHash,
-    ) -> Vec<dessplay_core::net::PeerId> {
+    ) -> Vec<crate::download::DownloadSource> {
+        use crate::download::DownloadSource;
+        use dessplay_core::net::Role;
         peers
             .iter()
             .filter(|p| {
-                p.username != self.me
-                    && p.presence == dessplay_core::net::Presence::Present
-                    && view.file_availability.get(&(p.username.clone(), file))
-                        == Some(&FileAvailability::Ready)
+                p.username != self.me && p.presence == dessplay_core::net::Presence::Present
             })
-            .map(|p| p.username.clone())
+            .filter_map(|p| {
+                let avail = view.file_availability.get(&(p.username.clone(), file))?;
+                match (p.role, avail) {
+                    (Role::Seeder, FileAvailability::Ready) => {
+                        Some(DownloadSource::preferred_ready(p.username.clone()))
+                    }
+                    (
+                        Role::Seeder,
+                        FileAvailability::Downloading { .. }
+                        | FileAvailability::DownloadingPlayable { .. },
+                    ) => Some(DownloadSource::preferred_partial(p.username.clone())),
+                    (Role::Interactive, FileAvailability::Ready) => {
+                        Some(DownloadSource::ready(p.username.clone()))
+                    }
+                    _ => None,
+                }
+            })
             .collect()
     }
 
@@ -7671,7 +7697,110 @@ mod tests {
             .into_iter()
             .find_map(|(file, f)| (file == hash(2)).then_some(f.sources))
             .expect("the windowed file must still emit");
-        assert_eq!(sources_for_2, vec![dessplay_core::net::PeerId::new("nas")]);
+        assert_eq!(
+            sources_for_2,
+            vec![crate::download::DownloadSource::ready(
+                dessplay_core::net::PeerId::new("nas")
+            )]
+        );
+    }
+
+    #[test]
+    fn download_sources_tiers_seeders_and_excludes_oracle_and_downloading_interactive() {
+        use crate::download::DownloadSource;
+        use dessplay_core::net::{PeerId, Presence, Role};
+
+        let mut state = CrdtState::new();
+        state.push_playlist_entry(A, ts(1), entry(1, "deca.mkv"));
+        state.set_now_playing(
+            A,
+            ts(2),
+            Some(dessplay_core::types::NowPlaying::file(hash(1))),
+        );
+        // tsugumi: Seeder actively Downloading -> preferred_partial
+        state.set_file_availability(
+            A,
+            ts(3),
+            UserId::new("tsugumi"),
+            hash(1),
+            FileAvailability::Downloading { progress_bps: 0 },
+        );
+        // tsugumi2: Seeder DownloadingPlayable -> preferred_partial
+        state.set_file_availability(
+            A,
+            ts(4),
+            UserId::new("tsugumi2"),
+            hash(1),
+            FileAvailability::DownloadingPlayable { progress_bps: 2500 },
+        );
+        // backup: Seeder Ready -> preferred_ready
+        state.set_file_availability(
+            A,
+            ts(5),
+            UserId::new("backup"),
+            hash(1),
+            FileAvailability::Ready,
+        );
+        // dagger: Interactive Ready -> ready (fallback)
+        state.set_file_availability(
+            A,
+            ts(6),
+            UserId::new("dagger"),
+            hash(1),
+            FileAvailability::Ready,
+        );
+        // nero: Interactive Downloading -> NOT a source (no interactive P2P)
+        state.set_file_availability(
+            A,
+            ts(7),
+            UserId::new("nero"),
+            hash(1),
+            FileAvailability::Downloading { progress_bps: 1500 },
+        );
+        // offline_seed: Seeder Ready but Lost -> NOT a source
+        state.set_file_availability(
+            A,
+            ts(8),
+            UserId::new("offline_seed"),
+            hash(1),
+            FileAvailability::Ready,
+        );
+        // oracle: Role::Seeder with NO FileAvailability -> excluded
+
+        let mk = |name: &str, role: Role, presence: Presence| PeerInfo {
+            username: UserId::new(name),
+            role,
+            presence,
+            addresses: vec![],
+            connected_since: 0,
+            grace_until: None,
+        };
+        let peers = [
+            mk("kim", Role::Interactive, Presence::Present),
+            mk("tsugumi", Role::Seeder, Presence::Present),
+            mk("tsugumi2", Role::Seeder, Presence::Present),
+            mk("backup", Role::Seeder, Presence::Present),
+            mk("oracle", Role::Seeder, Presence::Present),
+            mk("dagger", Role::Interactive, Presence::Present),
+            mk("nero", Role::Interactive, Presence::Present),
+            mk("offline_seed", Role::Seeder, Presence::Lost),
+        ];
+        let view = state.view();
+        let mut wiring = PlayerWiring::new(me());
+        wiring.on_resolved(hash(1), Resolution::NotFound, &view, &peers);
+        let sources = fetches(&wiring.on_state(&view, &peers))
+            .into_iter()
+            .find_map(|(file, f)| (file == hash(1)).then_some(f.sources))
+            .expect("now-playing download must emit");
+        assert_eq!(
+            sources,
+            vec![
+                DownloadSource::preferred_partial(PeerId::new("tsugumi")),
+                DownloadSource::preferred_partial(PeerId::new("tsugumi2")),
+                DownloadSource::preferred_ready(PeerId::new("backup")),
+                DownloadSource::ready(PeerId::new("dagger")),
+            ]
+        );
     }
 
     #[test]

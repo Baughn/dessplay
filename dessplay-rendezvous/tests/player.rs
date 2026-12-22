@@ -690,3 +690,59 @@ async fn duration_backfills_from_the_holders_player_probe() {
     })
     .await;
 }
+
+/// Full room with one interactive file holder (`dagger`), a colocated
+/// `Role::Seeder` (`tsugumi`), the non-serving `Role::Seeder` (`oracle`,
+/// which writes no `FileAvailability`), and two interactive downloaders
+/// (`nero`, `baughn`). Everyone except `oracle` reaches `Ready` through
+/// the seeder-relayed fanout wiring without `oracle` confusing source
+/// selection.
+#[tokio::test(start_paused = true)]
+async fn seeder_fanout_with_oracle_present_completes_for_all_peers() {
+    init_test_logging();
+    let harness = Harness::new(709);
+    let dagger = harness.player_client("dagger", 1);
+    let tsugumi = harness.seeder_client("tsugumi", 2);
+    let _oracle = harness.seeder("oracle", 3);
+    let nero = harness.player_client("nero", 4);
+    let baughn = harness.player_client("baughn", 5);
+
+    let file = media_file(1);
+    dagger.install(&file);
+
+    mutate(
+        &dagger,
+        Mutation::PushPlaylist {
+            new: file_entry(&file, "dagger"),
+        },
+    )
+    .await;
+    mutate(
+        &dagger,
+        Mutation::SetNowPlaying {
+            now_playing: Some(dessplay_core::types::NowPlaying::file(file.hash)),
+        },
+    )
+    .await;
+
+    // Dagger, tsugumi, nero, and baughn all reach Ready; oracle never
+    // advertises availability and never blocks or wedges anyone.
+    eventually(&[&dagger, &nero, &baughn], BUDGET, |snaps| {
+        let ready = |s: &ClientSnapshot, who: &str| {
+            s.view.file_availability.get(&(UserId::new(who), file.hash))
+                == Some(&FileAvailability::Ready)
+        };
+        snaps.iter().all(|s| {
+            ready(s, "dagger")
+                && ready(s, "tsugumi")
+                && ready(s, "nero")
+                && ready(s, "baughn")
+                && !s
+                    .view
+                    .file_availability
+                    .contains_key(&(UserId::new("oracle"), file.hash))
+        })
+    })
+    .await;
+    drop(tsugumi);
+}

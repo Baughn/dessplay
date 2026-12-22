@@ -44,6 +44,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use dessplay_core::hash::Ed2kBlockHash;
 use dessplay_core::net::{Bitfield, PeerId, PeerMessage, chunk_count};
@@ -74,6 +75,11 @@ pub struct DownloadConfig {
     /// request each cycle, and an age measured from the latest request
     /// would never trip (the 2026-08-14 pinned-window regression).
     pub urgent_age_millis: u64,
+    /// How long a partial preferred source (a seeder downloading from a
+    /// slow interactive uploader) may go without verifying a new ed2k
+    /// block or delivering chunks before fallback sources unlock. Sized
+    /// for one 9.7 MB ed2k block on a slow home uplink (180s ≈ 430 Kbps).
+    pub preferred_stall_timeout_millis: u64,
 }
 
 impl Default for DownloadConfig {
@@ -83,8 +89,82 @@ impl Default for DownloadConfig {
             max_sources: 4,
             snub_timeout_millis: 30_000,
             urgent_age_millis: 5_000,
+            preferred_stall_timeout_millis: 180_000,
         }
     }
+}
+
+/// A candidate source peer for a download, carrying its preference tier
+/// and whether it currently holds only a partial copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadSource {
+    /// The source peer.
+    pub peer: PeerId,
+    /// Preferred sources (e.g. a colocated `Role::Seeder`) are used
+    /// exclusively while any preferred source is healthy and making
+    /// progress; fallback sources (interactive peers on slow home
+    /// uplinks) are held in reserve so a sole interactive holder uploads
+    /// once (to the seeder) instead of once per viewer.
+    pub preferred: bool,
+    /// Whether this source is actively downloading (serving verified
+    /// blocks incrementally) rather than holding a complete `Ready` copy.
+    /// A partial source legitimately answers solicitation with an empty
+    /// bitfield before its first ed2k block verifies.
+    pub partial: bool,
+}
+
+impl DownloadSource {
+    /// A complete (`Ready`) fallback source (interactive peer, or any
+    /// unranked peer in tests).
+    pub fn ready(peer: PeerId) -> Self {
+        Self {
+            peer,
+            preferred: false,
+            partial: false,
+        }
+    }
+
+    /// A complete (`Ready`) preferred source (e.g. a `Role::Seeder`).
+    pub fn preferred_ready(peer: PeerId) -> Self {
+        Self {
+            peer,
+            preferred: true,
+            partial: false,
+        }
+    }
+
+    /// An actively downloading preferred source serving verified blocks
+    /// incrementally (e.g. a `Role::Seeder` in `Downloading`).
+    pub fn preferred_partial(peer: PeerId) -> Self {
+        Self {
+            peer,
+            preferred: true,
+            partial: true,
+        }
+    }
+}
+
+impl From<PeerId> for DownloadSource {
+    fn from(peer: PeerId) -> Self {
+        Self::ready(peer)
+    }
+}
+
+/// Read-only view of an active download for partial-file serving
+/// (seeder-relayed fanout).
+pub struct PartialServeInfo {
+    /// Partial file path on disk (assembles in place at the final cache
+    /// path, so open serve streams survive completion without interruption).
+    pub path: PathBuf,
+    /// Expected total file size in bytes.
+    pub size_bytes: u64,
+    /// Validated per-block hashes, if already received from an upstream
+    /// source.
+    pub block_hashes: Option<Vec<Ed2kBlockHash>>,
+    /// Shared verified-only bitfield, updated as ed2k blocks verify.
+    /// Serve tasks check this before reading a chunk so unverified or
+    /// sparse zero bytes are never served.
+    pub verified: Arc<RwLock<Bitfield>>,
 }
 
 /// Counters for the efficiency metrics the sim tests assert on.
@@ -137,6 +217,29 @@ pub enum DownloadAction {
         /// The message.
         message: PeerMessage,
     },
+    /// Close any open (or pending) data stream to `to` for `file`.
+    /// Emitted when a source is snubbed, removed, denied, or demoted
+    /// (e.g. a preferred seeder took over from an interactive fallback):
+    /// closing the stream triggers QUIC `STOP_SENDING`, halting the
+    /// server pump and uploader `serve_transfer` instead of letting up
+    /// to 16 MiB of QUIC-buffered chunks drain out behind a `Cancel`.
+    CloseStream {
+        /// The source whose stream to close.
+        to: PeerId,
+        /// The file.
+        file: Ed2kHash,
+    },
+    /// One or more ed2k blocks just verified on `file` (or block hashes
+    /// first validated, making the partial servable). Carries the
+    /// current verified-only bitfield so the file actor can answer
+    /// waiting subscribers and push incremental `FileAvailability`
+    /// updates to peers pulling through us.
+    BlocksVerified {
+        /// The file.
+        file: Ed2kHash,
+        /// Chunks belonging to verified blocks.
+        bitfield: Bitfield,
+    },
     /// The download's verified progress or playability changed. Becomes a
     /// `Downloading` / `DownloadingPlayable` availability write upstream
     /// (progress-only changes throttled; a `playable` flip written at
@@ -182,8 +285,26 @@ enum BlockHashes {
 }
 
 struct Source {
+    /// Whether this source is in the preferred tier (e.g. a colocated
+    /// `Role::Seeder`). Preferred sources are used exclusively while
+    /// healthy and progressing, keeping slow interactive uploaders out of
+    /// the transfer path.
+    preferred: bool,
+    /// Whether this source is still downloading (serving verified blocks
+    /// incrementally) rather than holding a complete `Ready` copy.
+    partial: bool,
     /// What the source advertised it has.
     bitfield: Bitfield,
+    /// Whether this source has answered solicitation with a
+    /// `FileAvailability` bitfield (even an all-zero one from a partial
+    /// seeder that hasn't verified block 0 yet). Distinguished from
+    /// `bitfield.count_ones() > 0` so a 0%-so-far partial seeder is not
+    /// mistaken for a silent source.
+    bitfield_received: bool,
+    /// Shared-clock millis when `bitfield.count_ones()` last grew (or
+    /// when the source was added). Drives partial-preferred stall
+    /// fallback (`DownloadConfig::preferred_stall_timeout_millis`).
+    last_bitfield_growth: u64,
     /// Chunks we've requested and are awaiting from this source.
     in_flight: HashSet<u32>,
     /// Shared-clock millis of the last byte (or the request that armed
@@ -229,6 +350,11 @@ struct Source {
     /// recovery path and no visible signal. Backing off in place removes
     /// that external dependency.
     solicit_attempts: u32,
+    /// Consecutive snubs with no chunk landing in between. Drives
+    /// [`snub_backoff`] so a snubbed source yields to healthy peers (and
+    /// never immediately re-requests on the same tick or the next
+    /// snapshot) before opening a fresh stream. Reset by any `ChunkData`.
+    snub_count: u32,
     /// Data streams to this source lost in a row with no chunk landing
     /// in between. The first loss re-plans at once (a reset of a
     /// working stream); each further data-less loss pushes
@@ -257,6 +383,20 @@ fn stream_backoff(losses: u32) -> u64 {
             .saturating_mul(1u64 << (n - 2).min(16))
             .min(CAP_MILLIS),
     }
+}
+
+/// Retry delay after the `snubs`-th consecutive snub without a chunk
+/// landing: always nonzero (so `plan_all` on the same tick hands the
+/// requeued work to healthy peers instead of immediately re-asking the
+/// just-snubbed source), scaling from `timeout / 30` (1s at the 30s
+/// production timeout) doubling up to `timeout` (30s).
+fn snub_backoff(snubs: u32, timeout: u64) -> u64 {
+    if snubs == 0 {
+        return 0;
+    }
+    let base = (timeout / 30).max(1);
+    base.saturating_mul(1u64 << (snubs - 1).min(16))
+        .min(timeout.max(1))
 }
 
 /// How many silent `BlockHashRequest` re-solicitations a source gets before
@@ -304,7 +444,14 @@ struct Download {
     /// stamps never resurrect its window as urgent.
     first_requested: HashMap<u32, u64>,
     stats: TransferStats,
-    last_progress_bps: u16,
+    /// Shared verified-only bitfield for partial-file serving; updated
+    /// whenever [`ChunkStore::verify`] verifies a new block.
+    verified_bitfield: Arc<RwLock<Bitfield>>,
+    /// Last reported progress (`None` until the first report after
+    /// block hashes validate, so `0%` is announced as soon as a download
+    /// actually begins pulling and a seeder becomes discoverable as a
+    /// partial source right away).
+    last_progress_bps: Option<u16>,
     /// Last reported [`ChunkStore::playable_from`] verdict, so a flip is
     /// reported even when the progress figure did not move (an anchor
     /// change alone can flip it).
@@ -388,6 +535,24 @@ impl Downloads {
         self.files.get(file).map(|d| d.stats)
     }
 
+    /// Read-only view of an active download for partial-file serving
+    /// (seeder-relayed fanout): exposes its backing path, expected size,
+    /// validated block hashes (once received), and shared verified-only
+    /// bitfield.
+    pub fn partial_serve_info(&self, file: &Ed2kHash) -> Option<PartialServeInfo> {
+        let d = self.files.get(file)?;
+        let block_hashes = match &d.block_hashes {
+            BlockHashes::Have(hashes) => Some(hashes.clone()),
+            BlockHashes::Pending => None,
+        };
+        Some(PartialServeInfo {
+            path: d.store.path().to_path_buf(),
+            size_bytes: d.size_bytes,
+            block_hashes,
+            verified: Arc::clone(&d.verified_bitfield),
+        })
+    }
+
     /// Diagnostic snapshot of per-source in-flight chunks for `file`,
     /// sorted for stable output. Read-only; exists so the property
     /// harness (`tests/download_props.rs`) can print the scheduler's
@@ -423,7 +588,7 @@ impl Downloads {
         size_bytes: u64,
         root: Ed2kHash,
         path: PathBuf,
-        sources: Vec<PeerId>,
+        sources: impl IntoIterator<Item = impl Into<DownloadSource>>,
         play_chunk: u32,
         now: u64,
     ) -> Vec<DownloadAction> {
@@ -437,6 +602,7 @@ impl Downloads {
                     }];
                 }
             };
+            let verified_bitfield = Arc::new(RwLock::new(store.available()));
             self.files.insert(
                 file,
                 Download {
@@ -449,7 +615,8 @@ impl Downloads {
                     play_chunk,
                     first_requested: HashMap::new(),
                     stats: TransferStats::default(),
-                    last_progress_bps: 0,
+                    verified_bitfield,
+                    last_progress_bps: None,
                     last_playable: false,
                 },
             );
@@ -472,7 +639,7 @@ impl Downloads {
     pub fn set_sources(
         &mut self,
         file: Ed2kHash,
-        sources: Vec<PeerId>,
+        sources: impl IntoIterator<Item = impl Into<DownloadSource>>,
         play_chunk: u32,
         now: u64,
     ) -> Vec<DownloadAction> {
@@ -480,13 +647,24 @@ impl Downloads {
             return vec![];
         };
         d.play_chunk = play_chunk;
-        let keep: HashSet<PeerId> = sources.iter().cloned().collect();
-        // Drop sources no longer present (their in-flight chunks become
-        // needed again — no Cancel: they're gone).
-        d.sources.retain(|peer, _| keep.contains(peer));
+        let offered: Vec<DownloadSource> = sources.into_iter().map(Into::into).collect();
+        let keep: HashSet<PeerId> = offered.iter().map(|s| s.peer.clone()).collect();
+        // Drop sources no longer present, closing any open data stream so
+        // a returning peer never inherits a stale stream.
+        let mut actions = Vec::new();
+        let removed: Vec<PeerId> = d
+            .sources
+            .keys()
+            .filter(|peer| !keep.contains(*peer))
+            .cloned()
+            .collect();
+        for peer in removed {
+            d.sources.remove(&peer);
+            actions.push(DownloadAction::CloseStream { to: peer, file });
+        }
         // A denial lives exactly as long as the advert that earned it:
-        // the offer set is "Present + Ready", so a denied peer missing
-        // from it has had its Ready retracted (or has left) — the next
+        // the offer set is "Present + usable", so a denied peer missing
+        // from it has had its advert retracted (or has left) — the next
         // offer is a fresh claim (a re-resolved copy), not the stale
         // advert we denied. Forgive it; if the fresh claim is still wrong
         // the peer answers CannotServe again and is re-denied (one
@@ -494,24 +672,52 @@ impl Downloads {
         // persists unbroken, the denial holds — the case it exists for.
         d.denied.retain(|peer| keep.contains(peer));
         // Add new sources with an empty bitfield (they'll advertise);
-        // arm their snub clock now. A denied peer (replied CannotServe)
-        // is never re-added.
-        for peer in sources {
-            if d.denied.contains(&peer) {
+        // update tier/partial status on existing ones. A denied peer
+        // (replied CannotServe) is never re-added.
+        for src_info in offered {
+            if d.denied.contains(&src_info.peer) {
                 continue;
             }
-            d.sources.entry(peer).or_insert_with(|| Source {
-                bitfield: Bitfield::new(chunk_count(d.size_bytes)),
-                in_flight: HashSet::new(),
-                last_progress: now,
-                solicited: false,
-                hashes_replied: false,
-                solicit_attempts: 0,
-                dead_streams: 0,
-                retry_at: 0,
-            });
+            match d.sources.get_mut(&src_info.peer) {
+                Some(existing) => {
+                    existing.preferred = src_info.preferred;
+                    if existing.partial && !src_info.partial {
+                        // Source transitioned Downloading -> Ready: if we
+                        // haven't seen a complete bitfield yet (e.g. a
+                        // dropped final push), re-solicit its full bitfield.
+                        existing.partial = false;
+                        if !existing.bitfield.is_complete() {
+                            existing.solicited = false;
+                            existing.bitfield_received = false;
+                        }
+                    } else {
+                        existing.partial = src_info.partial;
+                    }
+                }
+                None => {
+                    d.sources.insert(
+                        src_info.peer,
+                        Source {
+                            preferred: src_info.preferred,
+                            partial: src_info.partial,
+                            bitfield: Bitfield::new(chunk_count(d.size_bytes)),
+                            bitfield_received: false,
+                            last_bitfield_growth: now,
+                            in_flight: HashSet::new(),
+                            last_progress: now,
+                            solicited: false,
+                            hashes_replied: false,
+                            solicit_attempts: 0,
+                            snub_count: 0,
+                            dead_streams: 0,
+                            retry_at: 0,
+                        },
+                    );
+                }
+            }
         }
-        self.progress_and_refill(file, now)
+        actions.extend(self.progress_and_refill(file, now));
+        actions
     }
 
     /// Stop downloading `file`: drop its state and tell every source to
@@ -557,7 +763,14 @@ impl Downloads {
                     return vec![];
                 }
                 if let Some(src) = d.sources.get_mut(&from) {
+                    let prev_ones = src.bitfield.count_ones();
+                    let new_ones = bitfield.count_ones();
                     src.bitfield = bitfield;
+                    src.bitfield_received = true;
+                    src.solicit_attempts = 0;
+                    if new_ones > prev_ones {
+                        src.last_bitfield_growth = now;
+                    }
                 }
                 self.progress_and_refill(file, now)
             }
@@ -574,8 +787,10 @@ impl Downloads {
                 // retries after a cooldown).
                 tracing::info!(%from, %file, "source says it can never serve; denying it");
                 d.sources.remove(&from);
-                d.denied.insert(from);
-                self.progress_and_refill(file, now)
+                d.denied.insert(from.clone());
+                let mut actions = vec![DownloadAction::CloseStream { to: from, file }];
+                actions.extend(self.progress_and_refill(file, now));
+                actions
             }
             PeerMessage::ChunkData { file, index, data } => {
                 self.on_chunk_data(file, from, index, data, now)
@@ -693,7 +908,9 @@ impl Downloads {
             // persistently-broken one self-limits to one ask per refresh and
             // never blocks a good source from completing the download.)
             d.sources.remove(&from);
-            return self.progress_and_refill(file, now);
+            let mut actions = vec![DownloadAction::CloseStream { to: from, file }];
+            actions.extend(self.progress_and_refill(file, now));
+            return actions;
         }
         tracing::debug!(blocks = hashes.len(), "block hashes validated");
         d.block_hashes = BlockHashes::Have(hashes);
@@ -702,7 +919,17 @@ impl Downloads {
         }
         // A resume may already have chunks on disk: verify now.
         self.verify_and_collect(file);
-        self.progress_and_refill(file, now)
+        let mut actions = Vec::new();
+        if let Some(d) = self.files.get(&file) {
+            // Notify the file actor so any peer waiting on our partial
+            // block hashes / bitfield is answered immediately.
+            actions.push(DownloadAction::BlocksVerified {
+                file,
+                bitfield: d.store.available(),
+            });
+        }
+        actions.extend(self.progress_and_refill(file, now));
+        actions
     }
 
     fn on_chunk_data(
@@ -723,6 +950,8 @@ impl Downloads {
             src.last_progress = now;
             src.in_flight.remove(&index);
             src.dead_streams = 0;
+            src.snub_count = 0;
+            src.retry_at = 0;
         }
         // Already have it (an endgame duplicate, or a late arrival):
         // discard, and Cancel it at any other source we asked.
@@ -735,7 +964,14 @@ impl Downloads {
             return vec![];
         }
         let mut actions = self.cancel_elsewhere(file, index, &from);
-        self.verify_and_collect(file);
+        if self.verify_and_collect(file) > 0
+            && let Some(d) = self.files.get(&file)
+        {
+            actions.push(DownloadAction::BlocksVerified {
+                file,
+                bitfield: d.store.available(),
+            });
+        }
         actions.extend(self.progress_and_refill(file, now));
         actions
     }
@@ -766,13 +1002,15 @@ impl Downloads {
         actions
     }
 
-    /// Verify any newly-complete blocks; account re-fetched bytes.
-    fn verify_and_collect(&mut self, file: Ed2kHash) {
+    /// Verify any newly-complete blocks; account re-fetched bytes and
+    /// refresh the shared partial-serve bitfield. Returns the number of
+    /// newly verified blocks.
+    fn verify_and_collect(&mut self, file: Ed2kHash) -> u32 {
         let Some(d) = self.files.get_mut(&file) else {
-            return;
+            return 0;
         };
         let BlockHashes::Have(hashes) = &d.block_hashes else {
-            return;
+            return 0;
         };
         match d.store.verify(hashes) {
             Ok(summary) => {
@@ -781,13 +1019,28 @@ impl Downloads {
                 for &block in &summary.mismatched {
                     d.stats.bytes_refetched += d.store.block_size(block);
                 }
+                if summary.newly_verified > 0 {
+                    let available = d.store.available();
+                    if let Ok(mut guard) = d.verified_bitfield.write() {
+                        *guard = available;
+                    }
+                }
+                summary.newly_verified
             }
-            Err(e) => tracing::error!("verify: {e}"),
+            Err(e) => {
+                tracing::error!("verify: {e}");
+                0
+            }
         }
     }
 
-    /// Snub sources silent past the timeout; requeue their in-flight
-    /// chunks (with a Cancel) and re-ask for block hashes if needed.
+    /// Snub sources silent past the timeout: close their data stream
+    /// (sending QUIC `STOP_SENDING` instead of leaving up to 16 MiB
+    /// buffered in the uploader's send window behind a no-op `Cancel`),
+    /// requeue their in-flight chunks, and back them off in place so
+    /// healthy sources take over rather than the next snapshot
+    /// immediately re-adding and re-asking them. Also re-solicits
+    /// sources silent at the block-hash / availability stage.
     fn snub(&mut self, file: Ed2kHash, now: u64) -> Vec<DownloadAction> {
         let Some(d) = self.files.get_mut(&file) else {
             return vec![];
@@ -805,58 +1058,24 @@ impl Downloads {
         for peer in snubbed {
             if let Some(src) = d.sources.get_mut(&peer) {
                 let chunks = drain_in_flight(src, &mut d.stats);
-                tracing::debug!(%peer, requeued = chunks.len(), "snubbing silent source");
-                actions.push(DownloadAction::Send {
-                    to: peer.clone(),
-                    message: PeerMessage::Cancel { file, chunks },
-                });
-                // Drop it; set_sources re-adds (with a fresh clock, and
-                // re-solicited) if it's still a candidate next round.
-                d.sources.remove(&peer);
+                src.snub_count = src.snub_count.saturating_add(1);
+                let backoff = snub_backoff(src.snub_count, timeout);
+                src.retry_at = now.saturating_add(backoff);
+                src.last_progress = now;
+                tracing::debug!(
+                    %peer,
+                    requeued = chunks.len(),
+                    snubs = src.snub_count,
+                    backoff_ms = backoff,
+                    "snubbing silent source; closing its data stream"
+                );
+                actions.push(DownloadAction::CloseStream { to: peer, file });
             }
         }
-        // Solicited-but-silent stall: a source we asked for block hashes /
-        // availability that hasn't fully answered -- still missing its
-        // bitfield (source entries only ever come from synced Ready
-        // peers, so an empty bitfield always means "hasn't advertised
-        // yet", never "has nothing" -- see `progress_and_refill`), or,
-        // while the file is still `Pending`, still missing its
-        // `BlockHashes` reply specifically (`hashes_replied`; tracked
-        // separately from the bitfield -- see `Source::hashes_replied`
-        // for why a non-empty bitfield alone doesn't mean this source
-        // answered our hash request). A source with in-flight chunks is
-        // plainly not stalled, so the chunk-stage snub above already
-        // covers it. Re-ask it.
-        //
-        // This applies whether the file is still `Pending` (the source that
-        // is meant to supply the block hashes themselves went silent) or
-        // already `Have` (a source solicited *after* validation -- e.g. one
-        // that joined to replace a departed driver, per
-        // `progress_and_refill`'s post-`Have` solicitation -- went silent
-        // instead). Gating this only on `Pending` left the post-`Have` case
-        // uncovered: a solicited source with a lost reply kept
-        // `solicited=true` and an empty bitfield forever, never re-asked
-        // (the flag latches, cleared only by removing the source) and never
-        // snubbed (empty in-flight) -- a permanent wedge if it ends up the
-        // only surviving source. Re-soliciting in place (rather than
-        // dropping and waiting for `set_sources` to re-add) recovers even
-        // with no state snapshots, since the file actor's own timer drives
-        // `tick`.
-        //
-        // A source that never answers *at all* -- e.g. a manual mapping to
-        // a different encode, which `serve_block_hashes` silently refuses
-        // to serve under this file's identity by design -- would otherwise
-        // be re-asked every timeout forever, spending bandwidth on a source
-        // that can never succeed. Cap it at `MAX_SOLICIT_ATTEMPTS`: past
-        // that, back off for `GIVE_UP_COOLDOWN_MULTIPLIER` timeouts before
-        // resetting the budget and asking again. This is a self-contained
-        // backoff, not a drop -- see `Source::solicit_attempts` for why an
-        // outright removal here is not safe to rely on an external caller
-        // to undo.
         let need_hashes = matches!(d.block_hashes, BlockHashes::Pending);
         for (peer, src) in d.sources.iter_mut() {
             let still_missing_something =
-                src.bitfield.count_ones() == 0 || (need_hashes && !src.hashes_replied);
+                !src.bitfield_received || (need_hashes && !src.hashes_replied);
             if !(src.solicited && src.in_flight.is_empty() && still_missing_something) {
                 continue;
             }
@@ -935,7 +1154,7 @@ impl Downloads {
         // come from synced Ready peers (complete holders), so an empty
         // bitfield means "hasn't advertised yet", never "has nothing".
         for (peer, src) in d.sources.iter_mut() {
-            if !src.solicited && src.bitfield.count_ones() == 0 {
+            if !src.solicited && !src.bitfield_received {
                 src.solicited = true;
                 actions.push(DownloadAction::Send {
                     to: peer.clone(),
@@ -951,11 +1170,13 @@ impl Downloads {
 
         // Progress write on change — of the verified fraction *or* of
         // playability (the anchor from `set_sources` moves between
-        // verify passes, so either can change alone).
+        // verify passes, so either can change alone). The first report
+        // after block-hash validation announces `0%` so seeders become
+        // discoverable as partial sources right away.
         let bps = d.store.progress_bps();
         let playable = d.store.playable_from(d.play_chunk);
-        if bps != d.last_progress_bps || playable != d.last_playable {
-            d.last_progress_bps = bps;
+        if d.last_progress_bps != Some(bps) || playable != d.last_playable {
+            d.last_progress_bps = Some(bps);
             d.last_playable = playable;
             actions.push(DownloadAction::Progress {
                 file,
@@ -1006,7 +1227,11 @@ impl Downloads {
                 .sources
                 .keys()
                 .any(|p| budget.get(p).copied().unwrap_or(0) < depth);
-            if !has_budget {
+            let has_demotable_fallback = d.sources.values().any(|s| s.preferred)
+                && d.sources
+                    .values()
+                    .any(|s| !s.preferred && !s.in_flight.is_empty());
+            if !has_budget && !has_demotable_fallback {
                 if !urgent_sweep {
                     continue;
                 }
@@ -1073,6 +1298,32 @@ fn drain_in_flight(src: &mut Source, stats: &mut TransferStats) -> Vec<u32> {
 /// (see [`Downloads::plan_all`]); every chunk committed here is added
 /// to it, so a lower-priority file planned later in the same pass sees
 /// this file's requests.
+/// Whether at least one preferred source (e.g. a colocated seeder) is
+/// healthy and should be used exclusively, holding fallback sources
+/// (interactive peers on slow home uplinks) in reserve.
+fn preferred_active(d: &Download, config: &DownloadConfig, now: u64, needed: &[u32]) -> bool {
+    d.sources.values().any(|s| {
+        if !s.preferred {
+            return false;
+        }
+        // Backed off (snubbed or dying streams) or failed a solicitation
+        // timeout (e.g. an older seeder that doesn't serve partials, or
+        // a dead transfer link): let fallback take over.
+        if now < s.retry_at || s.solicit_attempts > 0 {
+            return false;
+        }
+        if !s.partial {
+            return true;
+        }
+        // A partial preferred source stays active while it either still
+        // holds verified chunks we need right now, or has grown/delivered
+        // within `preferred_stall_timeout_millis`.
+        let has_needed = needed.iter().any(|&c| s.bitfield.get(c));
+        let last_activity = s.last_progress.max(s.last_bitfield_growth);
+        has_needed || now.saturating_sub(last_activity) < config.preferred_stall_timeout_millis
+    })
+}
+
 fn plan_requests(
     d: &mut Download,
     config: &DownloadConfig,
@@ -1085,6 +1336,31 @@ fn plan_requests(
     if needed.is_empty() {
         return vec![];
     }
+
+    let mut actions = Vec::new();
+    let prefer_only = preferred_active(d, config, now, &needed);
+    if prefer_only {
+        // A preferred source (seeder) is active: close any open stream to
+        // fallback (interactive) peers and release their in-flight slots
+        // so a sole interactive uploader stops transmitting immediately.
+        let mut demoted: Vec<PeerId> = d
+            .sources
+            .iter()
+            .filter(|(_, s)| !s.preferred && !s.in_flight.is_empty())
+            .map(|(p, _)| p.clone())
+            .collect();
+        demoted.sort();
+        for peer in demoted {
+            if let Some(src) = d.sources.get_mut(&peer) {
+                let drained = drain_in_flight(src, &mut d.stats);
+                if let Some(used) = budget.get_mut(&peer) {
+                    *used = used.saturating_sub(drained.len());
+                }
+                actions.push(DownloadAction::CloseStream { to: peer, file });
+            }
+        }
+    }
+
     // Endgame once the remaining work fits in one global pipeline:
     // everything left is urgent.
     let endgame = (needed.len() as u32) <= config.pipeline_depth;
@@ -1119,9 +1395,12 @@ fn plan_requests(
         })
         .collect();
 
-    // Rarity: how many sources advertise each needed chunk.
+    // Rarity: how many eligible sources advertise each needed chunk.
     let mut rarity: HashMap<u32, u32> = HashMap::new();
     for src in d.sources.values() {
+        if prefer_only && !src.preferred {
+            continue;
+        }
         for &c in &needed {
             if src.bitfield.get(c) {
                 *rarity.entry(c).or_insert(0) += 1;
@@ -1138,11 +1417,15 @@ fn plan_requests(
         .flat_map(|s| s.in_flight.iter().copied())
         .collect();
 
-    // Deterministic source order (peer id) so the plan is reproducible.
+    // Deterministic source order: preferred sources first, then peer id,
+    // so preferred sources never lose a `max_sources` slot to fallbacks.
     let mut peers: Vec<PeerId> = d.sources.keys().cloned().collect();
-    peers.sort();
+    peers.sort_by(|a, b| {
+        let ap = d.sources.get(a).is_some_and(|s| s.preferred);
+        let bp = d.sources.get(b).is_some_and(|s| s.preferred);
+        bp.cmp(&ap).then_with(|| a.cmp(b))
+    });
 
-    let mut actions = Vec::new();
     let active_cap = config.max_sources as usize;
     for (rank, peer) in peers.into_iter().enumerate() {
         // Cap concurrent sources (deterministic by id) for bulk work;
@@ -1153,8 +1436,11 @@ fn plan_requests(
         let Some(src) = d.sources.get(&peer) else {
             continue;
         };
-        // Backing off a source whose streams keep dying: nothing for it,
-        // not even urgent work (`Source::retry_at`).
+        if prefer_only && !src.preferred {
+            continue;
+        }
+        // Backing off a source whose streams keep dying or that was
+        // recently snubbed: nothing for it, not even urgent work.
         if now < src.retry_at {
             continue;
         }
@@ -1219,6 +1505,14 @@ fn plan_requests(
             continue;
         }
         if let Some(src) = d.sources.get_mut(&peer) {
+            // Re-arm the snub clock when transitioning from idle to
+            // in-flight (e.g. after snub backoff or while a partial
+            // seeder was waiting for its next block to verify). Never
+            // touch it while chunks are already in flight, or trickle
+            // refills would defeat the snub timeout.
+            if src.in_flight.is_empty() {
+                src.last_progress = now;
+            }
             for &c in &take {
                 src.in_flight.insert(c);
             }
@@ -1687,6 +1981,7 @@ mod tests {
             // Snub out of the way: this pins the urgency rule alone.
             snub_timeout_millis: 600_000,
             urgent_age_millis: 5_000,
+            ..DownloadConfig::default()
         };
         let (mut downloads, a, b, seed, _dir) = duo_with_a_filled(config);
         b.serve_hashes(&mut downloads, &seed, 1002);
@@ -1720,6 +2015,7 @@ mod tests {
             max_sources: 4,
             snub_timeout_millis: 600_000,
             urgent_age_millis: 5_000,
+            ..DownloadConfig::default()
         };
         let (mut downloads, a, b, seed, _dir) = duo_with_a_filled(config);
         b.serve_hashes(&mut downloads, &seed, 1002);
@@ -2092,11 +2388,12 @@ mod tests {
             }
             actions = next;
         }
-        // One report per verified block: block 0 alone is not playable
-        // (the window reaches into block 1), blocks 0+1 are.
+        // Initial 0% announcement on block-hash validation, then one
+        // report per verified block: block 0 alone is not playable (the
+        // window reaches into block 1), blocks 0+1 are.
         assert_eq!(
             progress.iter().map(|p| p.1).collect::<Vec<_>>(),
-            vec![false, true],
+            vec![false, false, true],
             "progress reports: {progress:?}"
         );
 
@@ -2125,13 +2422,14 @@ mod tests {
     }
 
     #[test]
-    fn a_snubbed_source_is_dropped_and_its_chunks_requeued() {
+    fn a_snubbed_source_closes_its_stream_backs_off_and_requeues_chunks() {
         let config = DownloadConfig {
             pipeline_depth: 4,
             max_sources: 4,
             snub_timeout_millis: 30_000,
             // Urgency off: this test pins the snub path in isolation.
             urgent_age_millis: u64::MAX,
+            ..DownloadConfig::default()
         };
         let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
         r.downloads.start(
@@ -2161,8 +2459,6 @@ mod tests {
                 1200,
             );
         }
-        let before: HashSet<u32> = requests(&[]).into_iter().flat_map(|(_, c)| c).collect();
-        let _ = before;
         // 'fast' delivers a chunk at t=2000; 'slow' stays silent.
         r.downloads.on_peer_message(
             peer("fast"),
@@ -2173,24 +2469,32 @@ mod tests {
             },
             2000,
         );
-        // Tick well past the snub timeout: 'slow' is dropped, its chunks
-        // Cancelled and requeued; 'fast' survives.
+        // Tick well past the snub timeout: 'slow' has its stream closed
+        // (STOP_SENDING cancels QUIC-buffered bytes, unlike a Cancel on
+        // the open stream), backs off so it does not immediately re-grab
+        // chunks on the same tick or the next set_sources refresh, and
+        // its chunks are requeued.
         let actions = r.downloads.tick(40_000);
-        let cancels: Vec<&DownloadAction> = actions
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a,
-                    DownloadAction::Send {
-                        message: PeerMessage::Cancel { .. },
-                        ..
-                    }
-                )
-            })
-            .collect();
         assert!(
-            !cancels.is_empty(),
-            "snubbed source's chunks must be cancelled"
+            actions.iter().any(|a| matches!(
+                a,
+                DownloadAction::CloseStream { to, file }
+                    if to.to_string() == "slow" && *file == r.file
+            )),
+            "snubbed source must close its data stream: {actions:?}"
+        );
+        assert!(
+            !requests(&actions).iter().any(|(p, _)| p == "slow"),
+            "snubbed source must back off rather than immediately re-request: {actions:?}"
+        );
+        // A session snapshot refresh right after snub must NOT wipe the
+        // backoff and re-ask 'slow' immediately.
+        let refresh = r
+            .downloads
+            .set_sources(r.file, vec![peer("slow"), peer("fast")], 0, 40_100);
+        assert!(
+            !requests(&refresh).iter().any(|(p, _)| p == "slow"),
+            "set_sources must preserve snub backoff: {refresh:?}"
         );
         let stats = r.downloads.stats(&r.file).unwrap();
         assert!(stats.chunks_requeued > 0);
@@ -2211,6 +2515,7 @@ mod tests {
             snub_timeout_millis: 30_000,
             // Urgency off: this test pins the requeue path in isolation.
             urgent_age_millis: u64::MAX,
+            ..DownloadConfig::default()
         };
         // 2 blocks ≈ 77 chunks: more than one 64-chunk window, so the
         // plan is bulk mode with a genuinely full window on one source.
@@ -2284,6 +2589,7 @@ mod tests {
             // and urgency must rescue the window on its own.
             snub_timeout_millis: 600_000,
             urgent_age_millis: 5_000,
+            ..DownloadConfig::default()
         };
         let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
         let mut t: u64 = 1_000;
@@ -2397,6 +2703,7 @@ mod tests {
             max_sources: 4,
             snub_timeout_millis: 30_000,
             urgent_age_millis: 5_000,
+            ..DownloadConfig::default()
         };
         let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
         let mut t: u64 = 1_000;
@@ -2734,7 +3041,9 @@ mod tests {
         );
 
         // The holder retracts its Ready: the session stops offering it.
-        let actions = r.downloads.set_sources(r.file, vec![], 0, 1200);
+        let actions = r
+            .downloads
+            .set_sources(r.file, Vec::<PeerId>::new(), 0, 1200);
         assert!(block_hash_requests(&actions).is_empty());
 
         // It re-resolves a genuine copy and advertises Ready afresh.
@@ -3146,5 +3455,638 @@ mod tests {
                 t - start
             );
         }
+    }
+
+    #[test]
+    fn preferred_ready_seeder_is_used_exclusively_over_fallback_peer() {
+        let config = DownloadConfig {
+            pipeline_depth: 8,
+            max_sources: 4,
+            urgent_age_millis: 5_000,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        let sources = vec![
+            DownloadSource::preferred_ready(tsugumi.clone()),
+            DownloadSource::ready(dagger.clone()),
+        ];
+        r.downloads.set_priority(vec![r.file], Some(r.file));
+        let mut actions = r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            sources,
+            0,
+            1_000,
+        );
+        let mut t = 1_000u64;
+        let mut completed = None;
+        for _ in 0..10_000 {
+            let mut next = Vec::new();
+            for action in &actions {
+                match action {
+                    DownloadAction::Complete { path, .. } => completed = Some(path.clone()),
+                    DownloadAction::Send { to, message } => match message {
+                        PeerMessage::BlockHashRequest { file } => {
+                            let file = *file;
+                            t += 1;
+                            next.extend(r.downloads.on_peer_message(
+                                to.clone(),
+                                PeerMessage::BlockHashes {
+                                    file,
+                                    hashes: r.hash.blocks.clone(),
+                                },
+                                t,
+                            ));
+                            let bf = r.full_bitfield();
+                            t += 1;
+                            next.extend(r.downloads.on_peer_message(
+                                to.clone(),
+                                PeerMessage::FileAvailability { file, bitfield: bf },
+                                t,
+                            ));
+                        }
+                        PeerMessage::ChunkRequest { file, chunks } => {
+                            assert_eq!(
+                                to.to_string(),
+                                "tsugumi",
+                                "healthy preferred seeder must absorb all requests, not fallback {to}"
+                            );
+                            let file = *file;
+                            for &c in chunks {
+                                let data = r.chunk(c);
+                                t += 1;
+                                next.extend(r.downloads.on_peer_message(
+                                    to.clone(),
+                                    PeerMessage::ChunkData {
+                                        file,
+                                        index: c,
+                                        data,
+                                    },
+                                    t,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if completed.is_some() || next.is_empty() {
+                break;
+            }
+            actions = next;
+        }
+        let path = completed.expect("download completes solely via preferred seeder");
+        assert_eq!(std::fs::read(path).unwrap(), r.bytes);
+    }
+
+    #[test]
+    fn preferred_partial_seeder_holds_floor_with_empty_bitfield_and_streams_blocks() {
+        let cpb = dessplay_core::net::CHUNKS_PER_BLOCK as u32;
+        let config = DownloadConfig {
+            pipeline_depth: 8,
+            max_sources: 4,
+            snub_timeout_millis: 30_000,
+            preferred_stall_timeout_millis: 180_000,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        let sources = vec![
+            DownloadSource::preferred_partial(tsugumi.clone()),
+            DownloadSource::ready(dagger.clone()),
+        ];
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            sources,
+            0,
+            1_000,
+        );
+        // Both answer solicitation; dagger has the full file, tsugumi
+        // currently has 0 verified blocks (empty bitfield).
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_100,
+        );
+        let acts = r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+        assert!(
+            requests(&acts).is_empty(),
+            "fallback dagger must wait while preferred partial tsugumi is being solicited: {acts:?}"
+        );
+        r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_200,
+        );
+        let empty_bf = Bitfield::new(chunk_count(r.hash.size_bytes));
+        let acts = r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: empty_bf,
+            },
+            1_200,
+        );
+        assert!(
+            requests(&acts).is_empty(),
+            "neither peer should be asked while preferred partial has 0 verified blocks yet: {acts:?}"
+        );
+
+        // 50s pass (well past 30s snub_timeout, below 180s stall timeout):
+        // tsugumi must NOT be re-solicited (it already answered with an
+        // empty bitfield) and dagger must stay idle.
+        let tick_acts = r.downloads.tick(51_200);
+        assert!(
+            requests(&tick_acts).is_empty(),
+            "dagger must stay idle while tsugumi is within stall timeout: {tick_acts:?}"
+        );
+        assert!(
+            !tick_acts.iter().any(|a| matches!(
+                a,
+                DownloadAction::Send {
+                    to,
+                    message: PeerMessage::BlockHashRequest { .. }
+                } if to == &tsugumi
+            )),
+            "partial seeder that sent an empty bitfield must not be re-solicited as silent: {tick_acts:?}"
+        );
+
+        // At t=52_000, tsugumi verifies block 0 and pushes its updated bitfield.
+        let mut block0_bf = Bitfield::new(chunk_count(r.hash.size_bytes));
+        for c in 0..cpb {
+            block0_bf.set(c);
+        }
+        let acts = r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: block0_bf,
+            },
+            52_000,
+        );
+        let reqs = requests(&acts);
+        assert!(
+            !reqs.is_empty() && reqs.iter().all(|(p, _)| p == "tsugumi"),
+            "tsugumi must immediately receive block 0 requests: {acts:?}"
+        );
+
+        // 1s later: tsugumi's snub clock must have been re-armed at t=52_000
+        // when in_flight went from empty -> non-empty (not stuck at t=1_200).
+        let after = r.downloads.tick(53_000);
+        assert!(
+            !after
+                .iter()
+                .any(|a| matches!(a, DownloadAction::CloseStream { to, .. } if to == &tsugumi)),
+            "tsugumi must not be falsely snubbed 1s after resuming from idle: {after:?}"
+        );
+    }
+
+    #[test]
+    fn preferred_seeder_arrival_demotes_in_flight_fallback_and_closes_its_stream() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let dagger = peer("dagger");
+        let tsugumi = peer("tsugumi");
+
+        // Startup race: initially only dagger is known; chunks go in flight.
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![DownloadSource::ready(dagger.clone())],
+            0,
+            1_000,
+        );
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_100,
+        );
+        let init_acts = r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+        assert!(
+            requests(&init_acts).iter().any(|(p, _)| p == "dagger"),
+            "dagger should start serving before tsugumi arrives"
+        );
+
+        // Tsugumi announces Downloading (0%) and enters the source list.
+        let demote_acts = r.downloads.set_sources(
+            r.file,
+            vec![
+                DownloadSource::preferred_partial(tsugumi.clone()),
+                DownloadSource::ready(dagger.clone()),
+            ],
+            0,
+            1_500,
+        );
+        assert!(
+            demote_acts.iter().any(|a| matches!(
+                a,
+                DownloadAction::CloseStream { to, file } if to == &dagger && *file == r.file
+            )),
+            "preferred seeder arrival must demote and close in-flight fallback stream: {demote_acts:?}"
+        );
+        assert!(
+            !requests(&demote_acts).iter().any(|(p, _)| p == "dagger"),
+            "demoted fallback must not be re-requested: {demote_acts:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_unlocks_when_preferred_departs() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![
+                DownloadSource::preferred_partial(tsugumi.clone()),
+                DownloadSource::ready(dagger.clone()),
+            ],
+            0,
+            1_000,
+        );
+        for p in [&dagger, &tsugumi] {
+            r.downloads.on_peer_message(
+                p.clone(),
+                PeerMessage::BlockHashes {
+                    file: r.file,
+                    hashes: r.hash.blocks.clone(),
+                },
+                1_100,
+            );
+        }
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+        r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: Bitfield::new(chunk_count(r.hash.size_bytes)),
+            },
+            1_100,
+        );
+
+        // Tsugumi disconnects / leaves the source set.
+        let acts = r.downloads.set_sources(
+            r.file,
+            vec![DownloadSource::ready(dagger.clone())],
+            0,
+            2_000,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                DownloadAction::CloseStream { to, file } if to == &tsugumi && *file == r.file
+            )),
+            "removed preferred source must close its stream: {acts:?}"
+        );
+        assert!(
+            requests(&acts).iter().any(|(p, _)| p == "dagger"),
+            "fallback dagger must unlock immediately when preferred departs: {acts:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_unlocks_when_preferred_is_snubbed() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            snub_timeout_millis: 30_000,
+            urgent_age_millis: u64::MAX,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![
+                DownloadSource::preferred_ready(tsugumi.clone()),
+                DownloadSource::ready(dagger.clone()),
+            ],
+            0,
+            1_000,
+        );
+        for p in [&dagger, &tsugumi] {
+            r.downloads.on_peer_message(
+                p.clone(),
+                PeerMessage::BlockHashes {
+                    file: r.file,
+                    hashes: r.hash.blocks.clone(),
+                },
+                1_100,
+            );
+            r.downloads.on_peer_message(
+                p.clone(),
+                PeerMessage::FileAvailability {
+                    file: r.file,
+                    bitfield: r.full_bitfield(),
+                },
+                1_100,
+            );
+        }
+        // Tsugumi goes silent past snub_timeout: closes stream, enters
+        // backoff, and unlocks dagger immediately.
+        let acts = r.downloads.tick(40_000);
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, DownloadAction::CloseStream { to, .. } if to == &tsugumi)),
+            "snubbed preferred must close its stream: {acts:?}"
+        );
+        assert!(
+            requests(&acts).iter().any(|(p, _)| p == "dagger"),
+            "fallback dagger must unlock when preferred is snubbed: {acts:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_unlocks_when_preferred_fails_solicitation() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            snub_timeout_millis: 30_000,
+            preferred_stall_timeout_millis: 180_000,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![
+                DownloadSource::preferred_partial(tsugumi.clone()),
+                DownloadSource::ready(dagger.clone()),
+            ],
+            0,
+            1_000,
+        );
+        // Dagger answers normally; tsugumi (e.g. an older binary that
+        // doesn't serve partials) ignores BlockHashRequest completely.
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_100,
+        );
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+
+        // After 1 snub_timeout (30s, far shorter than the 180s stall
+        // timeout), tsugumi fails solicitation and dagger unlocks.
+        let acts = r.downloads.tick(32_000);
+        assert!(
+            requests(&acts).iter().any(|(p, _)| p == "dagger"),
+            "fallback dagger must unlock after one solicitation timeout on a silent seeder: {acts:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_unlocks_when_preferred_stalls_past_stall_timeout() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            snub_timeout_millis: 30_000,
+            preferred_stall_timeout_millis: 180_000,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let tsugumi = peer("tsugumi");
+        let dagger = peer("dagger");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![
+                DownloadSource::preferred_partial(tsugumi.clone()),
+                DownloadSource::ready(dagger.clone()),
+            ],
+            0,
+            1_000,
+        );
+        for p in [&dagger, &tsugumi] {
+            r.downloads.on_peer_message(
+                p.clone(),
+                PeerMessage::BlockHashes {
+                    file: r.file,
+                    hashes: r.hash.blocks.clone(),
+                },
+                1_100,
+            );
+        }
+        r.downloads.on_peer_message(
+            dagger.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+        r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: Bitfield::new(chunk_count(r.hash.size_bytes)),
+            },
+            1_100,
+        );
+
+        // Still within stall timeout at +170s: dagger stays idle.
+        assert!(requests(&r.downloads.tick(171_000)).is_empty());
+
+        // Past stall timeout (+180s): tsugumi never grew its bitfield, so
+        // dagger unlocks.
+        let acts = r.downloads.tick(182_000);
+        assert!(
+            requests(&acts).iter().any(|(p, _)| p == "dagger"),
+            "fallback dagger must unlock once preferred partial stalls past stall timeout: {acts:?}"
+        );
+    }
+
+    #[test]
+    fn preferred_partial_to_ready_transition_resolicits_complete_bitfield() {
+        let cpb = dessplay_core::net::CHUNKS_PER_BLOCK as u32;
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, DownloadConfig::default());
+        let tsugumi = peer("tsugumi");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![DownloadSource::preferred_partial(tsugumi.clone())],
+            0,
+            1_000,
+        );
+        r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_100,
+        );
+        let mut partial_bf = Bitfield::new(chunk_count(r.hash.size_bytes));
+        for c in 0..cpb {
+            partial_bf.set(c);
+        }
+        r.downloads.on_peer_message(
+            tsugumi.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: partial_bf,
+            },
+            1_100,
+        );
+
+        // Tsugumi finishes downloading and transitions partial -> ready
+        // while our known bitfield for it is still incomplete.
+        let acts = r.downloads.set_sources(
+            r.file,
+            vec![DownloadSource::preferred_ready(tsugumi.clone())],
+            0,
+            2_000,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                DownloadAction::Send {
+                    to,
+                    message: PeerMessage::BlockHashRequest { file }
+                } if to == &tsugumi && *file == r.file
+            )),
+            "partial -> ready with incomplete bitfield must re-solicit: {acts:?}"
+        );
+    }
+
+    #[test]
+    fn snubbed_lone_source_rearms_clock_after_backoff_expires() {
+        let config = DownloadConfig {
+            pipeline_depth: 4,
+            max_sources: 4,
+            snub_timeout_millis: 30_000,
+            urgent_age_millis: u64::MAX,
+            ..DownloadConfig::default()
+        };
+        let mut r = rig(2 * ED2K_BLOCK_SIZE as usize, config);
+        let seed = peer("seed");
+        r.downloads.start(
+            r.file,
+            r.hash.size_bytes,
+            r.hash.root,
+            r.path.clone(),
+            vec![seed.clone()],
+            0,
+            1_000,
+        );
+        r.downloads.on_peer_message(
+            seed.clone(),
+            PeerMessage::BlockHashes {
+                file: r.file,
+                hashes: r.hash.blocks.clone(),
+            },
+            1_100,
+        );
+        r.downloads.on_peer_message(
+            seed.clone(),
+            PeerMessage::FileAvailability {
+                file: r.file,
+                bitfield: r.full_bitfield(),
+            },
+            1_100,
+        );
+
+        // Snubbed at t=32_000 (snub_count = 1, backoff = timeout/30 = 1s -> until 33_000).
+        let snub_acts = r.downloads.tick(32_000);
+        assert!(
+            snub_acts
+                .iter()
+                .any(|a| matches!(a, DownloadAction::CloseStream { to, .. } if to == &seed))
+        );
+        assert!(requests(&snub_acts).is_empty());
+
+        // Still backed off at t=32_500.
+        assert!(requests(&r.downloads.tick(32_500)).is_empty());
+
+        // Backoff expires at t=33_000: seed is re-asked.
+        let retry_acts = r.downloads.tick(33_000);
+        assert!(
+            requests(&retry_acts).iter().any(|(p, _)| p == "seed"),
+            "seed must be re-asked once snub backoff expires: {retry_acts:?}"
+        );
+
+        // 500ms later, seed must NOT be immediately re-snubbed (its
+        // last_progress clock was re-armed to 33_000 on re-entry).
+        let next_tick = r.downloads.tick(33_500);
+        assert!(
+            !next_tick
+                .iter()
+                .any(|a| matches!(a, DownloadAction::CloseStream { .. })),
+            "re-asked source must get a fresh snub_timeout window: {next_tick:?}"
+        );
     }
 }

@@ -121,6 +121,7 @@ fn test_config() -> DownloadConfig {
         max_sources: 3,
         snub_timeout_millis: 200,
         urgent_age_millis: 150,
+        preferred_stall_timeout_millis: 1_000,
     }
 }
 
@@ -266,6 +267,8 @@ proptest! {
             let mut next = Vec::new();
             for action in &actions {
                 match action {
+                    DownloadAction::CloseStream { .. } => {}
+                    DownloadAction::BlocksVerified { .. } => {}
                     DownloadAction::Complete { file, path, .. } => {
                         completed.insert(*file, path.clone());
                     }
@@ -439,6 +442,10 @@ impl BudgetHarness {
                         }
                         _ => {}
                     },
+                    DownloadAction::CloseStream { to, file } => {
+                        self.owed.remove(&(to, file));
+                    }
+                    DownloadAction::BlocksVerified { .. } => {}
                     DownloadAction::Complete { file, path, .. } => {
                         // The scheduler dropped the download's state
                         // (sources and their in-flight included); drop

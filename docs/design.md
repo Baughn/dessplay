@@ -3049,10 +3049,28 @@ which clients are seeders.
   shows them on a separate dim line ("seeders: nas").
 - **Auto-fetches everything.** A seeder downloads every playlist entry as it
   is added: unwatched entries first, anchored at now-playing exactly like an
-  interactive client's pre-fetch order, watched back-catalog last. It is the
-  durable seed for the group: whoever adds a file can go offline once the
-  seeder has it. The primary seeder is colocated with the rendezvous server
+  interactive client's pre-fetch order, watched back-catalog last. For
+  `now_playing`, it anchors its 20% sequential fetch window on the group's
+  earliest loaded position (or saved resume position) so mid-episode resumes
+  pull the needed window first. It is the durable seed for the group: whoever
+  adds a file can go offline once the seeder has it. The primary seeder is
+  colocated with the rendezvous server
   (why: [decisions](decisions.md#primary-seeder-is-colocated-with-the-rendezvous-server)).
+- **Relays partial files incrementally.** As soon as a seeder validates a
+  downloading file's ed2k block hashes, it advertises `Downloading` (at 0%)
+  and serves verified ed2k blocks incrementally to interactive peers as each
+  block verifies (pushing updated availability bitfields at most once per
+  second). Interactive clients prefer present `Role::Seeder` sources — both
+  `Ready` and actively `Downloading` — over interactive peers, demoting any
+  in-flight interactive fallback when a seeder appears and falling back
+  automatically to interactive `Ready` peers if no seeder is available,
+  responsive, or making progress. A file held by one interactive peer thus
+  crosses that peer's uplink once (to the seeder) and fans out from the
+  seeder to everyone else. Seeders themselves pull only from `Ready` peers
+  (preferring other `Ready` seeders over interactive peers, never from
+  partial seeders). Non-serving `Role::Seeder` clients that write no
+  `FileAvailability` (such as the oracle) are excluded as transfer sources
+  (why: [decisions](decisions.md#seeder-relayed-fanout-and-snub-stream-close-2026-12-22)).
 - **Indexes its library daily.** Like every client the seeder maintains a hash
   index of its media roots (see [Media Library Scanning](#media-library-scanning))
   and feeds new hashes into the `lookup_requests` set, contributing its (often

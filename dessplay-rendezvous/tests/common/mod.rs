@@ -607,11 +607,13 @@ pub async fn epoch_of<S: SnapshotSource>(handle: &S) -> Epoch {
 }
 
 pub async fn snapshot_of<S: SnapshotSource>(handle: &S) -> ClientSnapshot {
-    ClientSnapshot {
-        view: view_of(handle).await,
-        peers: handle.peers_rx().borrow().clone(),
-        epoch: epoch_of(handle).await,
-    }
+    // Bind `peers` before awaiting `epoch_of` so the `watch::Ref` read
+    // guard is dropped before the yield; holding it across `.await`
+    // deadlocks `watch::Sender::send` on the single-threaded runtime.
+    let view = view_of(handle).await;
+    let peers = handle.peers_rx().borrow().clone();
+    let epoch = epoch_of(handle).await;
+    ClientSnapshot { view, peers, epoch }
 }
 
 pub async fn mutate<S: SnapshotSource>(handle: &S, mutation: Mutation) {

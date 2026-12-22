@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::actors::network::Clock;
 use crate::config::CacheRetention;
-use crate::download::{DownloadAction, DownloadConfig, Downloads};
+use crate::download::{DownloadAction, DownloadConfig, DownloadSource, Downloads};
 use crate::storage::{CacheEntry, SeriesKey, Storage, WatchRecord};
 use crate::torrent::engine::{TorrentEngine, TorrentImportId};
 use crate::torrent::nyaa::{self, NyaaBrowseResult, NyaaSource, TorrentPieces};
@@ -776,6 +776,22 @@ impl FileCommand {
         sources: Vec<dessplay_core::net::PeerId>,
         play_chunk: u32,
     ) -> Self {
+        Self::fetch_only_sources(
+            file,
+            size_bytes,
+            sources.into_iter().map(DownloadSource::ready).collect(),
+            play_chunk,
+        )
+    }
+
+    /// Like [`Self::fetch_only`], carrying explicit source preference and
+    /// partial flags (seeder-relayed fanout).
+    pub fn fetch_only_sources(
+        file: Ed2kHash,
+        size_bytes: u64,
+        sources: Vec<DownloadSource>,
+        play_chunk: u32,
+    ) -> Self {
         FileCommand::SetDownloads {
             wanted: vec![WantedDownload {
                 file,
@@ -807,10 +823,10 @@ pub struct WantedDownload {
 pub struct DownloadFetch {
     /// File size, for chunk/block geometry.
     pub size_bytes: u64,
-    /// Candidate source peers (present peers that have it). Empty is
-    /// the ordinary awaiting-source state; a refresh with fewer peers
-    /// drops the departed ones.
-    pub sources: Vec<dessplay_core::net::PeerId>,
+    /// Candidate source peers (present peers that hold or are seeding it).
+    /// Empty is the ordinary awaiting-source state; a refresh with fewer
+    /// peers drops the departed ones.
+    pub sources: Vec<DownloadSource>,
     /// Playback chunk anchor for the sequential window.
     pub play_chunk: u32,
 }
@@ -969,6 +985,22 @@ struct Actor {
     /// progress throttle (it gates the group) and the false→true edge
     /// hands the session the partial file to load.
     last_playable_written: HashMap<Ed2kHash, bool>,
+    /// Peers that solicited `BlockHashRequest` while our active download
+    /// was still awaiting block hashes from its own upstream source: once
+    /// our hashes validate, they immediately receive `BlockHashes` +
+    /// `FileAvailability` and move into `bitfield_subscribers`.
+    pending_hash_subscribers: HashMap<Ed2kHash, HashSet<PeerId>>,
+    /// Peers pulling from an active partial download (seeder-relayed
+    /// fanout): receive incremental verified-only `FileAvailability`
+    /// bitfields as ed2k blocks verify (≤1/s, plus immediate on first
+    /// verified block and completion).
+    bitfield_subscribers: HashMap<Ed2kHash, HashSet<PeerId>>,
+    /// Last shared-clock millis an incremental `FileAvailability` push
+    /// went out for `file` (≤1/s throttle).
+    last_bitfield_push_at: HashMap<Ed2kHash, u64>,
+    /// Active downloads with newly verified blocks whose subscriber push
+    /// was deferred by the ≤1/s throttle (flushed in `on_tick`).
+    bitfield_dirty: HashSet<Ed2kHash>,
     /// Library-scan files still awaiting a hash (FIFO, one at a time).
     scan_worklist: std::collections::VecDeque<ScanItem>,
     /// New or changed library files whose stamp has not yet held still
@@ -1426,6 +1458,10 @@ impl Actor {
             upload: Arc::new(UploadPacer::new(config.upload_limit)),
             last_progress_at: HashMap::new(),
             last_playable_written: HashMap::new(),
+            pending_hash_subscribers: HashMap::new(),
+            bitfield_subscribers: HashMap::new(),
+            last_bitfield_push_at: HashMap::new(),
+            bitfield_dirty: HashSet::new(),
             scan_pending_commits: Vec::new(),
             scan_worklist: std::collections::VecDeque::new(),
             scan_settling: HashMap::new(),
@@ -1597,6 +1633,7 @@ impl Actor {
     async fn on_tick(&mut self) {
         let actions = self.downloads.tick((self.clock)());
         self.run_download_actions(actions).await;
+        self.flush_dirty_bitfields().await;
         self.poll_nyaa_imports().await;
         self.poll_rechecks().await;
         if self.walks.events_due(tokio::time::Instant::now()) {
@@ -2103,13 +2140,15 @@ impl Actor {
         }
     }
 
-    /// Apply the scheduler's actions: relay messages, write progress
-    /// (≤1/s), and record completions as servable local copies.
+    /// Apply the scheduler's actions: relay messages, close streams,
+    /// push partial bitfield updates, write progress (≤1/s), and record
+    /// completions as servable local copies.
     async fn run_download_actions(&mut self, actions: Vec<DownloadAction>) {
         if !actions.is_empty() {
             self.note_transfer_activity();
         }
-        for action in actions {
+        let mut queue: std::collections::VecDeque<DownloadAction> = actions.into();
+        while let Some(action) = queue.pop_front() {
             match action {
                 DownloadAction::Send { to, message } => {
                     // The outgoing edge of every download request funnels
@@ -2136,12 +2175,20 @@ impl Actor {
                     // everything else the relay stream.
                     match message {
                         PeerMessage::ChunkRequest { file, chunks } => {
-                            self.send_on_stream(to, file, ChunkControl::Request(chunks))
-                                .await;
+                            if let Some(follow_up) = self
+                                .send_on_stream(to, file, ChunkControl::Request(chunks))
+                                .await
+                            {
+                                queue.extend(follow_up);
+                            }
                         }
                         PeerMessage::Cancel { file, chunks } => {
-                            self.send_on_stream(to, file, ChunkControl::Cancel(chunks))
-                                .await;
+                            if let Some(follow_up) = self
+                                .send_on_stream(to, file, ChunkControl::Cancel(chunks))
+                                .await
+                            {
+                                queue.extend(follow_up);
+                            }
                         }
                         other => {
                             let _ = self
@@ -2153,6 +2200,14 @@ impl Actor {
                                 .await;
                         }
                     }
+                }
+                DownloadAction::CloseStream { to, file } => {
+                    tracing::debug!(%file, %to, "closing download data stream");
+                    self.download_streams.remove(&(to.clone(), file));
+                    self.pending_streams.remove(&(to, file));
+                }
+                DownloadAction::BlocksVerified { file, bitfield } => {
+                    self.on_partial_blocks_verified(file, bitfield).await;
                 }
                 DownloadAction::Progress {
                     file,
@@ -2209,6 +2264,7 @@ impl Actor {
                 DownloadAction::Abandon { file, reason } => {
                     tracing::warn!(%file, "download abandoned: {reason}");
                     self.drop_download_streams(file);
+                    self.drop_partial_serving(file);
                     self.last_progress_at.remove(&file);
                     self.last_playable_written.remove(&file);
                     let _ = self
@@ -2221,6 +2277,147 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Our active download validated its block hashes or verified new
+    /// ed2k blocks: answer any peers that solicited while we were still
+    /// `Pending`, and push throttled (≤1/s) incremental `FileAvailability`
+    /// updates to existing partial-serve subscribers.
+    async fn on_partial_blocks_verified(
+        &mut self,
+        file: Ed2kHash,
+        bitfield: dessplay_core::net::Bitfield,
+    ) {
+        let mut newly_answered = HashSet::new();
+        if let Some(waiting) = self.pending_hash_subscribers.remove(&file)
+            && let Some(info) = self.downloads.partial_serve_info(&file)
+            && let Some(hashes) = info.block_hashes
+        {
+            let subs = self.bitfield_subscribers.entry(file).or_default();
+            for peer in waiting {
+                subs.insert(peer.clone());
+                newly_answered.insert(peer.clone());
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to: peer.clone(),
+                        message: Box::new(PeerMessage::BlockHashes {
+                            file,
+                            hashes: hashes.clone(),
+                        }),
+                    })
+                    .await;
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to: peer,
+                        message: Box::new(PeerMessage::FileAvailability {
+                            file,
+                            bitfield: bitfield.clone(),
+                        }),
+                    })
+                    .await;
+            }
+        }
+        if bitfield.count_ones() == 0 {
+            return;
+        }
+        let Some(subs) = self.bitfield_subscribers.get(&file) else {
+            return;
+        };
+        let recipients: Vec<PeerId> = subs
+            .iter()
+            .filter(|p| !newly_answered.contains(*p))
+            .cloned()
+            .collect();
+        if recipients.is_empty() {
+            return;
+        }
+        let now = (self.clock)();
+        let due = match self.last_bitfield_push_at.get(&file) {
+            None => true,
+            Some(&last) => now.saturating_sub(last) >= 1000,
+        };
+        if due {
+            self.last_bitfield_push_at.insert(file, now);
+            self.bitfield_dirty.remove(&file);
+            for to in recipients {
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to,
+                        message: Box::new(PeerMessage::FileAvailability {
+                            file,
+                            bitfield: bitfield.clone(),
+                        }),
+                    })
+                    .await;
+            }
+        } else {
+            self.bitfield_dirty.insert(file);
+        }
+    }
+
+    /// Flush throttled incremental `FileAvailability` pushes once 1s has
+    /// elapsed since the previous push.
+    async fn flush_dirty_bitfields(&mut self) {
+        if self.bitfield_dirty.is_empty() {
+            return;
+        }
+        let now = (self.clock)();
+        let due: Vec<Ed2kHash> = self
+            .bitfield_dirty
+            .iter()
+            .copied()
+            .filter(|file| {
+                self.last_bitfield_push_at
+                    .get(file)
+                    .is_none_or(|&last| now.saturating_sub(last) >= 1000)
+            })
+            .collect();
+        for file in due {
+            self.bitfield_dirty.remove(&file);
+            let Some(info) = self.downloads.partial_serve_info(&file) else {
+                continue;
+            };
+            let Some(subs) = self.bitfield_subscribers.get(&file) else {
+                continue;
+            };
+            let bitfield = match info.verified.read() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if bitfield.count_ones() == 0 {
+                continue;
+            }
+            let recipients: Vec<PeerId> = subs.iter().cloned().collect();
+            self.last_bitfield_push_at.insert(file, now);
+            for to in recipients {
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to,
+                        message: Box::new(PeerMessage::FileAvailability {
+                            file,
+                            bitfield: bitfield.clone(),
+                        }),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// Stop partial-file serving for a cancelled/abandoned download
+    /// (closes any serve streams reading the partial so downloaders
+    /// immediately fall back, and forgets its subscriber sets).
+    fn drop_partial_serving(&mut self, file: Ed2kHash) {
+        if !self.local_files.contains_key(&file) {
+            self.serve_tasks.retain(|(_, f), _| *f != file);
+        }
+        self.pending_hash_subscribers.remove(&file);
+        self.bitfield_subscribers.remove(&file);
+        self.last_bitfield_push_at.remove(&file);
+        self.bitfield_dirty.remove(&file);
     }
 
     /// A download finished: record it as a servable local copy, cache
@@ -2277,10 +2474,65 @@ impl Actor {
             if let Some(mtime) = mtime_millis(&metadata) {
                 let hashed = Ed2kFileHash {
                     root: file,
-                    blocks: block_hashes,
+                    blocks: block_hashes.clone(),
                     size_bytes: size,
                 };
                 self.commit_fresh_hashes(vec![(path.clone(), mtime, hashed)]);
+            }
+        }
+        // Push the final complete bitfield to every peer that was pulling
+        // verified blocks from this partial so they grab the tail without
+        // waiting on a re-solicitation.
+        let waiting = self
+            .pending_hash_subscribers
+            .remove(&file)
+            .unwrap_or_default();
+        let subs = self.bitfield_subscribers.remove(&file).unwrap_or_default();
+        self.last_bitfield_push_at.remove(&file);
+        self.bitfield_dirty.remove(&file);
+        if let Some(size) = completed_size
+            && (!waiting.is_empty() || !subs.is_empty())
+        {
+            let mut full = dessplay_core::net::Bitfield::new(dessplay_core::net::chunk_count(size));
+            for i in 0..full.len() {
+                full.set(i);
+            }
+            for to in &waiting {
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to: to.clone(),
+                        message: Box::new(PeerMessage::BlockHashes {
+                            file,
+                            hashes: block_hashes.clone(),
+                        }),
+                    })
+                    .await;
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to: to.clone(),
+                        message: Box::new(PeerMessage::FileAvailability {
+                            file,
+                            bitfield: full.clone(),
+                        }),
+                    })
+                    .await;
+            }
+            for to in subs {
+                if waiting.contains(&to) {
+                    continue;
+                }
+                let _ = self
+                    .out
+                    .send(FileOutput::SendPeer {
+                        to,
+                        message: Box::new(PeerMessage::FileAvailability {
+                            file,
+                            bitfield: full.clone(),
+                        }),
+                    })
+                    .await;
             }
         }
         if let Some(size) = completed_size {
@@ -2401,6 +2653,7 @@ impl Actor {
         let actions = self.downloads.cancel(&file);
         self.run_download_actions(actions).await;
         self.drop_download_streams(file);
+        self.drop_partial_serving(file);
         self.last_progress_at.remove(&file);
         self.last_playable_written.remove(&file);
         let partial = self.download_path(file);
@@ -2484,9 +2737,10 @@ impl Actor {
         &mut self,
         file: Ed2kHash,
         size_bytes: u64,
-        sources: Vec<PeerId>,
+        sources: impl IntoIterator<Item = impl Into<DownloadSource>>,
         play_chunk: u32,
     ) {
+        let sources: Vec<DownloadSource> = sources.into_iter().map(Into::into).collect();
         let path = self.download_path(file);
         // The session re-plans every snapshot to
         // refresh sources (idempotent); log only the actor-side
@@ -2744,6 +2998,65 @@ impl Actor {
                         path
                     }
                     None => {
+                        // Active partial download (seeder-relayed fanout):
+                        // serve validated block hashes + the verified-only
+                        // bitfield and subscribe the requester to block
+                        // verification updates. If our own hashes are still
+                        // Pending, queue them for immediate reply once ours
+                        // validate.
+                        if let Some(info) = self.downloads.partial_serve_info(&file) {
+                            match info.block_hashes {
+                                Some(hashes) => {
+                                    let bitfield = match info.verified.read() {
+                                        Ok(guard) => guard.clone(),
+                                        Err(poisoned) => poisoned.into_inner().clone(),
+                                    };
+                                    tracing::debug!(
+                                        %file,
+                                        %to,
+                                        blocks = hashes.len(),
+                                        verified_chunks = bitfield.count_ones(),
+                                        "serving block hashes from active partial download"
+                                    );
+                                    self.bitfield_subscribers
+                                        .entry(file)
+                                        .or_default()
+                                        .insert(to.clone());
+                                    let _ = self
+                                        .out
+                                        .send(FileOutput::SendPeer {
+                                            to: to.clone(),
+                                            message: Box::new(PeerMessage::BlockHashes {
+                                                file,
+                                                hashes,
+                                            }),
+                                        })
+                                        .await;
+                                    let _ = self
+                                        .out
+                                        .send(FileOutput::SendPeer {
+                                            to,
+                                            message: Box::new(PeerMessage::FileAvailability {
+                                                file,
+                                                bitfield,
+                                            }),
+                                        })
+                                        .await;
+                                }
+                                None => {
+                                    tracing::debug!(
+                                        %file,
+                                        %to,
+                                        "partial download awaiting upstream block hashes; deferring subscriber"
+                                    );
+                                    self.pending_hash_subscribers
+                                        .entry(file)
+                                        .or_default()
+                                        .insert(to);
+                                }
+                            }
+                            return;
+                        }
                         // Nothing on disk backs the advert. NOT
                         // CannotServe: the requester latches that as a
                         // permanent denial, correct only for "never under
@@ -2759,15 +3072,13 @@ impl Actor {
                         // source refresh re-adds us.
                         tracing::warn!(%file, %to,
                             "asked for block hashes with nothing on disk to back them; retracting stale Ready");
-                        if !self.downloads.is_active(&file) {
-                            let _ = self
-                                .out
-                                .send(FileOutput::Availability {
-                                    file,
-                                    availability: FileAvailability::Missing,
-                                })
-                                .await;
-                        }
+                        let _ = self
+                            .out
+                            .send(FileOutput::Availability {
+                                file,
+                                availability: FileAvailability::Missing,
+                            })
+                            .await;
                         return;
                     }
                 }
@@ -2893,22 +3204,34 @@ impl Actor {
     /// Send a chunk-control message toward a source, on its data stream
     /// — opening one first if needed (chunk control coalesces into
     /// [`pending_streams`](Self::pending_streams) until it arrives).
-    async fn send_on_stream(&mut self, to: PeerId, file: Ed2kHash, control: ChunkControl) {
+    /// On a stream write failure, closes the broken stream and returns
+    /// the scheduler's immediate stream-lost re-plan actions so every
+    /// in-flight chunk on that stream requeues cleanly.
+    async fn send_on_stream(
+        &mut self,
+        to: PeerId,
+        file: Ed2kHash,
+        control: ChunkControl,
+    ) -> Option<Vec<DownloadAction>> {
         let key = (to.clone(), file);
         if let Some(stream) = self.download_streams.get_mut(&key) {
             let Ok(frame) = wire::encode(&control.clone().into_message(file)) else {
-                return;
+                return None;
             };
             // Control frames are tiny; QUIC/pump buffers absorb them,
             // so this await never meaningfully blocks the actor.
             if let Err(e) = write_frame(&mut stream.send, &frame).await {
                 tracing::debug!(%to, %file, "data stream write failed: {e}");
                 self.download_streams.remove(&key);
-                self.queue_for_stream(to, file, control).await;
+                let actions = self
+                    .downloads
+                    .on_source_stream_lost(file, &to, (self.clock)());
+                return Some(actions);
             }
-            return;
+            return None;
         }
         self.queue_for_stream(to, file, control).await;
+        None
     }
 
     /// Coalesce chunk control for a not-yet-open data stream; the
@@ -2975,19 +3298,36 @@ impl Actor {
         if let Some(chunks) = self.pending_streams.remove(&(peer.clone(), file)) {
             // One coalesced request; an entry drained empty by cancels
             // has nothing left to say.
-            if !chunks.is_empty() {
-                self.send_on_stream(peer, file, ChunkControl::Request(chunks))
-                    .await;
+            if !chunks.is_empty()
+                && let Some(actions) = self
+                    .send_on_stream(peer, file, ChunkControl::Request(chunks))
+                    .await
+            {
+                self.run_download_actions(actions).await;
             }
         }
     }
 
     /// A peer opened a data stream toward us: they want `file`. Spawn a
     /// dedicated serve task — it owns the stream, paces itself against
-    /// the shared upload budget, and backpressures only itself.
+    /// the shared upload budget, and backpressures only itself. Serves
+    /// from either a complete local copy or an active partial download
+    /// (verified blocks only, via its shared bitfield).
     fn on_serve_stream(&mut self, peer: PeerId, file: Ed2kHash, stream: BiStream) {
         self.note_transfer_activity();
-        let Some(path) = self.local_files.get(&file).cloned() else {
+        let target = if let Some(path) = self.local_files.get(&file) {
+            ServeTarget {
+                path: path.clone(),
+                expected_size: None,
+                allowed: None,
+            }
+        } else if let Some(info) = self.downloads.partial_serve_info(&file) {
+            ServeTarget {
+                path: info.path,
+                expected_size: Some(info.size_bytes),
+                allowed: Some(info.verified),
+            }
+        } else {
             // A data stream only follows a successful block-hash
             // exchange, and serve_block_hashes registers the copy (index
             // recovery included) before answering — so an unheld file
@@ -2996,7 +3336,12 @@ impl Actor {
             tracing::debug!(%peer, %file, "serve stream for a file we don't hold; dropping");
             return;
         };
-        tracing::debug!(%peer, %file, "serve stream opened");
+        tracing::debug!(
+            %peer,
+            %file,
+            partial = target.allowed.is_some(),
+            "serve stream opened"
+        );
         let generation = self.next_stream_generation();
         let task = tokio::spawn(serve_transfer(
             stream,
@@ -3005,7 +3350,7 @@ impl Actor {
                 file,
                 generation,
             },
-            path,
+            target,
             Arc::clone(&self.upload),
             Arc::clone(&self.clock),
             self.stream_tx.clone(),
@@ -3051,16 +3396,11 @@ impl Actor {
                 generation,
             } => {
                 let key = (from.clone(), file);
-                // A close from a predecessor already replaced by a
-                // fresh stream is stale: acting on it would remove the
-                // live stream and requeue its healthy in-flight work.
-                // (No entry at all is *not* stale — the last stream's
-                // close still requeues; the removal is just a no-op.)
-                if self
-                    .download_streams
-                    .get(&key)
-                    .is_some_and(|s| s.generation != generation)
-                {
+                // Only act on the exact installed generation: a close from
+                // a predecessor already replaced, closed on snub/demotion,
+                // or handled on write failure must not double-penalize the
+                // source or tear down its replacement.
+                if self.download_streams.get(&key).map(|s| s.generation) != Some(generation) {
                     tracing::debug!(%from, %file, "stale download-stream close; ignoring");
                     return;
                 }
@@ -4369,6 +4709,13 @@ struct ServeStreamId {
     generation: u64,
 }
 
+/// Backing file and optional partial-verification gate for [`serve_transfer`].
+struct ServeTarget {
+    path: PathBuf,
+    expected_size: Option<u64>,
+    allowed: Option<Arc<std::sync::RwLock<dessplay_core::net::Bitfield>>>,
+}
+
 /// Serve one transfer: read `ChunkRequest`/`Cancel` frames off the
 /// stream into a queue, and stream `ChunkData` back as fast as the
 /// stream accepts — the write await *is* the flow control (BBR and the
@@ -4379,7 +4726,7 @@ struct ServeStreamId {
 async fn serve_transfer(
     stream: BiStream,
     id: ServeStreamId,
-    path: PathBuf,
+    target: ServeTarget,
     upload: Arc<UploadPacer>,
     clock: Clock,
     tx: mpsc::Sender<StreamEvent>,
@@ -4389,6 +4736,11 @@ async fn serve_transfer(
         file,
         generation,
     } = id;
+    let ServeTarget {
+        path,
+        expected_size,
+        allowed,
+    } = target;
     let BiStream { mut send, recv } = stream;
     // Control frames read apart from the writer (read_frame is not
     // cancel-safe); unbounded is fine — requests are tiny and bounded
@@ -4410,7 +4762,8 @@ async fn serve_transfer(
             }
         }
     }));
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let size =
+        expected_size.unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     let mut queued: HashSet<u32> = HashSet::new();
     let mut served: u64 = 0;
@@ -4450,6 +4803,12 @@ async fn serve_transfer(
             continue;
         };
         queued.remove(&index);
+        if let Some(allowed) = &allowed
+            && !allowed.read().is_ok_and(|bf| bf.get(index))
+        {
+            tracing::debug!(%to, %file, index, "skipping request for unverified partial chunk");
+            continue;
+        }
         let range = chunk_range(index, size);
         if range.is_empty() {
             continue;
@@ -5822,7 +6181,11 @@ mod tests {
                         file: hash(1),
                         generation: i as u64 + 1,
                     },
-                    path.clone(),
+                    ServeTarget {
+                        path: path.clone(),
+                        expected_size: None,
+                        allowed: None,
+                    },
                     Arc::clone(&pacer),
                     test_clock(),
                     event_tx.clone(),
