@@ -447,6 +447,14 @@ pub struct Ui {
     /// Pending user-selected torrent imports, local until hashing discovers
     /// their playlist identity.
     nyaa_imports: BTreeMap<crate::torrent::engine::TorrentImportId, NyaaActiveImport>,
+    /// Import IDs that already finished or were stopped; guards against
+    /// late progress messages resurrecting a dismissed overlay.
+    finished_nyaa_imports: BTreeSet<crate::torrent::engine::TorrentImportId>,
+    /// Last-painted bounds of the floating work overlay and each Nyaa
+    /// row's clickable `[Stop]` button. Cleared whenever the overlay is
+    /// hidden.
+    work_overlay_bounds: Rect,
+    work_stop_buttons: Vec<(crate::torrent::engine::TorrentImportId, Rect)>,
     next_nyaa_import_id: u64,
     next_nyaa_search_id: u64,
     nyaa_history: Vec<String>,
@@ -557,6 +565,9 @@ impl Ui {
             clock: 0,
             hashing: Vec::new(),
             nyaa_imports: BTreeMap::new(),
+            finished_nyaa_imports: BTreeSet::new(),
+            work_overlay_bounds: Rect::default(),
+            work_stop_buttons: Vec::new(),
             next_nyaa_import_id: 1,
             next_nyaa_search_id: 1,
             nyaa_history: Vec::new(),
@@ -1101,6 +1112,9 @@ impl Ui {
         done_bytes: u64,
         total_bytes: u64,
     ) {
+        if self.finished_nyaa_imports.contains(&id) {
+            return;
+        }
         self.nyaa_imports.insert(
             id,
             NyaaActiveImport {
@@ -1116,6 +1130,7 @@ impl Ui {
 
     /// Remove a completed, failed, or cancelled pending import.
     pub fn finish_nyaa_import(&mut self, id: crate::torrent::engine::TorrentImportId) {
+        self.finished_nyaa_imports.insert(id);
         self.nyaa_imports.remove(&id);
         self.refresh_nyaa_modal_active();
     }
@@ -1581,15 +1596,44 @@ impl Ui {
     /// handler) and before the first draw (the stored rects are
     /// zero-sized, so every hit-test misses).
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<UserAction> {
+        let position = Position::new(mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some((id, _)) = self
+                .work_stop_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(position))
+            {
+                let id = *id;
+                self.cancel_layout_grabs();
+                self.chat.clear_selection();
+                let action = UserAction::CancelNyaaImport { id };
+                log_action(&action);
+                return vec![action];
+            }
+            if self.work_overlay_bounds.contains(position) {
+                return Vec::new();
+            }
+        }
         if let Some(Modal::Settings(settings)) = self.modals.last_mut() {
             settings.mouse(mouse);
+            self.refresh_keybar();
+            return Vec::new();
+        }
+        if let Some(Modal::NyaaSearch(modal)) = self.modals.last_mut() {
+            if let Some(msg) = modal.mouse(mouse) {
+                let action = self.update(msg);
+                self.refresh_keybar();
+                if let Some(action) = &action {
+                    log_action(action);
+                }
+                return action.into_iter().collect();
+            }
             self.refresh_keybar();
             return Vec::new();
         }
         if !self.modals.is_empty() {
             return Vec::new();
         }
-        let position = Position::new(mouse.column, mouse.row);
         let hit = self
             .pointer_order
             .iter()
@@ -3678,9 +3722,11 @@ impl Ui {
                 Modal::Logs(_) | Modal::Roguelike(_) | Modal::Image(_) => {}
             }
         }
+        self.work_overlay_bounds = Rect::default();
+        self.work_stop_buttons.clear();
         if !matches!(
             self.modals.last(),
-            Some(Modal::Logs(_) | Modal::Roguelike(_))
+            Some(Modal::Logs(_) | Modal::Roguelike(_) | Modal::Image(_))
         ) {
             self.draw_work_overlay(frame, renderer);
         }
@@ -3847,7 +3893,7 @@ impl Ui {
     /// The hashing progress overlay: visually modal (centered, on top
     /// of everything), but it captures no input — chat keeps working
     /// while files hash. Design.md's no-silent-work rule.
-    fn draw_work_overlay(&self, frame: &mut Frame<'_>, renderer: &mut super::layout::Renderer) {
+    fn draw_work_overlay(&mut self, frame: &mut Frame<'_>, renderer: &mut super::layout::Renderer) {
         use super::layout::{Presentation, PresentedItem};
         if matches!(self.modals.last(), Some(Modal::NyaaSearch(_)))
             || (self.hashing.is_empty() && self.nyaa_imports.is_empty())
@@ -3855,15 +3901,21 @@ impl Ui {
             return;
         }
         let has_nyaa = !self.nyaa_imports.is_empty();
-        let row = |key: String, stage: &str, filename: &str, done: u64, total: u64| PresentedItem {
-            key,
-            data: Presentation::default()
-                .text("stage", stage)
-                .text("filename", filename)
-                .text("open", "[")
-                .text("close", "]")
-                .progress("progress", done, total),
-        };
+        let row =
+            |key: String, stage: &str, filename: &str, done: u64, total: u64, cancellable: bool| {
+                PresentedItem {
+                    key,
+                    data: Presentation::default()
+                        .text("stage", stage)
+                        .text("filename", filename)
+                        .text("open", "[")
+                        .text("close", "]")
+                        .boolean("cancellable", cancellable)
+                        .text("stop", "[Stop]")
+                        .style("stop", super::theme::tone_style(props::Tone::Blocked))
+                        .progress("progress", done, total),
+                }
+            };
         let mut occurrences = BTreeMap::new();
         let mut rows: Vec<_> = self
             .hashing
@@ -3878,22 +3930,27 @@ impl Ui {
                     filename,
                     *done,
                     *total,
+                    false,
                 )
             })
             .collect();
-        rows.extend(self.nyaa_imports.iter().map(|(key, job)| {
+        let mut nyaa_keys = Vec::with_capacity(self.nyaa_imports.len());
+        for (&id, job) in &self.nyaa_imports {
             let stage = match job.stage {
                 crate::actors::file::NyaaImportStage::Downloading => "Downloading",
                 crate::actors::file::NyaaImportStage::Hashing => "Hashing",
             };
-            row(
-                format!("nyaa:{key:?}"),
+            let key = format!("nyaa:{id:?}");
+            nyaa_keys.push((key.clone(), id));
+            rows.push(row(
+                key,
                 stage,
                 &job.filename,
                 job.done_bytes,
                 job.total_bytes,
-            )
-        }));
+                true,
+            ));
+        }
         let data = Presentation::default()
             .text(
                 "title",
@@ -3905,6 +3962,26 @@ impl Ui {
             )
             .list("jobs", rows);
         if let Ok(scene) = renderer.arrange("work-overlay", frame.area(), &data) {
+            self.work_overlay_bounds = scene.bounds("work-overlay");
+            self.work_stop_buttons = scene
+                .items
+                .iter()
+                .filter(|item| item.binding == "jobs")
+                .filter_map(|item| {
+                    let id = nyaa_keys
+                        .iter()
+                        .find(|(key, _)| key == &item.key)
+                        .map(|(_, id)| *id)?;
+                    let rect = scene
+                        .text_regions
+                        .iter()
+                        .find(|region| {
+                            region.binding == "stop" && region.node.starts_with(&item.instance)
+                        })
+                        .map(|region| region.bounds.intersection(region.clip))?;
+                    (!rect.is_empty()).then_some((id, rect))
+                })
+                .collect();
             scene.paint_with_slots(frame, |_, _, _, _| {});
         }
     }

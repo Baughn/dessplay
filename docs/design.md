@@ -1,6 +1,6 @@
 # DessPlay Design Document
 
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 A synchronized video player for watch parties. Terminal-first, built for
 reliability over flaky connections. Server-coordinated, including relayed
@@ -362,9 +362,10 @@ stop in the Playlist pane:
    checked results (or the highlighted result when none are checked), and Tab
    returns to query editing. Each selected result downloads concurrently as its
    own single-file import. The search modal closes and the non-blocking
-   add-progress overlay shows download and ed2k-hashing stages. Reopening with
-   `n` shows active imports; `s` starts another search and `d` cancels the
-   selected import and deletes its partial data.
+   add-progress overlay shows download and ed2k-hashing stages, with a clickable
+   `[Stop]` button on each active Nyaa row to cancel it directly. Reopening with
+   `n` shows active imports; `s` starts another search, and `d` (or clicking
+   `[Stop]`) cancels the selected import and deletes its partial data.
 5. Each shared playlist entry is created only after its payload finishes and
    its ed2k identity is known, inserted after the row selected when the search
    opened. Failed/cancelled imports remain local notices and never create a
@@ -4596,12 +4597,20 @@ independently. Multi-file torrents remain excluded.
 **Import lifecycle.** The selected torrent has no ed2k identity yet, so
 it remains a **local pending import** while it downloads into its own
 `<cache>/torrents/import-N/` directory — it is not a playlist entry,
-does not advertise availability, and never gates anyone. After
-completion its single payload is ed2k-hashed, hardlinked into the
+does not advertise availability, and never gates anyone. While pending
+(downloading or hashing), if the exact same file is acquired locally
+through another channel — a regular P2P download completing, a media-root
+resolve or library scan, a browse/paste add, a hash-confirmed manual
+mapping, or another Nyaa import — the pending torrent is stopped
+immediately and its partial data deleted, without creating a duplicate
+playlist entry (matched cryptographically against the `.torrent`'s SHA-1
+piece hashes when present, or by exact `(filename, size)` otherwise;
+why: [decisions](decisions.md#pending-nyaa-imports-stop-when-acquired-locally-2026-12-22)).
+After completion its single payload is ed2k-hashed, hardlinked into the
 ordinary hash-addressed cache (`<cache>/<ed2k>`, block hashes cached
 for serving), and only then added to the shared playlist — from which
 point it behaves exactly like a completed peer download. A failed or
-cancelled import stays a local notice and never creates a provisional
+stopped import stays a local notice and never creates a provisional
 shared entry.
 
 **Session-only seeding.** A completed import keeps seeding from its

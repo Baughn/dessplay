@@ -27,7 +27,7 @@
     </overlay>
   </template>
   <template name="anidb-result"><flow separator="  "><text bind="title"/><text bind="matched" if="alias"/><text bind="series"/></flow></template>
-  <template name="nyaa-result"><flow separator="  "><text bind="checkbox" if="result"/><text bind="filename"/><text bind="title" if="alias"/><text bind="size" if="result"/><text bind="seeders" if="result"/><flow if="active"><text bind="stage"/><text bind="progress"/></flow></flow></template>
+  <template name="nyaa-result"><flow separator="  "><text bind="checkbox" if="result"/><text bind="filename"/><text bind="title" if="alias"/><text bind="size" if="result"/><text bind="seeders" if="result"/><flow if="active"><text bind="stage"/><text bind="progress"/><text bind="stop"/></flow></flow></template>
 
   <template name="file-browser">
     <box><overlay id="file-browser-frame" class="browser-dialog" placement="modal">

@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dessplay_core::hash::{Ed2kFileHash, ed2k_hash_reader};
 use dessplay_core::net::framing::{read_frame, write_frame};
@@ -33,7 +33,7 @@ use crate::config::CacheRetention;
 use crate::download::{DownloadAction, DownloadConfig, Downloads};
 use crate::storage::{CacheEntry, SeriesKey, Storage, WatchRecord};
 use crate::torrent::engine::{TorrentEngine, TorrentImportId};
-use crate::torrent::nyaa::{self, NyaaBrowseResult, NyaaSource};
+use crate::torrent::nyaa::{self, NyaaBrowseResult, NyaaSource, TorrentPieces};
 
 mod watch;
 
@@ -88,6 +88,23 @@ pub enum NyaaImportStage {
     Downloading,
     /// The complete payload is being assigned its ed2k identity.
     Hashing,
+}
+
+/// Terminal outcome of a pending Nyaa browse import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NyaaImportOutcome {
+    /// Downloaded, ed2k-hashed, and ready to add to the shared playlist.
+    Added {
+        /// Discovered ed2k identity and block hashes.
+        hashed: Ed2kFileHash,
+        /// Local path where the verified copy lives.
+        path: PathBuf,
+    },
+    /// Stopped deliberately before completion (user stop/cancel,
+    /// BitTorrent disabled, or the exact same file was acquired locally).
+    Stopped(String),
+    /// Failed terminally (torrent error, size mismatch, hash failure, etc.).
+    Failed(String),
 }
 
 /// Commands into the actor.
@@ -346,8 +363,8 @@ pub enum FileOutput {
         filename: String,
         /// Playlist anchor captured at selection time.
         after: Option<PlaylistEntryId>,
-        /// Discovered identity and local path, or failure/cancellation text.
-        result: Result<(Ed2kFileHash, PathBuf), String>,
+        /// Whether the import completed, was stopped, or failed.
+        outcome: NyaaImportOutcome,
     },
     /// Answer to [`FileCommand::CheckSeriesKnown`].
     SeriesKnown {
@@ -596,6 +613,9 @@ enum Done {
         payload: PathBuf,
         result: std::io::Result<Ed2kFileHash>,
     },
+    /// Piece-hash check comparing a newly acquired local file against a
+    /// pending Nyaa import completed.
+    NyaaImportLocalMatch { id: TorrentImportId, matched: bool },
     /// A manually-mapped file finished hashing (so we can serve it).
     ManualHashed {
         /// The playlist hash the mapping is for.
@@ -1102,6 +1122,10 @@ struct PendingNyaaImport {
     after: Option<PlaylistEntryId>,
     hashing: bool,
     last_progress_bytes: u64,
+    /// Shared cancellation flag read by in-flight hashing and piece-match
+    /// subtasks so a stopped import halts promptly without emitting stale
+    /// progress.
+    cancel: Arc<AtomicBool>,
 }
 
 /// How many library-scan hash results to buffer before folding them into
@@ -1437,7 +1461,7 @@ impl Actor {
                 self.start_nyaa_import(id, result, after).await;
             }
             FileCommand::CancelNyaaImport { id } => {
-                self.finish_nyaa_import(id, Err("Cancelled".to_string()))
+                self.finish_nyaa_import(id, NyaaImportOutcome::Stopped("cancelled".to_string()))
                     .await;
             }
             FileCommand::SetManualMapping { file, path, series } => {
@@ -1635,7 +1659,7 @@ impl Actor {
                         id,
                         filename: result.filename,
                         after,
-                        result: Err(
+                        outcome: NyaaImportOutcome::Failed(
                             "BitTorrent downloads are disabled; enable them in Settings."
                                 .to_string(),
                         ),
@@ -1656,7 +1680,9 @@ impl Actor {
                     id,
                     filename: result.filename,
                     after,
-                    result: Err("That torrent is already being added.".to_string()),
+                    outcome: NyaaImportOutcome::Failed(
+                        "That torrent is already being added.".to_string(),
+                    ),
                 })
                 .await;
             return;
@@ -1671,6 +1697,7 @@ impl Actor {
                 after,
                 hashing: false,
                 last_progress_bytes: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
             },
         );
         let _ = self
@@ -1695,8 +1722,11 @@ impl Actor {
                 continue;
             };
             if status.error {
-                self.finish_nyaa_import(id, Err("Torrent download failed.".to_string()))
-                    .await;
+                self.finish_nyaa_import(
+                    id,
+                    NyaaImportOutcome::Failed("Torrent download failed.".to_string()),
+                )
+                .await;
                 continue;
             }
             let Some(pending) = self.nyaa_imports.get_mut(&id) else {
@@ -1712,6 +1742,7 @@ impl Actor {
                 pending.hashing = true;
                 let filename = pending.result.filename.clone();
                 let total_bytes = pending.result.size_bytes;
+                let cancel = pending.cancel.clone();
                 let _ = self
                     .out
                     .send(FileOutput::NyaaImportProgress {
@@ -1734,6 +1765,7 @@ impl Actor {
                             done_bytes: 0,
                             last_reported: 0,
                             events: out,
+                            cancel,
                         })
                     });
                     let _ = done_tx.blocking_send(Done::NyaaImportHashed {
@@ -1764,15 +1796,12 @@ impl Actor {
             .join(format!("import-{}", id.0))
     }
 
-    async fn finish_nyaa_import(
-        &mut self,
-        id: TorrentImportId,
-        result: Result<(Ed2kFileHash, PathBuf), String>,
-    ) {
+    async fn finish_nyaa_import(&mut self, id: TorrentImportId, outcome: NyaaImportOutcome) {
         let Some(pending) = self.nyaa_imports.remove(&id) else {
             return;
         };
-        if result.is_err() {
+        if !matches!(outcome, NyaaImportOutcome::Added { .. }) {
+            pending.cancel.store(true, Ordering::Relaxed);
             if let Some(engine) = &self.torrent {
                 engine.remove_import(id, true);
             }
@@ -1789,9 +1818,69 @@ impl Actor {
                 id,
                 filename: pending.result.filename,
                 after: pending.after,
-                result,
+                outcome,
             })
             .await;
+    }
+
+    /// Stop any pending Nyaa import downloading the exact same file we
+    /// just acquired locally at `path` (from a P2P download, media-root
+    /// resolve, library scan, user add, confirmed manual mapping, or
+    /// another Nyaa import).
+    ///
+    /// When the torrent metainfo supplied BitTorrent piece hashes, match
+    /// cryptographically by size + SHA-1 pieces off-thread (catching
+    /// renamed files and eliminating false positives). When piece hashes
+    /// are absent (e.g. simplified test fixtures), match on exact
+    /// `(filename, size_bytes)`.
+    async fn stop_matching_nyaa_imports(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        filename_hint: Option<&str>,
+        exclude: Option<TorrentImportId>,
+    ) {
+        if self.nyaa_imports.is_empty() {
+            return;
+        }
+        let path_name = path.file_name().and_then(|s| s.to_str());
+        let mut sync_matches = Vec::new();
+        let mut piece_checks: Vec<(TorrentImportId, Arc<TorrentPieces>, Arc<AtomicBool>)> =
+            Vec::new();
+        for (&id, pending) in &self.nyaa_imports {
+            if Some(id) == exclude || pending.result.size_bytes != size_bytes {
+                continue;
+            }
+            if let Some(pieces) = &pending.result.pieces {
+                piece_checks.push((id, pieces.clone(), pending.cancel.clone()));
+            } else if filename_hint == Some(pending.result.filename.as_str())
+                || path_name == Some(pending.result.filename.as_str())
+            {
+                sync_matches.push(id);
+            }
+        }
+        for id in sync_matches {
+            tracing::info!(
+                import = id.0,
+                path = %path.display(),
+                "file acquired locally; stopping matching Nyaa import"
+            );
+            self.finish_nyaa_import(
+                id,
+                NyaaImportOutcome::Stopped("file already acquired".to_string()),
+            )
+            .await;
+        }
+        for (id, pieces, cancel) in piece_checks {
+            let path = path.to_path_buf();
+            let done_tx = self.done_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let matched = pieces
+                    .matches_file(&path, size_bytes, &cancel)
+                    .unwrap_or(false);
+                let _ = done_tx.blocking_send(Done::NyaaImportLocalMatch { id, matched });
+            });
+        }
     }
 
     /// Poll watched mismatches (#26): about one `stat` per second per
@@ -2148,8 +2237,20 @@ impl Actor {
         block_hashes: Vec<dessplay_core::hash::Ed2kBlockHash>,
         assembled_in_place: bool,
     ) {
+        self.on_download_complete_inner(file, path, block_hashes, assembled_in_place, None)
+            .await;
+    }
+
+    async fn on_download_complete_inner(
+        &mut self,
+        file: Ed2kHash,
+        path: PathBuf,
+        block_hashes: Vec<dessplay_core::hash::Ed2kBlockHash>,
+        assembled_in_place: bool,
+        exclude_import: Option<TorrentImportId>,
+    ) {
         tracing::info!(%file, path = %path.display(), "download complete");
-        self.wanted.remove(&file);
+        let wanted_filename = self.wanted.remove(&file);
         // Not through the adopt_local_copy seam: its cancel arm is inert
         // here anyway (the scheduler already retired the download, and
         // `path` is the download path itself), and routing through it
@@ -2159,8 +2260,10 @@ impl Actor {
         self.drop_download_streams(file);
         self.last_progress_at.remove(&file);
         self.last_playable_written.remove(&file);
+        let mut completed_size = None;
         if let Ok(metadata) = std::fs::metadata(&path) {
             let size = metadata.len();
+            completed_size = Some(size);
             let now = (self.clock)() as i64;
             if let Err(e) = self.storage.upsert_cache_entry(&CacheEntry {
                 hash: file,
@@ -2179,6 +2282,15 @@ impl Actor {
                 };
                 self.commit_fresh_hashes(vec![(path.clone(), mtime, hashed)]);
             }
+        }
+        if let Some(size) = completed_size {
+            self.stop_matching_nyaa_imports(
+                &path,
+                size,
+                wanted_filename.as_deref(),
+                exclude_import,
+            )
+            .await;
         }
         let _ = self
             .out
@@ -2221,8 +2333,27 @@ impl Actor {
     /// scheduler has already retired the download and its `path` *is*
     /// the download path, so it never cancels here.
     async fn adopt_local_copy(&mut self, file: Ed2kHash, path: PathBuf) {
+        self.adopt_local_copy_inner(file, path, None, None).await;
+    }
+
+    async fn adopt_local_copy_inner(
+        &mut self,
+        file: Ed2kHash,
+        path: PathBuf,
+        filename_hint: Option<&str>,
+        exclude_import: Option<TorrentImportId>,
+    ) {
         if self.downloads.is_active(&file) && path != self.download_path(file) {
             self.cancel_redundant_peer_download(file).await;
+        }
+        let size = self
+            .hash_cache
+            .get(&path)
+            .map(|(_, h)| h.size_bytes)
+            .or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()));
+        if let Some(size) = size {
+            self.stop_matching_nyaa_imports(&path, size, filename_hint, exclude_import)
+                .await;
         }
         tracing::debug!(%file, path = %path.display(), "servable local copy registered");
         self.local_files.insert(file, path);
@@ -2452,8 +2583,11 @@ impl Actor {
         }
         let pending: Vec<TorrentImportId> = self.nyaa_imports.keys().copied().collect();
         for id in pending {
-            self.finish_nyaa_import(id, Err("BitTorrent was disabled.".to_string()))
-                .await;
+            self.finish_nyaa_import(
+                id,
+                NyaaImportOutcome::Stopped("BitTorrent was disabled.".to_string()),
+            )
+            .await;
         }
     }
 
@@ -2482,7 +2616,7 @@ impl Actor {
             Ok(hashed) => {
                 self.finish_nyaa_import(
                     id,
-                    Err(format!(
+                    NyaaImportOutcome::Failed(format!(
                         "Torrent payload size changed (expected {expected_size}, got {}).",
                         hashed.size_bytes
                     )),
@@ -2491,8 +2625,11 @@ impl Actor {
                 return;
             }
             Err(e) => {
-                self.finish_nyaa_import(id, Err(format!("Hashing downloaded file failed: {e}")))
-                    .await;
+                self.finish_nyaa_import(
+                    id,
+                    NyaaImportOutcome::Failed(format!("Hashing downloaded file failed: {e}")),
+                )
+                .await;
                 return;
             }
         };
@@ -2519,8 +2656,16 @@ impl Actor {
                 path = %existing.display(),
                 "browse import matches a file we already hold; keeping the library copy"
             );
-            self.adopt_local_copy(file, existing.clone()).await;
-            self.finish_nyaa_import(id, Ok((hashed, existing))).await;
+            self.adopt_local_copy_inner(file, existing.clone(), None, Some(id))
+                .await;
+            self.finish_nyaa_import(
+                id,
+                NyaaImportOutcome::Added {
+                    hashed,
+                    path: existing,
+                },
+            )
+            .await;
             return;
         }
         // The payload is a complete verified copy: adopt it, cancelling
@@ -2529,7 +2674,8 @@ impl Actor {
         // placing first would unlink the partial under the live
         // ChunkStore's fd while the orphaned download flapped the
         // group's gate (2026-08-12 review, regression).
-        self.adopt_local_copy(file, payload.clone()).await;
+        self.adopt_local_copy_inner(file, payload.clone(), None, Some(id))
+            .await;
         let cache_path = self.download_path(file);
         let local_path = match place_in_cache(&payload, &cache_path) {
             Ok(()) => cache_path,
@@ -2541,9 +2687,22 @@ impl Actor {
         // The import's cancel unlinked the partial and the placement
         // created a fresh inode at the same path: never in place — a
         // player still holding the partial's fd must be reloaded.
-        self.on_download_complete(file, local_path.clone(), hashed.blocks.clone(), false)
-            .await;
-        self.finish_nyaa_import(id, Ok((hashed, local_path))).await;
+        self.on_download_complete_inner(
+            file,
+            local_path.clone(),
+            hashed.blocks.clone(),
+            false,
+            Some(id),
+        )
+        .await;
+        self.finish_nyaa_import(
+            id,
+            NyaaImportOutcome::Added {
+                hashed,
+                path: local_path,
+            },
+        )
+        .await;
     }
 
     /// Serve a peer the per-block hashes of a file we hold (from the
@@ -3001,7 +3160,8 @@ impl Actor {
                 }
                 // A verified local copy can be served to peers.
                 if let Resolution::Verified(path) = &resolution {
-                    self.adopt_local_copy(file, path.clone()).await;
+                    self.adopt_local_copy_inner(file, path.clone(), Some(&filename), None)
+                        .await;
                     // Resolving (loading) a file is an "access": bump the
                     // cache entry's last_access so retention runs from last
                     // access, not download time (design.md Download Cache).
@@ -3137,6 +3297,19 @@ impl Actor {
                 payload,
                 result,
             } => self.on_nyaa_import_hashed(id, payload, result).await,
+            Done::NyaaImportLocalMatch { id, matched } => {
+                if matched {
+                    tracing::info!(
+                        import = id.0,
+                        "verified local copy matches pending Nyaa torrent pieces; stopping import"
+                    );
+                    self.finish_nyaa_import(
+                        id,
+                        NyaaImportOutcome::Stopped("file already acquired".to_string()),
+                    )
+                    .await;
+                }
+            }
             Done::Archived {
                 file,
                 source,
@@ -3269,7 +3442,13 @@ impl Actor {
                                 "library scan found a file we were missing; adopting"
                             );
                             self.rechecks.remove(&root);
-                            self.adopt_local_copy(root, item.path.clone()).await;
+                            self.adopt_local_copy_inner(
+                                root,
+                                item.path.clone(),
+                                Some(&item.filename),
+                                None,
+                            )
+                            .await;
                             let _ = self
                                 .out
                                 .send(FileOutput::Resolved {
@@ -3277,6 +3456,17 @@ impl Actor {
                                     resolution: Resolution::Verified(item.path.clone()),
                                 })
                                 .await;
+                        } else {
+                            // Even if the file isn't on the playlist yet, a
+                            // newly scanned library copy that matches a
+                            // pending Nyaa import stops the redundant torrent.
+                            self.stop_matching_nyaa_imports(
+                                &item.path,
+                                size,
+                                Some(&item.filename),
+                                None,
+                            )
+                            .await;
                         }
                         tracing::info!(
                             hash = %root,
@@ -4916,11 +5106,24 @@ struct NyaaImportProgressReader<R> {
     done_bytes: u64,
     last_reported: u64,
     events: mpsc::Sender<FileOutput>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl<R: std::io::Read> std::io::Read for NyaaImportProgressReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "nyaa import cancelled",
+            ));
+        }
         let n = self.inner.read(buf)?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "nyaa import cancelled",
+            ));
+        }
         self.done_bytes += n as u64;
         if self.done_bytes - self.last_reported >= HASH_PROGRESS_STRIDE {
             self.last_reported = self.done_bytes;
@@ -9325,9 +9528,10 @@ mod tests {
                         "an import completion must not claim in-place assembly"
                     );
                 }
-                FileOutput::NyaaImportFinished { result, .. } => {
-                    return result.expect("import must finish cleanly");
-                }
+                FileOutput::NyaaImportFinished { outcome, .. } => match outcome {
+                    NyaaImportOutcome::Added { hashed, path } => return (hashed, path),
+                    other => panic!("import must finish cleanly, got {other:?}"),
+                },
                 _ => continue,
             }
         }
@@ -9344,6 +9548,7 @@ mod tests {
                 torrent_url: "https://nyaa.si/download/99.torrent".into(),
                 info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
             },
+            pieces: None,
         }
     }
 
@@ -9389,14 +9594,20 @@ mod tests {
                     stage: NyaaImportStage::Hashing,
                     ..
                 } => saw_hashing = true,
-                FileOutput::NyaaImportFinished { result, after, .. } => {
+                FileOutput::NyaaImportFinished { outcome, after, .. } => {
                     assert_eq!(after, Some(PlaylistEntryId::File(hash(9))));
-                    break result;
+                    break outcome;
                 }
                 _ => {}
             }
         };
-        let (actual, path) = finished.unwrap();
+        let NyaaImportOutcome::Added {
+            hashed: actual,
+            path,
+        } = finished
+        else {
+            panic!("expected Added outcome, got {finished:?}");
+        };
         assert!(saw_hashing);
         assert_eq!(actual.root, hashed.root);
         assert!(path.exists());
@@ -9617,12 +9828,390 @@ mod tests {
             .await
             .unwrap();
         match next_output(&mut rig).await {
-            FileOutput::NyaaImportFinished { result, .. } => {
-                assert_eq!(result.unwrap_err(), "Cancelled");
+            FileOutput::NyaaImportFinished { outcome, .. } => {
+                assert_eq!(outcome, NyaaImportOutcome::Stopped("cancelled".to_string()));
             }
             other => panic!("unexpected output: {other:?}"),
         }
+        assert_eq!(engine.added_import(id), None);
+    }
+
+    /// Regression: acquiring the exact same file via a regular P2P download
+    /// must immediately stop any pending Nyaa torrent download for it (and
+    /// never emit a duplicate playlist add).
+    #[tokio::test]
+    async fn peer_download_completion_stops_the_redundant_nyaa_import() {
+        let chunk = dessplay_core::net::CHUNK_SIZE as usize;
+        let contents: Vec<u8> = (0..chunk + 16).map(|i| (i % 251) as u8).collect();
+        let hashed = ed2k_hash_bytes(&contents);
+        let file = hashed.root;
+        let peer = PeerId::new("seeder");
+        let id = TorrentImportId(31);
+        let (mut rig, engine) = spawn_torrent_rig(vec![], test_clock());
+
+        // Start a pending Nyaa import for episode-01.mkv.
+        rig.commands
+            .send(FileCommand::StartNyaaImport {
+                id,
+                result: browse_result("episode-01.mkv", contents.len() as u64),
+                after: None,
+            })
+            .await
+            .unwrap();
+        let _ = next_output(&mut rig).await;
+        assert!(engine.added_import(id).is_some());
+
+        // The same file lands on the playlist, resolves missing, and gets
+        // downloaded from a peer.
+        rig.commands
+            .send(FileCommand::Resolve {
+                file,
+                filename: "episode-01.mkv".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                next_output(&mut rig).await,
+                FileOutput::Resolved { file: f, .. } if f == file
+            ) {
+                break;
+            }
+        }
+        rig.commands
+            .send(FileCommand::fetch_only(
+                file,
+                contents.len() as u64,
+                vec![peer.clone()],
+                0,
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let FileOutput::SendPeer { message, .. } = next_output(&mut rig).await
+                && matches!(*message, PeerMessage::BlockHashRequest { .. })
+            {
+                break;
+            }
+        }
+        rig.commands
+            .send(FileCommand::PeerMessage {
+                from: peer.clone(),
+                message: Box::new(PeerMessage::BlockHashes {
+                    file,
+                    hashes: hashed.blocks.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        let chunks = dessplay_core::net::chunk_count(contents.len() as u64);
+        let mut bitfield = dessplay_core::net::Bitfield::new(chunks);
+        for index in 0..chunks {
+            bitfield.set(index);
+        }
+        rig.commands
+            .send(FileCommand::PeerMessage {
+                from: peer.clone(),
+                message: Box::new(PeerMessage::FileAvailability { file, bitfield }),
+            })
+            .await
+            .unwrap();
+        for index in 0..chunks {
+            let start = index as usize * chunk;
+            let end = (start + chunk).min(contents.len());
+            rig.commands
+                .send(FileCommand::PeerMessage {
+                    from: peer.clone(),
+                    message: Box::new(PeerMessage::ChunkData {
+                        file,
+                        index,
+                        data: contents[start..end].to_vec(),
+                    }),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Wait for P2P completion, then flush with a sentinel resolve: the
+        // pending Nyaa import must have been stopped.
+        let mut saw_download_complete = false;
+        let mut saw_nyaa_stopped = false;
+        rig.commands
+            .send(FileCommand::Resolve {
+                file: hash(42),
+                filename: "zz.mkv".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            match next_output(&mut rig).await {
+                FileOutput::DownloadComplete { file: f, .. } if f == file => {
+                    saw_download_complete = true;
+                }
+                FileOutput::NyaaImportFinished {
+                    id: finished_id,
+                    outcome,
+                    ..
+                } if finished_id == id => {
+                    assert!(
+                        matches!(outcome, NyaaImportOutcome::Stopped(_)),
+                        "redundant Nyaa import must stop, not emit a duplicate playlist add: {outcome:?}"
+                    );
+                    saw_nyaa_stopped = true;
+                }
+                FileOutput::Resolved { file: f, .. } if f == hash(42) => break,
+                _ => continue,
+            }
+        }
+        assert!(saw_download_complete, "P2P download must complete");
+        assert!(
+            saw_nyaa_stopped,
+            "pending Nyaa import must stop once the same file is acquired by P2P"
+        );
         assert!(engine.added_import(id).is_none());
+        assert!(engine.removed_imports().contains(&(id, true)));
+    }
+
+    /// Sibling channels: acquiring the exact same file via a media-root
+    /// resolve or a user file-add must also stop a pending Nyaa import.
+    #[tokio::test]
+    async fn local_copy_resolve_and_hash_add_stop_matching_nyaa_import() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = b"same episode acquired from media root".as_slice();
+        let hashed = ed2k_hash_bytes(contents);
+        let (mut rig, engine) = spawn_torrent_rig(vec![root.path().to_path_buf()], test_clock());
+
+        // Channel 1: Resolve finds the copy in the media root.
+        let id1 = TorrentImportId(32);
+        rig.commands
+            .send(FileCommand::StartNyaaImport {
+                id: id1,
+                result: browse_result("show-02.mkv", contents.len() as u64),
+                after: None,
+            })
+            .await
+            .unwrap();
+        let _ = next_output(&mut rig).await;
+        write(root.path(), "Show/show-02.mkv", contents);
+        rig.commands
+            .send(FileCommand::Resolve {
+                file: hashed.root,
+                filename: "show-02.mkv".into(),
+            })
+            .await
+            .unwrap();
+        let mut stopped1 = false;
+        loop {
+            match next_output(&mut rig).await {
+                FileOutput::NyaaImportFinished { id, outcome, .. } if id == id1 => {
+                    assert!(matches!(outcome, NyaaImportOutcome::Stopped(_)));
+                    stopped1 = true;
+                }
+                FileOutput::Resolved { file, .. } if file == hashed.root => break,
+                _ => continue,
+            }
+        }
+        assert!(stopped1, "resolve adoption must stop matching Nyaa import");
+        assert!(engine.added_import(id1).is_none());
+
+        // Channel 2: HashAdd (browse/paste) hashes the same file.
+        let id2 = TorrentImportId(33);
+        let contents2 = b"same episode pasted into playlist".as_slice();
+        let pasted = write(root.path(), "Show/show-03.mkv", contents2);
+        rig.commands
+            .send(FileCommand::StartNyaaImport {
+                id: id2,
+                result: browse_result("show-03.mkv", contents2.len() as u64),
+                after: None,
+            })
+            .await
+            .unwrap();
+        let _ = next_output(&mut rig).await;
+        rig.commands
+            .send(FileCommand::HashAdd {
+                path: pasted,
+                after: None,
+            })
+            .await
+            .unwrap();
+        let mut stopped2 = false;
+        loop {
+            match next_output(&mut rig).await {
+                FileOutput::NyaaImportFinished { id, outcome, .. } if id == id2 => {
+                    assert!(matches!(outcome, NyaaImportOutcome::Stopped(_)));
+                    stopped2 = true;
+                }
+                FileOutput::Hash(HashEvent::Done(_)) => break,
+                _ => continue,
+            }
+        }
+        assert!(stopped2, "HashAdd adoption must stop matching Nyaa import");
+        assert!(engine.added_import(id2).is_none());
+    }
+
+    /// With `.torrent` piece hashes present, acquiring the exact same bytes
+    /// under a *different* filename still stops the matching Nyaa import,
+    /// while a different file of the exact same byte length is spared.
+    #[tokio::test]
+    async fn piece_hashes_stop_renamed_p2p_match_and_spare_different_same_size_file() {
+        let chunk = dessplay_core::net::CHUNK_SIZE as usize;
+        let contents: Vec<u8> = (0..chunk + 16).map(|i| (i % 251) as u8).collect();
+        let other_contents: Vec<u8> = (0..chunk + 16).map(|i| ((i + 7) % 251) as u8).collect();
+        let hashed = ed2k_hash_bytes(&contents);
+        let file = hashed.root;
+        let peer = PeerId::new("seeder");
+        let (mut rig, engine) = spawn_torrent_rig(vec![], test_clock());
+
+        let matching_id = TorrentImportId(34);
+        let mut matching = browse_result("original-torrent-name.mkv", contents.len() as u64);
+        matching.chosen.info_hash = "1111111111111111111111111111111111111111".into();
+        matching.pieces = TorrentPieces::from_bytes(&contents, 16_384).map(Arc::new);
+
+        let unrelated_id = TorrentImportId(35);
+        let mut unrelated = browse_result("same-size-different-bytes.mkv", contents.len() as u64);
+        unrelated.chosen.info_hash = "2222222222222222222222222222222222222222".into();
+        unrelated.pieces = TorrentPieces::from_bytes(&other_contents, 16_384).map(Arc::new);
+
+        for (id, result) in [(matching_id, matching), (unrelated_id, unrelated)] {
+            rig.commands
+                .send(FileCommand::StartNyaaImport {
+                    id,
+                    result,
+                    after: None,
+                })
+                .await
+                .unwrap();
+            let _ = next_output(&mut rig).await;
+        }
+
+        // Download `contents` via P2P under a completely different filename.
+        rig.commands
+            .send(FileCommand::Resolve {
+                file,
+                filename: "renamed-peer-file.mkv".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                next_output(&mut rig).await,
+                FileOutput::Resolved { file: f, .. } if f == file
+            ) {
+                break;
+            }
+        }
+        rig.commands
+            .send(FileCommand::fetch_only(
+                file,
+                contents.len() as u64,
+                vec![peer.clone()],
+                0,
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let FileOutput::SendPeer { message, .. } = next_output(&mut rig).await
+                && matches!(*message, PeerMessage::BlockHashRequest { .. })
+            {
+                break;
+            }
+        }
+        rig.commands
+            .send(FileCommand::PeerMessage {
+                from: peer.clone(),
+                message: Box::new(PeerMessage::BlockHashes {
+                    file,
+                    hashes: hashed.blocks.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        let chunks = dessplay_core::net::chunk_count(contents.len() as u64);
+        let mut bitfield = dessplay_core::net::Bitfield::new(chunks);
+        for index in 0..chunks {
+            bitfield.set(index);
+        }
+        rig.commands
+            .send(FileCommand::PeerMessage {
+                from: peer.clone(),
+                message: Box::new(PeerMessage::FileAvailability { file, bitfield }),
+            })
+            .await
+            .unwrap();
+        for index in 0..chunks {
+            let start = index as usize * chunk;
+            let end = (start + chunk).min(contents.len());
+            rig.commands
+                .send(FileCommand::PeerMessage {
+                    from: peer.clone(),
+                    message: Box::new(PeerMessage::ChunkData {
+                        file,
+                        index,
+                        data: contents[start..end].to_vec(),
+                    }),
+                })
+                .await
+                .unwrap();
+        }
+
+        let mut stopped_unrelated = false;
+        loop {
+            match next_output(&mut rig).await {
+                FileOutput::NyaaImportFinished { id, outcome, .. } if id == matching_id => {
+                    assert!(matches!(outcome, NyaaImportOutcome::Stopped(_)));
+                    break;
+                }
+                FileOutput::NyaaImportFinished { id, .. } if id == unrelated_id => {
+                    stopped_unrelated = true;
+                }
+                _ => continue,
+            }
+        }
+        // Flush any remaining piece-check completions.
+        rig.commands
+            .send(FileCommand::Resolve {
+                file: hash(45),
+                filename: "zz3.mkv".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            match next_output(&mut rig).await {
+                FileOutput::NyaaImportFinished { id, .. } if id == unrelated_id => {
+                    stopped_unrelated = true;
+                }
+                FileOutput::Resolved { file: f, .. } if f == hash(45) => break,
+                _ => continue,
+            }
+        }
+        assert!(
+            !stopped_unrelated,
+            "different bytes of the same size must not stop an unrelated torrent"
+        );
+        assert!(engine.added_import(matching_id).is_none());
+        assert!(engine.added_import(unrelated_id).is_some());
+    }
+
+    /// Cancelling a Nyaa import mid-hash aborts `NyaaImportProgressReader`
+    /// without emitting stale progress that could resurrect a dismissed UI.
+    #[test]
+    fn cancelled_nyaa_progress_reader_aborts_without_progress() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let data = vec![0u8; (HASH_PROGRESS_STRIDE as usize) * 2];
+        let mut reader = NyaaImportProgressReader {
+            inner: std::io::Cursor::new(data),
+            id: TorrentImportId(99),
+            filename: "abort.mkv".into(),
+            total_bytes: HASH_PROGRESS_STRIDE * 2,
+            done_bytes: 0,
+            last_reported: 0,
+            events: tx,
+            cancel,
+        };
+        let err = ed2k_hash_reader(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(rx.try_recv().is_err(), "cancelled reader emitted progress");
     }
 
     /// The live BitTorrent toggle (design.md, BitTorrent Downloads):
@@ -9683,8 +10272,11 @@ mod tests {
             .await
             .unwrap();
         loop {
-            if let FileOutput::NyaaImportFinished { result, .. } = next_output(&mut rig).await {
-                assert_eq!(result.unwrap_err(), "BitTorrent was disabled.");
+            if let FileOutput::NyaaImportFinished { outcome, .. } = next_output(&mut rig).await {
+                assert_eq!(
+                    outcome,
+                    NyaaImportOutcome::Stopped("BitTorrent was disabled.".to_string())
+                );
                 break;
             }
         }
@@ -9709,10 +10301,12 @@ mod tests {
             .await
             .unwrap();
         loop {
-            if let FileOutput::NyaaImportFinished { result, .. } = next_output(&mut rig).await {
+            if let FileOutput::NyaaImportFinished { outcome, .. } = next_output(&mut rig).await {
                 assert_eq!(
-                    result.unwrap_err(),
-                    "BitTorrent downloads are disabled; enable them in Settings."
+                    outcome,
+                    NyaaImportOutcome::Failed(
+                        "BitTorrent downloads are disabled; enable them in Settings.".to_string()
+                    )
                 );
                 break;
             }

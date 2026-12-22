@@ -3533,6 +3533,8 @@ pub struct NyaaSearchModal {
     active: Vec<NyaaActiveImport>,
     showing_active: bool,
     cursor: ListCursor,
+    active_rows: super::layout::RenderedCollection,
+    active_stop_rects: Vec<(crate::torrent::engine::TorrentImportId, Rect)>,
 }
 
 impl NyaaSearchModal {
@@ -3557,6 +3559,8 @@ impl NyaaSearchModal {
             active,
             showing_active,
             cursor: ListCursor::default(),
+            active_rows: super::layout::RenderedCollection::default(),
+            active_stop_rects: Vec::new(),
         }
     }
 
@@ -3761,6 +3765,40 @@ impl NyaaSearchModal {
         Some(Msg::NewNyaaSearch)
     }
 
+    /// Handle mouse input in the Nyaa modal (clicking `[Stop]` or a row in
+    /// the active-imports view, or scrolling the active list).
+    pub fn mouse(&mut self, mouse: tuirealm::event::MouseEvent) -> Option<Msg> {
+        use tuirealm::event::{MouseButton, MouseEventKind};
+        if !self.showing_active {
+            return None;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let pos = tuirealm::ratatui::layout::Position::new(mouse.column, mouse.row);
+                if let Some((id, _)) = self
+                    .active_stop_rects
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pos))
+                {
+                    return Some(Msg::CancelNyaaImport(*id));
+                }
+                if let Some(index) = self.active_rows.hit(mouse.column, mouse.row) {
+                    self.cursor.set(index);
+                }
+                None
+            }
+            MouseEventKind::ScrollUp => {
+                self.cursor.nav(Key::Up, self.active.len());
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                self.cursor.nav(Key::Down, self.active.len());
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn act_cancel_import(&mut self) -> Option<Msg> {
         self.active
             .get(self.cursor.visible_index()?)
@@ -3857,8 +3895,10 @@ impl NyaaSearchModal {
                             .text("filename", &row.filename)
                             .text("stage", stage)
                             .text("progress", format!("{pct}%"))
+                            .text("stop", "[Stop]")
                             .style("stage", theme::dim())
-                            .style("progress", theme::dim()),
+                            .style("progress", theme::dim())
+                            .style("stop", theme::tone_style(super::props::Tone::Blocked)),
                         gap_after: false,
                     }
                 })
@@ -3901,11 +3941,17 @@ impl NyaaSearchModal {
                 })
                 .collect()
         };
+        self.active_rows = super::layout::RenderedCollection::default();
+        self.active_stop_rects.clear();
         let Ok(scene) = renderer.arrange("nyaa-search", area, &data) else {
             return;
         };
         let mut body_visible = false;
         let query_editable = self.query_editable();
+        let showing_active = self.showing_active;
+        let active_ids: Vec<_> = self.active.iter().map(|row| row.id).collect();
+        let mut active_rows = super::layout::RenderedCollection::default();
+        let mut active_stop_rects = Vec::new();
         scene.paint_with_slots(frame, |name, frame, area, style| match name {
             "editor" => self.editor.input.render_content_styled(
                 frame,
@@ -3917,7 +3963,7 @@ impl NyaaSearchModal {
             ),
             "body" => {
                 body_visible = true;
-                let _ = renderer.paint_cursor_collection(
+                if let Ok((rendered, captured)) = renderer.paint_cursor_collection_with_binding(
                     frame,
                     area,
                     "nyaa-result",
@@ -3925,11 +3971,24 @@ impl NyaaSearchModal {
                     &mut self.cursor,
                     rows.len(),
                     style,
-                );
+                    showing_active.then_some("stop"),
+                ) && showing_active
+                {
+                    active_rows = rendered;
+                    active_stop_rects = captured
+                        .into_iter()
+                        .filter_map(|(index, rect)| {
+                            active_ids.get(index).copied().map(|id| (id, rect))
+                        })
+                        .collect();
+                }
             }
             _ => {}
         });
-        if !body_visible {
+        if body_visible {
+            self.active_rows = active_rows;
+            self.active_stop_rects = active_stop_rects;
+        } else {
             self.cursor.hide_all(rows.len());
         }
     }

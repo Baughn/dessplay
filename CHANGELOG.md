@@ -9,6 +9,15 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-22
+
+- Added: Active Nyaa downloads now show a clickable `[Stop]` button on the
+  progress overlay (and in the `n` active-imports dialog) so you can cancel
+  them directly at any stage.
+- Fixed: An active Nyaa torrent download now stops automatically if the exact
+  same file is acquired via a regular P2P download (or arrives locally in your
+  library) before the torrent finishes.
+
 ## 2026-12-21
 
 - Added: You can now drag-and-drop a file onto the `M` (Map) dialog — or the

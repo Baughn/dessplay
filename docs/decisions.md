@@ -1552,6 +1552,12 @@ Settling exists because Dagger runs dessplay off an HDD. Hashing a file while an
 
 **Why:** a session typically lasts long enough to clear a 1:1 ratio on a release worth importing, so seeding for the session is a fair contribution without persistence. "The video player is seeding last week's torrents" is unexpected behavior for something that is not primarily a torrent client, so seeding deliberately does not resume. Running the engine with no persistence and no SQLite rows is what makes the startup sweep safe: the only directory spared is one still hosting a registered cache file (the rare failed-hardlink fallback).
 
+### Pending Nyaa imports stop when acquired locally (2026-12-22)
+
+**Rule:** every local-copy acquisition seam (P2P download completion, local-copy adoption, and library-scan hashing) checks pending Nyaa imports and stops any whose `.torrent` SHA-1 piece hashes (or exact `(filename, size)` when piece hashes are absent) match the acquired file; each pending Nyaa row also exposes a clickable `[Stop]` button on both the floating progress overlay and the Nyaa active-imports modal; see [design.md](design.md#bittorrent-downloads).
+
+**Why:** a pending Nyaa import has no ed2k hash yet, so previously only the reverse direction worked (a finished Nyaa import cancelled a peer download, because by then the ed2k hash was known). When a peer supplied the exact same file via P2P first, the torrent kept running to completion and added a duplicate entry. Because browse search already parses each `.torrent` file before display, retaining its piece table lets us verify identity cryptographically off-thread — even for hash-addressed cache files or renamed copies — with zero false positives and zero work unless byte sizes match. Putting `[Stop]` directly on the progress overlay makes cancellation discoverable without having to guess that Playlist `n` reopens an active-imports manager.
+
 ### Local-copy offer: evidence classes and trigger (2026-08-31)
 
 **Rule:** with auto-download off, a now-playing file that resolves Missing offers same-episode and near-name local copies for manual mapping; the trigger is derived from state, fires once per file per session, and defers the unknown-series auto-NotWatching write while open; see [design.md](design.md#bittorrent-downloads) and [the proposal](proposals/2026-08-31-local-copy-offer.md).

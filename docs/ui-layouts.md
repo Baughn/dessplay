@@ -405,7 +405,7 @@ slots, and `editing`, `has-message`, `has-results` booleans. AniDB reuses the
 `selection`/`has-selection`, and typed progress `search-progress` plus boolean `has-search-progress`.
 `anidb-result` exposes `title`, `matched`, `series`, and boolean `alias`.
 `nyaa-result` exposes `checkbox`, `filename`, `title`, `size`, `seeders`,
-`stage`, `progress`, and booleans `alias`, `result`, `active`. History rows use
+`stage`, `progress`, `stop`, and booleans `alias`, `result`, `active`. History rows use
 `filename` for the query and leave the result/active booleans false.
 Search editors, results, in-progress work, and errors retain controller state
 across reload. Search result fields can become columns or separate rows.
@@ -474,7 +474,8 @@ retain its previous two-thirds boundary. Tiny floating-point error at an exact
 cell boundary does not remove a cell.
 
 `work-overlay` exposes `title` and keyed `jobs`, rendered by `work-row`.
-Rows contain `stage`, `filename`, `open`, `close`, and typed progress `progress`.
+Rows contain `stage`, `filename`, `open`, `close`, `stop`, boolean `cancellable`,
+and typed progress `progress`.
 `<progress bind="progress"/>` paints a clamped terminal fill in its allocated
 content box. It has no selectable source text and paints its original fitted
 width through clipping; surrounding brackets and labels belong to the template.

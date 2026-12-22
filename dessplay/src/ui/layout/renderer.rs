@@ -1500,7 +1500,33 @@ impl Renderer {
         navigation_len: usize,
         style: PaintStyle,
     ) -> Result<RenderedCollection, Diagnostic> {
-        let rendered = self.paint_collection(
+        let (rendered, _) = self.paint_cursor_collection_with_binding(
+            frame,
+            area,
+            template,
+            rows,
+            cursor,
+            navigation_len,
+            style,
+            None,
+        )?;
+        Ok(rendered)
+    }
+    /// Paint cursor-navigated rows and additionally return screen bounds
+    /// for a named text binding (e.g. `"stop"`) on each painted row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_cursor_collection_with_binding(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        template: &str,
+        rows: &[PresentedRow],
+        cursor: &mut crate::ui::widgets::ListCursor,
+        navigation_len: usize,
+        style: PaintStyle,
+        capture_binding: Option<&str>,
+    ) -> Result<(RenderedCollection, Vec<(usize, Rect)>), Diagnostic> {
+        let (rendered, captured) = self.paint_collection_inner(
             frame,
             area,
             template,
@@ -1508,10 +1534,11 @@ impl Renderer {
             Some(cursor.index()),
             Some(cursor.index()),
             style,
+            capture_binding,
         )?;
         cursor.set_hidden(rendered.hidden());
         cursor.reconcile_visible(navigation_len, rendered.hidden());
-        Ok(rendered)
+        Ok((rendered, captured))
     }
     /// Paint collection rows and publish their interaction bounds in the same pass.
     #[allow(clippy::too_many_arguments)]
@@ -1525,7 +1552,24 @@ impl Renderer {
         center: Option<usize>,
         style: PaintStyle,
     ) -> Result<RenderedCollection, Diagnostic> {
+        let (rendered, _) = self
+            .paint_collection_inner(frame, area, template, rows, selected, center, style, None)?;
+        Ok(rendered)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn paint_collection_inner(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        template: &str,
+        rows: &[PresentedRow],
+        selected: Option<usize>,
+        center: Option<usize>,
+        style: PaintStyle,
+        capture_binding: Option<&str>,
+    ) -> Result<(RenderedCollection, Vec<(usize, Rect)>), Diagnostic> {
         let mut rendered = RenderedCollection::default();
+        let mut captured = Vec::new();
         let mut keys = std::collections::BTreeSet::new();
         if rows.iter().any(|row| !keys.insert(&row.key)) {
             return Err(internal("duplicate semantic collection key"));
@@ -1571,7 +1615,7 @@ impl Renderer {
         let selected = selected.and_then(nearest);
         let center = center.and_then(nearest);
         if area.is_empty() || positions.is_empty() {
-            return Ok(rendered);
+            return Ok((rendered, captured));
         }
         let mut measured: BTreeMap<usize, (u16, Option<RenderedScene>)> = BTreeMap::new();
         let measure = |renderer: &mut Self,
@@ -1650,18 +1694,27 @@ impl Renderer {
                 && let Some((_, Some(scene))) = measured.get(&position)
             {
                 scene.paint_scrolled(frame, area, offset);
+                let view = PaintView::new(area, i32::from(area.x), i32::from(area.y) + offset);
                 if let Some(root) = scene.nodes.first() {
-                    let bounds =
-                        PaintView::new(area, i32::from(area.x), i32::from(area.y) + offset)
-                            .rect(root.bounds.intersection(root.clip));
+                    let bounds = view.rect(root.bounds.intersection(root.clip));
                     if !bounds.is_empty() {
                         rendered.rows.push((bounds, index));
+                    }
+                }
+                if let Some(binding) = capture_binding {
+                    for region in &scene.text_regions {
+                        if region.binding == binding {
+                            let bounds = view.rect(region.bounds.intersection(region.clip));
+                            if !bounds.is_empty() {
+                                captured.push((index, bounds));
+                            }
+                        }
                     }
                 }
             }
             offset += i32::from(height);
         }
-        Ok(rendered)
+        Ok((rendered, captured))
     }
 }
 fn paint_order(nodes: &[Arranged], range: std::ops::Range<usize>) -> Vec<usize> {

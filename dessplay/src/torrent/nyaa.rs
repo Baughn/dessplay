@@ -8,7 +8,10 @@
 //! Blocking by design — call from `spawn_blocking`, exactly like the
 //! server's anime-titles fetch.
 
+use std::io::Read;
 use std::path::{Component, Path};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use librqbit::{TorrentMetaV1Owned, torrent_from_bytes};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -39,6 +42,84 @@ pub struct NyaaMatch {
     pub info_hash: String,
 }
 
+/// Single-file BitTorrent piece hashes from `.torrent` metainfo.
+///
+/// Proves a locally acquired file is byte-for-byte identical to a pending
+/// Nyaa import even when the local copy has a different filename (such as
+/// a hash-addressed cache file or a renamed release).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentPieces {
+    /// Byte length of each piece except possibly the final one.
+    pub piece_length: u32,
+    /// 20-byte SHA-1 digests for each piece in order.
+    pub hashes: Vec<[u8; 20]>,
+}
+
+impl TorrentPieces {
+    /// Compute the piece table of an in-memory buffer (for tests and
+    /// fixture construction).
+    pub fn from_bytes(data: &[u8], piece_length: u32) -> Option<Self> {
+        let piece_len = usize::try_from(piece_length).ok().filter(|&n| n > 0)?;
+        let hashes = data.chunks(piece_len).map(sha1_digest).collect();
+        Some(Self {
+            piece_length,
+            hashes,
+        })
+    }
+
+    /// Stream `path` piece-by-piece and return whether its size and every
+    /// BitTorrent SHA-1 piece hash match this table. Rejects on the first
+    /// mismatched piece and aborts early if `cancel` becomes true.
+    pub fn matches_file(
+        &self,
+        path: &Path,
+        expected_size: u64,
+        cancel: &AtomicBool,
+    ) -> std::io::Result<bool> {
+        let piece_len = usize::try_from(self.piece_length).unwrap_or(0);
+        if piece_len == 0 || self.hashes.is_empty() {
+            return Ok(false);
+        }
+        let mut file = std::fs::File::open(path)?;
+        if file.metadata()?.len() != expected_size {
+            return Ok(false);
+        }
+        let mut buf = vec![0u8; piece_len.min(64 * 1024)];
+        let mut total_read: u64 = 0;
+        for expected in &self.hashes {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let remaining_file = expected_size.saturating_sub(total_read);
+            if remaining_file == 0 {
+                return Ok(false);
+            }
+            let target = remaining_file.min(u64::from(self.piece_length));
+            let mut hasher = Sha1::new();
+            let mut piece_read: u64 = 0;
+            while piece_read < target {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let want = usize::try_from(target - piece_read)
+                    .unwrap_or(buf.len())
+                    .min(buf.len());
+                let n = file.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                hasher.update(&buf[..n]);
+                piece_read += n as u64;
+            }
+            if hasher.finalize() != *expected {
+                return Ok(false);
+            }
+            total_read += piece_read;
+        }
+        Ok(total_read == expected_size)
+    }
+}
+
 /// A user-selected search result whose `.torrent` metadata proves it has
 /// exactly one safe payload file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +134,8 @@ pub struct NyaaBrowseResult {
     pub seeders: u32,
     /// Torrent identity and download location.
     pub chosen: NyaaMatch,
+    /// BitTorrent piece hashes from the `.torrent` metainfo, when valid.
+    pub pieces: Option<Arc<TorrentPieces>>,
 }
 
 /// Source of raw RSS and torrent metadata for a browse search. Mocked in
@@ -171,7 +254,7 @@ pub fn browse_single_file_results(
             let Ok(bytes) = source.fetch_torrent(&item.torrent_url) else {
                 return None;
             };
-            let (filename, size_bytes) = single_file_payload(&bytes)?;
+            let (filename, size_bytes, pieces) = single_file_payload(&bytes)?;
             Some(NyaaBrowseResult {
                 title: item.title.clone(),
                 filename,
@@ -182,6 +265,7 @@ pub fn browse_single_file_results(
                     torrent_url: item.torrent_url,
                     info_hash: item.info_hash,
                 },
+                pieces,
             })
         })();
         results.extend(result);
@@ -193,8 +277,9 @@ pub fn browse_single_file_results(
     Ok(results)
 }
 
-/// Extract a safe single payload from `.torrent` bytes.
-fn single_file_payload(bytes: &[u8]) -> Option<(String, u64)> {
+/// Extract a safe single payload (and its BitTorrent piece hashes) from
+/// `.torrent` bytes.
+fn single_file_payload(bytes: &[u8]) -> Option<(String, u64, Option<Arc<TorrentPieces>>)> {
     let torrent: TorrentMetaV1Owned = torrent_from_bytes(bytes).ok()?;
     let length = torrent.info.length?;
     if length == 0 {
@@ -213,7 +298,137 @@ fn single_file_payload(bytes: &[u8]) -> Option<(String, u64)> {
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
         return None;
     }
-    Some((name.to_string(), length))
+    let piece_length = torrent.info.piece_length;
+    let pieces = if piece_length > 0 {
+        let raw_pieces = torrent.info.pieces.as_ref();
+        let expected_pieces = length.div_ceil(u64::from(piece_length));
+        if raw_pieces.len() as u64 == expected_pieces.saturating_mul(20) {
+            let hashes = raw_pieces
+                .chunks_exact(20)
+                .map(|chunk| {
+                    let mut h = [0u8; 20];
+                    h.copy_from_slice(chunk);
+                    h
+                })
+                .collect();
+            Some(Arc::new(TorrentPieces {
+                piece_length,
+                hashes,
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((name.to_string(), length, pieces))
+}
+
+/// Minimal streaming SHA-1 (RFC 3174) for BitTorrent v1 piece verification.
+/// Keeps the dependency graph unchanged (no new Cargo.lock entry).
+struct Sha1 {
+    state: [u32; 5],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes += data.len() as u64;
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+        }
+        for chunk in data.chunks_exact(64) {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(chunk);
+            self.compress(&block);
+        }
+        let rem = data.chunks_exact(64).remainder();
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..].fill(0);
+            let block = self.block;
+            self.compress(&block);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.block;
+        self.compress(&block);
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h = Sha1::new();
+    h.update(data);
+    h.finalize()
 }
 
 /// Parse a nyaa RSS feed into items. Malformed items are skipped — the
@@ -382,9 +597,15 @@ mod tests {
 
     #[test]
     fn single_file_metadata_is_accepted_and_unsafe_names_are_rejected() {
+        let parsed = single_file_payload(&single_torrent("file.mkv", 123)).unwrap();
+        assert_eq!(parsed.0, "file.mkv");
+        assert_eq!(parsed.1, 123);
         assert_eq!(
-            single_file_payload(&single_torrent("file.mkv", 123)),
-            Some(("file.mkv".to_string(), 123))
+            parsed.2.as_deref(),
+            Some(&TorrentPieces {
+                piece_length: 16384,
+                hashes: vec![[b'a'; 20]],
+            })
         );
         assert_eq!(
             single_file_payload(&single_torrent("../file.mkv", 123)),
@@ -395,6 +616,67 @@ mod tests {
             None
         );
         assert_eq!(single_file_payload(&multi_torrent()), None);
+    }
+
+    #[test]
+    fn sha1_matches_fips_vectors_and_piece_matcher_verifies_files() {
+        let hex = |bytes: [u8; 20]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(sha1_digest(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            hex(sha1_digest(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(sha1_digest(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        let mut streamed = Sha1::new();
+        for _ in 0..10_000 {
+            streamed.update(&[b'a'; 100]);
+        }
+        assert_eq!(
+            hex(streamed.finalize()),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let path = dir.path().join("payload.mkv");
+        std::fs::write(&path, &data).unwrap();
+        let pieces = TorrentPieces::from_bytes(&data, 1024).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            pieces
+                .matches_file(&path, data.len() as u64, &cancel)
+                .unwrap()
+        );
+        assert!(
+            !pieces
+                .matches_file(&path, data.len() as u64 + 1, &cancel)
+                .unwrap()
+        );
+
+        let mut flipped = data.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let bad = dir.path().join("flipped.mkv");
+        std::fs::write(&bad, &flipped).unwrap();
+        assert!(
+            !pieces
+                .matches_file(&bad, flipped.len() as u64, &cancel)
+                .unwrap()
+        );
+
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            !pieces
+                .matches_file(&path, data.len() as u64, &cancel)
+                .unwrap()
+        );
     }
 
     struct BrowseSource {

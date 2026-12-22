@@ -162,6 +162,19 @@ impl RqbitEngine {
         let url = chosen.torrent_url.clone();
         let magnet = format!("magnet:?xt=urn:btih:{}", chosen.info_hash);
         tokio::spawn(async move {
+            let take_if_removed = || -> bool {
+                let Ok(mut map) = torrents.lock() else {
+                    return true;
+                };
+                match map.get(&key) {
+                    Some(entry) if entry.removed => {
+                        map.remove(&key);
+                        true
+                    }
+                    None => true,
+                    Some(_) => false,
+                }
+            };
             let opts = || AddTorrentOptions {
                 output_folder: Some(output_dir.to_string_lossy().into_owned()),
                 overwrite: true,
@@ -169,6 +182,9 @@ impl RqbitEngine {
             };
             let direct: Result<librqbit::AddTorrentResponse, String> = if url.starts_with("magnet:")
             {
+                if take_if_removed() {
+                    return;
+                }
                 session
                     .add_torrent(AddTorrent::Url(url.clone().into()), Some(opts()))
                     .await
@@ -178,10 +194,15 @@ impl RqbitEngine {
                 match tokio::task::spawn_blocking(move || Self::fetch_torrent_bytes(&fetch_url))
                     .await
                 {
-                    Ok(Ok(bytes)) => session
-                        .add_torrent(AddTorrent::TorrentFileBytes(bytes.into()), Some(opts()))
-                        .await
-                        .map_err(|e| format!("{e:#}")),
+                    Ok(Ok(bytes)) => {
+                        if take_if_removed() {
+                            return;
+                        }
+                        session
+                            .add_torrent(AddTorrent::TorrentFileBytes(bytes.into()), Some(opts()))
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    }
                     Ok(Err(e)) => Err(e),
                     Err(e) => Err(format!("torrent fetch task: {e}")),
                 }
@@ -189,6 +210,9 @@ impl RqbitEngine {
             let result = match direct {
                 Ok(response) => Ok(response),
                 Err(e) => {
+                    if take_if_removed() {
+                        return;
+                    }
                     tracing::warn!(?key, url, "adding torrent file failed ({e}); trying magnet");
                     session
                         .add_torrent(AddTorrent::Url(magnet.into()), Some(opts()))
@@ -207,6 +231,9 @@ impl RqbitEngine {
                     tokio::spawn(async move {
                         let _ = session.delete(TorrentIdOrHash::Id(handle.id()), true).await;
                     });
+                }
+                (Some(entry), _) if entry.removed => {
+                    torrents.remove(&key);
                 }
                 (Some(entry), Ok(Some(handle))) => entry.handle = Some(handle),
                 (Some(entry), Ok(None)) => {

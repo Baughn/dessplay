@@ -171,7 +171,7 @@ impl Default for TemplateSchema {
                 "nyaa-result",
                 &[][..],
                 &[
-                    "checkbox", "filename", "title", "size", "seeders", "stage", "progress",
+                    "checkbox", "filename", "title", "size", "seeders", "stage", "progress", "stop",
                 ][..],
                 &["alias", "result", "active"][..],
             ),
@@ -203,8 +203,8 @@ impl Default for TemplateSchema {
             (
                 "work-row",
                 &[][..],
-                &["stage", "filename", "open", "close"][..],
-                &[][..],
+                &["stage", "filename", "open", "close", "stop"][..],
+                &["cancellable"][..],
             ),
             (
                 "page-shell",

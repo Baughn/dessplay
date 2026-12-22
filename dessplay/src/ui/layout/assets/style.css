@@ -133,6 +133,7 @@ scroll > slot { flex-grow: 1; }
 
 #work-overlay { width: 60%; min-width: 20ch; max-height: 100%; border: 1; border-color: default; }
 .work-progress { flex-grow: 1; height: 1lh; }
+.work-stop { margin: 0 0 0 1ch; }
 #foreground-page { height: 66.666666%; cell-rounding: floor; }
 #page-recent-chat { flex-grow: 1; flex-shrink: 1; }
 #page-keybar { height: 1lh; }

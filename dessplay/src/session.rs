@@ -3550,9 +3550,9 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
                 id,
                 filename,
                 after,
-                result,
-            } => match result {
-                Ok((hashed, _path)) => {
+                outcome,
+            } => match outcome {
+                crate::actors::file::NyaaImportOutcome::Added { hashed, .. } => {
                     let _ = self
                         .sync
                         .send(crate::actors::sync::SyncCommand::Mutate(Box::new(
@@ -3570,15 +3570,21 @@ impl<F: crate::player::PlayerFactory> SessionShell<F> {
                         .await;
                     FileEffect::NyaaImportFinished {
                         id,
-                        filename,
-                        error: None,
+                        notice: format!("Added {filename} from Nyaa"),
                     }
                 }
-                Err(error) => FileEffect::NyaaImportFinished {
-                    id,
-                    filename,
-                    error: Some(error),
-                },
+                crate::actors::file::NyaaImportOutcome::Stopped(reason) => {
+                    FileEffect::NyaaImportFinished {
+                        id,
+                        notice: format!("Stopped Nyaa download ({filename}): {reason}"),
+                    }
+                }
+                crate::actors::file::NyaaImportOutcome::Failed(error) => {
+                    FileEffect::NyaaImportFinished {
+                        id,
+                        notice: format!("Nyaa add failed ({filename}): {error}"),
+                    }
+                }
             },
             FileOutput::SeriesKnown {
                 file,
@@ -3829,10 +3835,8 @@ pub enum FileEffect {
     NyaaImportFinished {
         /// Local import identity.
         id: crate::torrent::engine::TorrentImportId,
-        /// Payload filename.
-        filename: String,
-        /// Failure/cancellation text; `None` means it was added.
-        error: Option<String>,
+        /// Human-readable notice for the local chat log.
+        notice: String,
     },
     /// An archive attempt finished (success or failure): show a local
     /// system chat line, and refresh the snapshot so a now-archived

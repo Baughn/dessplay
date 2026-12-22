@@ -2414,19 +2414,11 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                                 total_bytes,
                             });
                         }
-                        crate::session::FileEffect::NyaaImportFinished {
-                            id,
-                            filename,
-                            error,
-                        } => {
+                        crate::session::FileEffect::NyaaImportFinished { id, notice } => {
                             let _ = self.ui.send(UiInput::NyaaImportFinished { id });
-                            let text = match error {
-                                Some(error) => format!("Nyaa add failed ({filename}): {error}"),
-                                None => format!("Added {filename} from Nyaa"),
-                            };
                             let _ = self.ui.send(UiInput::System {
                                 timestamp: (system_clock())(),
-                                text,
+                                text: notice,
                             });
                         }
                         crate::session::FileEffect::Archived { timestamp, text } => {

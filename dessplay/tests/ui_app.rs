@@ -977,6 +977,7 @@ fn nyaa_search_select_progress_reopen_and_cancel() {
             torrent_url: "https://nyaa.si/download/1.torrent".into(),
             info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
         },
+        pieces: None,
     };
     ui.set_nyaa_results(1, "karen", Ok(vec![result.clone()]));
     assert!(render(&mut ui, 100, 30).contains("karen-01.mkv"));
@@ -1008,6 +1009,123 @@ fn nyaa_search_select_progress_reopen_and_cancel() {
     );
 }
 
+fn find_all_text(screen: &str, needle: &str) -> Vec<(u16, u16)> {
+    let mut hits = Vec::new();
+    for (row, line) in screen.lines().enumerate() {
+        let mut start = 0;
+        while let Some(rel) = line[start..].find(needle) {
+            let byte_col = start + rel;
+            let col = unicode_width::UnicodeWidthStr::width(&line[..byte_col]);
+            hits.push((col as u16, row as u16));
+            start = byte_col + needle.len();
+        }
+    }
+    hits
+}
+
+fn find_text(screen: &str, needle: &str) -> Option<(u16, u16)> {
+    find_all_text(screen, needle).into_iter().next()
+}
+
+#[test]
+fn clicking_stop_button_on_work_overlay_cancels_nyaa_import() {
+    let mut ui = torrent_ui();
+    open_nyaa(&mut ui);
+    type_str(&mut ui, "karen");
+    ui.handle(key(Key::Enter));
+    ui.set_nyaa_results(1, "karen", Ok(vec![nyaa_result(1), nyaa_result(2)]));
+    ui.handle(key(Key::Char(' ')));
+    ui.handle(key(Key::Down));
+    ui.handle(key(Key::Char(' ')));
+    let started = ui.handle(key(Key::Enter));
+    assert_eq!(started.len(), 2);
+
+    let screen = render(&mut ui, 100, 30);
+    assert!(screen.contains("Adding to playlist"), "{screen}");
+    let stops = find_all_text(&screen, "[Stop]");
+    assert_eq!(
+        stops.len(),
+        2,
+        "each Nyaa download row must show a [Stop] button:\n{screen}"
+    );
+    // Clicking the second [Stop] cancels the second import specifically.
+    assert_eq!(
+        ui.handle(click(stops[1].0 + 1, stops[1].1)),
+        vec![UserAction::CancelNyaaImport {
+            id: TorrentImportId(2)
+        }]
+    );
+    // Clicking the first [Stop] cancels the first import.
+    assert_eq!(
+        ui.handle(click(stops[0].0 + 1, stops[0].1)),
+        vec![UserAction::CancelNyaaImport {
+            id: TorrentImportId(1)
+        }]
+    );
+    // Plain local file hashing (non-Nyaa) must not render a [Stop] button.
+    ui.finish_nyaa_import(TorrentImportId(1));
+    ui.finish_nyaa_import(TorrentImportId(2));
+    ui.set_hash_progress("local.mkv".into(), 10, 100, false);
+    let hash_screen = render(&mut ui, 100, 30);
+    assert!(
+        hash_screen.contains("Hashing for playlist"),
+        "{hash_screen}"
+    );
+    assert!(
+        !hash_screen.contains("[Stop]"),
+        "non-Nyaa hash rows must not show [Stop]:\n{hash_screen}"
+    );
+}
+
+#[test]
+fn clicking_stop_button_in_nyaa_active_modal_cancels_import() {
+    let mut ui = torrent_ui();
+    open_nyaa(&mut ui);
+    type_str(&mut ui, "karen");
+    ui.handle(key(Key::Enter));
+    ui.set_nyaa_results(1, "karen", Ok(vec![nyaa_result(1)]));
+    ui.handle(key(Key::Enter));
+
+    // Reopen the active imports modal via `n` in the Playlist pane.
+    ui.handle(key(Key::Char('n')));
+    let screen = render(&mut ui, 100, 30);
+    assert!(screen.contains("Nyaa imports"), "{screen}");
+    let (col, row) =
+        find_text(&screen, "[Stop]").expect("Nyaa imports modal must show a [Stop] button");
+    assert_eq!(
+        ui.handle(click(col + 1, row)),
+        vec![UserAction::CancelNyaaImport {
+            id: TorrentImportId(1)
+        }]
+    );
+}
+
+#[test]
+fn late_nyaa_progress_cannot_resurrect_finished_import() {
+    let mut ui = torrent_ui();
+    open_nyaa(&mut ui);
+    type_str(&mut ui, "karen");
+    ui.handle(key(Key::Enter));
+    ui.set_nyaa_results(1, "karen", Ok(vec![nyaa_result(1)]));
+    ui.handle(key(Key::Enter));
+    ui.finish_nyaa_import(TorrentImportId(1));
+
+    // A stale progress tick arriving after finish/cancel must not bring
+    // the overlay back.
+    ui.set_nyaa_import_progress(
+        TorrentImportId(1),
+        "episode-01.mkv".into(),
+        dessplay::actors::file::NyaaImportStage::Hashing,
+        500_000,
+        1_000_000,
+    );
+    let screen = render(&mut ui, 100, 30);
+    assert!(
+        !screen.contains("Adding to playlist"),
+        "late progress resurrected finished import:\n{screen}"
+    );
+}
+
 fn open_nyaa(ui: &mut Ui) {
     for _ in 0..3 {
         ui.handle(key(Key::Tab));
@@ -1027,6 +1145,7 @@ fn nyaa_result(index: usize) -> NyaaBrowseResult {
             torrent_url: format!("https://nyaa.si/download/{index}.torrent"),
             info_hash: format!("{index:040x}"),
         },
+        pieces: None,
     }
 }
 
