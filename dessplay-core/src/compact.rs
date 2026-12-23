@@ -176,6 +176,9 @@ pub fn rebuild(
             fresh.set_saved_position(actor, stamp(), *file, *millis);
         }
     }
+    for (user, manifest) in &view.factory_depot {
+        fresh.set_factory_depot(actor, stamp(), user.clone(), manifest.clone());
+    }
 
     fresh
 }

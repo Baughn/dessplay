@@ -10,14 +10,22 @@
 mod chat_fx;
 mod render;
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dessplay_core::types::UserId;
+use serde::{Deserialize, Serialize};
 use tuirealm::ratatui::buffer::Buffer;
 use tuirealm::ratatui::layout::Rect;
 
 use crate::config::HouseguestMode;
 use crate::factory::catalog::Catalog;
-use crate::factory::{FactorySim, SIM_TICK_MS, SimInput, SimOutput};
+use crate::factory::depot::{
+    FactoryDepotManifest as LocalManifest, RemoteSyncSnapshot, RoleClaim as LocalRoleClaim,
+};
+use crate::factory::persist::DepotCounter as LocalDepotCounter;
+use crate::factory::trace::RawTraceChunk;
+use crate::factory::{FactorySim, HeaderTelemetry, SIM_TICK_MS, SimInput, SimOutput, WorkerView};
 
 /// SQLite `settings` KV key used to persist Houseguest v2's state (zero schema
 /// migration, mirroring v1's `"houseguest_ledger"`).
@@ -25,6 +33,198 @@ pub const FACTORY_STATE_KEY: &str = "factory_state";
 
 /// Periodic dirty-save interval (60 seconds).
 const SAVE_INTERVAL_MS: u64 = 60_000;
+
+/// Periodic time-advancement sync cadence when CRDT/presence fields haven't
+/// changed (15s keeps role staleness & surplus shipping responsive without
+/// spamming `TraceDelta::RemoteSync`).
+const REMOTE_SYNC_REFRESH_MS: u64 = 15_000;
+
+/// On-disk envelope written by `dessplay --fetch-trace` and consumed by
+/// `examples/factory_replay.rs` (`postcard`-encoded).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceFile {
+    /// Target username whose trace chunks were fetched.
+    pub target: String,
+    /// Ordered sequence of deflated trace batches from the rendezvous ring.
+    pub chunks: Vec<RawTraceChunk>,
+}
+
+/// Convert a wire [`dessplay_core::FactoryDepotManifest`] into the factory
+/// kernel's 1:1 mirror [`LocalManifest`].
+pub fn manifest_from_wire(wire: &dessplay_core::FactoryDepotManifest) -> LocalManifest {
+    LocalManifest {
+        tech_tier: wire.tech_tier,
+        last_active_sec: wire.last_active_sec,
+        vault: wire
+            .vault
+            .iter()
+            .map(|(slug, c)| {
+                (
+                    slug.clone(),
+                    LocalDepotCounter {
+                        exported: c.exported,
+                        imported: c.imported,
+                    },
+                )
+            })
+            .collect(),
+        wanted: wire.wanted.clone(),
+        shipped_to: wire
+            .shipped_to
+            .iter()
+            .map(|((user, slug), &count)| ((user.0.clone(), slug.clone()), count))
+            .collect(),
+        received_from: wire
+            .received_from
+            .iter()
+            .map(|((user, slug), &count)| ((user.0.clone(), slug.clone()), count))
+            .collect(),
+        relay_contrib: wire.relay_contrib.clone(),
+        role_claim: wire.role_claim.as_ref().map(|rc| LocalRoleClaim {
+            item_slug: rc.item_slug.clone(),
+            has_running_line: rc.has_running_line,
+            bid_bucket: rc.bid_bucket,
+            claimed_since_sec: rc.claimed_since_sec,
+        }),
+    }
+}
+
+/// Convert the factory kernel's [`LocalManifest`] into the wire CRDT
+/// [`dessplay_core::FactoryDepotManifest`].
+pub fn manifest_to_wire(local: &LocalManifest) -> dessplay_core::FactoryDepotManifest {
+    dessplay_core::FactoryDepotManifest {
+        tech_tier: local.tech_tier,
+        last_active_sec: local.last_active_sec,
+        vault: local
+            .vault
+            .iter()
+            .map(|(slug, c)| {
+                (
+                    slug.clone(),
+                    dessplay_core::DepotCounter {
+                        exported: c.exported,
+                        imported: c.imported,
+                    },
+                )
+            })
+            .collect(),
+        wanted: local.wanted.clone(),
+        shipped_to: local
+            .shipped_to
+            .iter()
+            .map(|((user, slug), &count)| ((UserId::new(user), slug.clone()), count))
+            .collect(),
+        received_from: local
+            .received_from
+            .iter()
+            .map(|((user, slug), &count)| ((UserId::new(user), slug.clone()), count))
+            .collect(),
+        relay_contrib: local.relay_contrib.clone(),
+        role_claim: local
+            .role_claim
+            .as_ref()
+            .map(|rc| dessplay_core::RoleClaim {
+                item_slug: rc.item_slug.clone(),
+                has_running_line: rc.has_running_line,
+                bid_bucket: rc.bid_bucket,
+                claimed_since_sec: rc.claimed_since_sec,
+            }),
+    }
+}
+
+/// Render any headless [`FactorySim`] snapshot directly onto `buf` without
+/// stepping it (used by `examples/factory_replay.rs` for time-travel viewing).
+pub fn render_sim_frame(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    truecolor: bool,
+) {
+    let (total_supply_su, total_demand_su, any_overstressed) =
+        sim.world
+            .networks
+            .iter()
+            .fold((0u32, 0u32, false), |(s, d, o), n| {
+                (
+                    s.saturating_add(n.supply_su),
+                    d.saturating_add(n.demand_su),
+                    o || n.overstressed,
+                )
+            });
+    let latest_bark = sim
+        .world
+        .fx_ring
+        .iter()
+        .rev()
+        .find_map(|fx| match &fx.kind {
+            crate::factory::world::FxKind::Bark { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+    let telemetry = HeaderTelemetry {
+        tick: sim.world.tick,
+        mode: sim.brain.mode,
+        goal: sim.brain.active_goal_label.clone(),
+        escrow_bps: sim.world.macro_project.as_ref().map(|e| e.progress_bps()),
+        total_supply_su,
+        total_demand_su,
+        any_overstressed,
+        room_tier: sim.world.room_tier,
+        mojo_tier: sim.world.mojo_tier,
+        focus_q8: sim.world.focus_q8,
+        latest_bark,
+    };
+    let workers = sim
+        .brain
+        .workers
+        .iter()
+        .map(|w| WorkerView {
+            id: w.id,
+            kind: w.kind,
+            pos: w.pos,
+            in_living: sim.world.zones.living.contains(w.pos),
+            busy: w.active_craft.is_some()
+                || matches!(
+                    w.stack.last(),
+                    Some(
+                        crate::factory::brain::Task::MineChat { .. }
+                            | crate::factory::brain::Task::HandCraft { .. }
+                    )
+                ),
+        })
+        .collect();
+    let out = SimOutput {
+        dirty: false,
+        telemetry,
+        workers,
+        zones: sim.world.zones,
+        depleted_chat_masks: sim.quarry.depleted_masks(),
+        fx: sim.world.fx_ring.clone(),
+        living_props: sim.world.living_props.clone(),
+    };
+    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor);
+}
+
+/// Comparison key for [`RemoteSyncSnapshot`] excluding `shared_now_sec`, so
+/// unchanged remote state doesn't spam `TraceDelta::RemoteSync` every frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteSyncKey {
+    self_user: String,
+    sync_adopted: bool,
+    present_peers: std::collections::BTreeSet<String>,
+    manifests: BTreeMap<String, LocalManifest>,
+}
+
+impl RemoteSyncKey {
+    fn from_snapshot(s: &RemoteSyncSnapshot) -> Self {
+        Self {
+            self_user: s.self_user.clone(),
+            sync_adopted: s.sync_adopted,
+            present_peers: s.present_peers.clone(),
+            manifests: s.manifests.clone(),
+        }
+    }
+}
 
 /// Minimum right-column viewport dimensions required to paint the workshop.
 const MIN_CANVAS_W: u16 = 20;
@@ -72,6 +272,14 @@ impl FactoryView {
     }
 }
 
+/// Current Unix epoch time in milliseconds (sampled once per overlay session
+/// so trace timestamps are real Unix epoch ms while step deltas stay monotonic).
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Shell-owned overlay wrapper driving [`FactorySim`] and painting onto the
 /// terminal buffer.
 #[derive(Debug)]
@@ -82,6 +290,13 @@ pub struct FactoryOverlay {
     last_save_ms: u64,
     dirty_for_save: bool,
     keep_unsaved: bool,
+    last_remote_key: Option<RemoteSyncKey>,
+    last_remote_apply_ms: u64,
+    /// Unix epoch ms sampled once at overlay construction.
+    wall_origin_ms: u64,
+    /// First monotonic `now` value observed from `shell.rs` (anchored so
+    /// switching to Isako mid-session doesn't jump timestamps forward).
+    monotonic_origin_ms: Option<u64>,
 }
 
 impl FactoryOverlay {
@@ -101,6 +316,10 @@ impl FactoryOverlay {
             last_save_ms: 0,
             dirty_for_save: false,
             keep_unsaved: false,
+            last_remote_key: None,
+            last_remote_apply_ms: 0,
+            wall_origin_ms: current_unix_ms(),
+            monotonic_origin_ms: None,
         })
     }
 
@@ -115,7 +334,20 @@ impl FactoryOverlay {
             last_save_ms: 0,
             dirty_for_save: false,
             keep_unsaved: false,
+            last_remote_key: None,
+            last_remote_apply_ms: 0,
+            wall_origin_ms: current_unix_ms(),
+            monotonic_origin_ms: None,
         })
+    }
+
+    /// Map monotonic `shell.rs::now_millis()` into a strictly monotonic Unix
+    /// epoch millisecond timestamp (NTP-jump immune, restart-ordered, and valid
+    /// for `--fetch-trace --since <unix_ms>` and server FIFO eviction).
+    fn wall_ms(&mut self, monotonic_now_ms: u64) -> u64 {
+        let base = *self.monotonic_origin_ms.get_or_insert(monotonic_now_ms);
+        self.wall_origin_ms
+            .saturating_add(monotonic_now_ms.saturating_sub(base))
     }
 
     /// Mark this session read-only on disk (used when a stored save failed to
@@ -154,15 +386,56 @@ impl FactoryOverlay {
         }
     }
 
+    /// Apply an incoming CRDT + presence snapshot to the workshop simulation,
+    /// coalescing unchanged snapshots to a 15-second refresh cadence so trace
+    /// buffers stay compact while still advancing staleness/shipping timers.
+    pub fn sync_remote(&mut self, sync: &RemoteSyncSnapshot, now: u64) {
+        let wall_ms = self.wall_ms(now);
+        let key = RemoteSyncKey::from_snapshot(sync);
+        let changed = self.last_remote_key.as_ref() != Some(&key);
+        let due_refresh = sync.sync_adopted
+            && wall_ms.saturating_sub(self.last_remote_apply_ms) >= REMOTE_SYNC_REFRESH_MS;
+        if !changed && !due_refresh {
+            return;
+        }
+        self.sim.apply_remote_sync(sync, wall_ms);
+        self.last_remote_key = Some(key);
+        self.last_remote_apply_ms = wall_ms;
+    }
+
+    /// Take a dirty wire [`dessplay_core::FactoryDepotManifest`] when ready
+    /// for CRDT flush (gated on `sync_adopted` and `>= 60s` throttle unless
+    /// `force == true` at shutdown).
+    pub fn take_dirty_manifest(
+        &mut self,
+        now: u64,
+        force: bool,
+    ) -> Option<dessplay_core::FactoryDepotManifest> {
+        let wall_ms = self.wall_ms(now);
+        self.sim
+            .take_dirty_manifest(wall_ms, force)
+            .map(|local| manifest_to_wire(&local))
+    }
+
+    /// Take a deflated `<= 32 KiB` [`RawTraceChunk`] when ready for reliable
+    /// upload (`ServerControl::FactoryTraceBatch`).
+    pub fn take_trace_batch(&mut self, now: u64, force: bool) -> Option<RawTraceChunk> {
+        let wall_ms = self.wall_ms(now);
+        self.sim.take_trace_batch(wall_ms, force)
+    }
+
     /// Step the simulation (when active) and paint the workshop + non-destructive
     /// chat depletion onto `buf`.
     pub fn paint(&mut self, buf: &mut Buffer, view: &FactoryView, now: u64) {
+        let wall_ms = self.wall_ms(now);
+        self.sim
+            .set_focus_punch(view.focus_punch.map(|r| (r.x, r.y, r.width, r.height)));
         let active = view.is_active();
         if !active {
             self.last_step_ms = None;
             let _ = self.sim.step(&SimInput {
                 viewport: (view.canvas.width, view.canvas.height),
-                now_ms: now,
+                now_ms: wall_ms,
                 chat_rows: Vec::new(),
                 active: false,
             });
@@ -178,7 +451,7 @@ impl FactoryOverlay {
 
         let out = self.sim.step(&SimInput {
             viewport: (view.canvas.width, view.canvas.height),
-            now_ms: now,
+            now_ms: wall_ms,
             chat_rows,
             active: true,
         });
@@ -411,5 +684,201 @@ mod tests {
             overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
         }
         assert!(overlay.sim().world.tick > 0);
+    }
+
+    #[test]
+    fn slipstream_comms_footer_renders_and_respects_focus_punch() {
+        use std::collections::BTreeSet;
+        let (mut buf, chat, canvas, users) = sample_buffer();
+        // Focus-punch covers the bottom playlist pane (where the footer lives)
+        // to prove punch-through leaves focused pane bytes untouched.
+        let playlist = Rect::new(48, 18, 52, 10);
+        for y in playlist.top()..playlist.bottom() {
+            buf.set_string(
+                playlist.x,
+                y,
+                format!("PLAYLIST_SENTINEL_{y:02}_PROTECTED"),
+                Style::default(),
+            );
+        }
+        let before_playlist: Vec<_> = (playlist.top()..playlist.bottom())
+            .flat_map(|y| (playlist.left()..playlist.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf.cell((x, y)).unwrap().clone())
+            .collect();
+
+        let mut overlay = FactoryOverlay::new(19).unwrap();
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "nero".to_string(),
+            LocalManifest {
+                tech_tier: 1,
+                last_active_sec: 1_000,
+                wanted: vec!["copper_ingot".to_string()],
+                role_claim: Some(LocalRoleClaim {
+                    item_slug: "iron_sheet".to_string(),
+                    has_running_line: true,
+                    bid_bucket: 900,
+                    claimed_since_sec: 900,
+                }),
+                ..LocalManifest::default()
+            },
+        );
+        manifests.insert(
+            "baughn".to_string(),
+            LocalManifest {
+                tech_tier: 1,
+                last_active_sec: 1_000,
+                role_claim: Some(LocalRoleClaim {
+                    item_slug: "iron_sheet".to_string(),
+                    has_running_line: false,
+                    bid_bucket: 300,
+                    claimed_since_sec: 950,
+                }),
+                ..LocalManifest::default()
+            },
+        );
+        let sync = RemoteSyncSnapshot {
+            self_user: "kim".to_string(),
+            sync_adopted: true,
+            shared_now_sec: 1_000,
+            present_peers: BTreeSet::from([
+                "kim".to_string(),
+                "nero".to_string(),
+                "baughn".to_string(),
+            ]),
+            manifests,
+        };
+        overlay.sync_remote(&sync, 1_000_000);
+        assert!(
+            !overlay.sim().slipstream_comms().is_empty(),
+            "role negotiation should derive at least one Slipstream Comms entry"
+        );
+
+        // First paint with playlist focused (punch-through protects playlist).
+        let punched_view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: Some(playlist),
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        overlay.paint(&mut buf, &punched_view, 1_000_250);
+        let after_playlist: Vec<_> = (playlist.top()..playlist.bottom())
+            .flat_map(|y| (playlist.left()..playlist.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf.cell((x, y)).unwrap().clone())
+            .collect();
+        assert_eq!(
+            before_playlist, after_playlist,
+            "Slipstream Comms footer must respect focus_punch"
+        );
+
+        // Now paint with Users focused (bottom footer unpunched) and verify header text.
+        let unpunched_view = FactoryView {
+            focus_punch: Some(users),
+            ..punched_view
+        };
+        overlay.paint(&mut buf, &unpunched_view, 1_000_500);
+        let bottom_rows: String = (canvas.bottom().saturating_sub(3)..canvas.bottom())
+            .map(|y| {
+                (canvas.left()..canvas.right())
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            bottom_rows.contains("[ Slipstream Comms ]"),
+            "expected Slipstream Comms footer header, got:\n{bottom_rows}"
+        );
+        assert!(
+            bottom_rows.contains(".isako:"),
+            "expected `<user>.isako:` speaker prefix in footer, got:\n{bottom_rows}"
+        );
+    }
+
+    #[test]
+    fn wire_manifest_round_trip_is_lossless() {
+        let mut local = LocalManifest {
+            tech_tier: 2,
+            last_active_sec: 12_345,
+            wanted: vec!["iron_sheet".to_string()],
+            role_claim: Some(LocalRoleClaim {
+                item_slug: "copper_wire".to_string(),
+                has_running_line: true,
+                bid_bucket: 325,
+                claimed_since_sec: 12_000,
+            }),
+            ..LocalManifest::default()
+        };
+        local.vault.insert(
+            "iron_ingot".to_string(),
+            LocalDepotCounter {
+                exported: 40,
+                imported: 12,
+            },
+        );
+        local
+            .shipped_to
+            .insert(("nero".to_string(), "copper_wire".to_string()), 32);
+        local
+            .received_from
+            .insert(("baughn".to_string(), "iron_sheet".to_string()), 16);
+        local.relay_contrib.insert("brass_casing".to_string(), 8);
+
+        let wire = manifest_to_wire(&local);
+        let back = manifest_from_wire(&wire);
+        assert_eq!(back, local);
+    }
+
+    #[test]
+    fn trace_chunks_carry_unix_epoch_wall_ms_despite_monotonic_uptime_clock() {
+        let (mut buf, chat, canvas, _) = sample_buffer();
+        let mut overlay = FactoryOverlay::new(23).unwrap();
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        // Simulate `shell.rs::now_millis()` starting near 0 (or mid-session uptime).
+        let monotonic_start: u64 = 3_600_000;
+        for step in 0..8u64 {
+            overlay.paint(&mut buf, &view, monotonic_start + step * SIM_TICK_MS);
+        }
+        let chunk = overlay
+            .take_trace_batch(monotonic_start + 8 * SIM_TICK_MS, true)
+            .expect("forced flush should emit a trace chunk");
+        // Unix epoch ms for 2023-11-14+ (`1_700_000_000_000`), far above process uptime.
+        const MIN_UNIX_MS: u64 = 1_700_000_000_000;
+        assert!(
+            chunk.first_wall_ms >= MIN_UNIX_MS,
+            "first_wall_ms must be Unix epoch ms, got {}",
+            chunk.first_wall_ms
+        );
+        assert!(
+            chunk.last_wall_ms >= chunk.first_wall_ms,
+            "last_wall_ms ({}) must be >= first_wall_ms ({})",
+            chunk.last_wall_ms,
+            chunk.first_wall_ms
+        );
+        // Must not jump an hour into the future by blindly adding `monotonic_start`!
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            chunk.first_wall_ms <= now_unix_ms + 60_000,
+            "first_wall_ms ({}) should be anchored near current wall clock ({now_unix_ms}), not offset by prior process uptime",
+            chunk.first_wall_ms
+        );
     }
 }

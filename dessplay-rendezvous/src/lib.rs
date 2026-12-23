@@ -14,6 +14,7 @@ pub mod auth_limit;
 mod outbox;
 pub mod server;
 pub mod storage;
+pub mod trace;
 
 /// Load `./.env` (KEY=VALUE lines, optionally `export `-prefixed; `#`
 /// comments) into the environment, without overriding variables that

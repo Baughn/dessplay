@@ -566,16 +566,26 @@
             "Shaft stalled. Adding torque.",
         ]),
         (event: RoleClash, lines: [
-            "Duplicate tooling is sloppy. I have the SU.",
-            "My furnace is already hot. Bus is mine.",
+            "Claiming [{item}]. Step off the mixer, @{peer}.",
+            "Duplicate [{item}] tooling is sloppy. I have the SU.",
+            "Your feedstock's dry, @{peer}. [{item}] bus is mine.",
         ]),
         (event: RoleYield, lines: [
-            "Tch. Choke on the slag then. Pivoting lines.",
-            "Fine. Anyone can stamp those. Re-encoding.",
+            "Tch. Choke on the slag then. Pivoting to [{alt}].",
+            "Fine. Anyone can stamp [{item}]. Encoding [{alt}].",
+            "Drop below spec and I take [{item}] back. Moving to [{alt}].",
+        ]),
+        (event: SlackerOverride, lines: [
+            "@{peer}'s [{item}] line flatlined. Assuming control.",
+            "Zero packets from @{peer}. Re-encoding [{item}] locally.",
+        ]),
+        (event: DemandNag, lines: [
+            "@{peer}, where is the [{item}] pod? Deployers aren't decor.",
+            "Starved on [{item}]. Anytime tonight, @{peer}.",
         ]),
         (event: PodDocked, lines: [
-            "Packet verified. ...Adequate tolerances.",
-            "Slipstream pod docked. Feeding the press.",
+            "Packet from @{peer} verified ({item}). ...Adequate tolerances.",
+            "Docked [{item}] pod from @{peer}. Feeding the press.",
         ]),
         (event: SanctumNominal, lines: [
             "Nominal.",

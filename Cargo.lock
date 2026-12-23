@@ -919,6 +919,7 @@ dependencies = [
  "csv",
  "dessplay-core",
  "dirs",
+ "flate2",
  "image",
  "insta",
  "librqbit",

@@ -17,6 +17,11 @@ Add new days at the top. Add new entries at the bottom of existing days.
   data-driven assembly line with her two starter Mojos across the right-hand
   panes, punching through cleanly whenever you tab into a pane. Osaka remains
   the default (`Osaka (classic)`).
+- Added: Friends' workshops now coordinate over the synced Slipstream depot,
+  negotiating export specialties, shipping surplus pods between present peers,
+  and showing derived workshop banter in a compact `[ Slipstream Comms ]`
+  footer; `dessplay --fetch-trace <user>` downloads privacy-safe workshop
+  replay traces from the rendezvous server without interrupting live sessions.
 
 ## 2026-12-22
 

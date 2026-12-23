@@ -1172,7 +1172,28 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
     // Before every return below, the rejection's and Resync's
     // `exec_self` included (her record and the pane sizes live in the
     // settings DB, which a resync keeps).
-    save_ui_exit(ui_thread.join(), &session.storage);
+    let ui_exit = save_ui_exit(ui_thread.join(), &session.storage);
+    if let Some(exit) = ui_exit {
+        if let Some(manifest) = exit.factory_manifest {
+            let _ = session.handle.sync.try_send(SyncCommand::Mutate(Box::new(
+                crate::actors::sync::Mutation::SetFactoryDepot { manifest },
+            )));
+        }
+        if let Some(chunk) = exit.factory_trace {
+            let _ = session
+                .handle
+                .network
+                .try_send(NetworkCommand::SendReliable(Box::new(
+                    dessplay_core::net::ServerControl::FactoryTraceBatch {
+                        session_id: chunk.session_id,
+                        seq: chunk.seq,
+                        first_wall_ms: chunk.first_wall_ms,
+                        last_wall_ms: chunk.last_wall_ms,
+                        payload: chunk.payload,
+                    },
+                )));
+        }
+    }
     if let SessionEnd::Rejected(message) = &end {
         return Err(message.clone());
     }
@@ -1232,32 +1253,36 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
 /// end (the setup loop's settings and media-roots saves, the username
 /// check, `prepare`, opening and loading the sync database, loading the
 /// media roots, opening the file storage).
-fn save_ui_exit(joined: std::thread::Result<crate::ui::shell::UiExit>, storage: &Storage) {
+fn save_ui_exit(
+    joined: std::thread::Result<crate::ui::shell::UiExit>,
+    storage: &Storage,
+) -> Option<crate::ui::shell::UiExit> {
     let exit = match joined {
         Ok(exit) => exit,
         Err(_) => {
             tracing::warn!("the UI thread panicked; its last unsaved changes are lost");
-            return;
+            return None;
         }
     };
-    if let Some(ledger) = exit.houseguest {
+    if let Some(ledger) = &exit.houseguest {
         match ledger.save(storage) {
             Ok(()) => tracing::debug!("houseguest saved at exit"),
             Err(error) => tracing::error!(%error, "saving the houseguest at exit"),
         }
     }
-    if let Some(blob) = exit.factory {
-        match storage.set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, Some(&blob)) {
+    if let Some(blob) = &exit.factory {
+        match storage.set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, Some(blob)) {
             Ok(()) => tracing::debug!("houseguest v2 saved at exit"),
             Err(error) => tracing::error!(%error, "saving houseguest v2 at exit"),
         }
     }
-    if let Some(layout) = exit.layout {
+    if let Some(layout) = &exit.layout {
         match layout.save(storage) {
             Ok(()) => tracing::debug!("layout sizes saved at exit"),
             Err(error) => tracing::error!(%error, "saving layout sizes at exit"),
         }
     }
+    Some(exit)
 }
 
 /// Replace this process with a fresh copy of itself, same arguments.
@@ -1883,6 +1908,31 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                             ) {
                                 tracing::error!(%error, "saving houseguest v2 state");
                             }
+                        }
+                        Some(UserAction::SyncFactoryDepot(manifest)) => {
+                            // Deliberately do NOT call `self.refresh_ui().await` here:
+                            // `SyncActor::changed()` coalesces into `ui_dirty`, avoiding
+                            // redundant 12.5 MiB `GetView` refreshes.
+                            let _ = self
+                                .handle
+                                .sync
+                                .send(SyncCommand::Mutate(Box::new(
+                                    crate::actors::sync::Mutation::SetFactoryDepot { manifest },
+                                )))
+                                .await;
+                        }
+                        Some(UserAction::SendFactoryTrace(chunk)) => {
+                            // Non-CRDT, best-effort diagnostic upload on the reliable
+                            // control stream; silently dropped when disconnected/full.
+                            let _ = self.handle.network.try_send(NetworkCommand::SendReliable(
+                                Box::new(dessplay_core::net::ServerControl::FactoryTraceBatch {
+                                    session_id: chunk.session_id,
+                                    seq: chunk.seq,
+                                    first_wall_ms: chunk.first_wall_ms,
+                                    last_wall_ms: chunk.last_wall_ms,
+                                    payload: chunk.payload,
+                                }),
+                            ));
                         }
                         Some(UserAction::SaveSettings(saved, roots)) => {
                             if let Err(error) = crate::update_track::LauncherTrack::save_change(
@@ -2700,6 +2750,7 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                 company,
                 suggestion: self.suggestion.clone(),
             },
+            sync_adopted: *self.handle.state_adopted.borrow(),
         })
     }
 }
@@ -2791,6 +2842,142 @@ pub fn run_reset_sync(args: &HeadlessArgs) -> Result<(), String> {
          the next connect re-adopts the server's state",
         path.display()
     );
+    Ok(())
+}
+
+/// `dessplay --fetch-trace <user> [--since <ms>] [--out <path>]`: headless
+/// pre-session fetch of a user's Houseguest v2 diagnostic trace ring from the
+/// rendezvous server. Uses one control QUIC connection, never registers as a
+/// peer or touches live sessions/CRDT state, and writes a `postcard`-encoded
+/// [`crate::ui::factory_view::TraceFile`] to `--out` or `stdout`.
+pub async fn run_fetch_trace(
+    mut args: HeadlessArgs,
+    target: String,
+    since_wall_ms: Option<u64>,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    use dessplay_core::net::{
+        Connector, PROTOCOL_VERSION, ServerControl, Transport, TransportEvent, WireMessage,
+    };
+    use dessplay_core::wire;
+
+    if args.username.is_none() {
+        // `FetchFactoryTrace` does not authenticate a caller username (only the
+        // room password + protocol version), so supply a fallback if no local
+        // username is configured yet.
+        args.username = Some(target.clone());
+    }
+    let setup = prepare(&args).await?;
+    tracing::info!(
+        server = %setup.server_addr_str,
+        target = %target,
+        since_wall_ms = ?since_wall_ms,
+        "fetching factory trace"
+    );
+    let conn = setup
+        .connector
+        .connect()
+        .await
+        .map_err(|e| format!("connecting to {}: {e}", setup.server_addr_str))?;
+
+    let req = WireMessage::Control(ServerControl::FetchFactoryTrace {
+        password: setup.password,
+        protocol_version: PROTOCOL_VERSION,
+        target: UserId::new(&target),
+        since_wall_ms,
+    });
+    let frame = wire::encode(&req).map_err(|e| format!("encoding FetchFactoryTrace: {e}"))?;
+    conn.send_control(&frame)
+        .await
+        .map_err(|e| format!("sending FetchFactoryTrace: {e}"))?;
+
+    let mut chunks = Vec::new();
+    let total_chunks: u32 = loop {
+        match conn.recv().await {
+            Ok(TransportEvent::Control(bytes)) => {
+                let WireMessage::Control(msg) = wire::decode(&bytes)
+                    .map_err(|e| format!("decoding server trace response: {e}"))?;
+                match msg {
+                    ServerControl::FactoryTraceDumpChunk {
+                        session_id,
+                        seq,
+                        first_wall_ms,
+                        last_wall_ms,
+                        payload,
+                    } => {
+                        chunks.push(crate::factory::trace::RawTraceChunk {
+                            session_id,
+                            seq,
+                            first_wall_ms,
+                            last_wall_ms,
+                            payload,
+                        });
+                    }
+                    ServerControl::FactoryTraceDumpEnd { total_chunks, .. } => break total_chunks,
+                    ServerControl::AuthFailed => {
+                        conn.close("auth failed").await;
+                        return Err("server rejected trace fetch: authentication failed".into());
+                    }
+                    ServerControl::ProtocolMismatch { server_version } => {
+                        conn.close("protocol mismatch").await;
+                        return Err(format!(
+                            "protocol version mismatch: server={server_version}, client={PROTOCOL_VERSION}"
+                        ));
+                    }
+                    other => {
+                        tracing::debug!(
+                            ?other,
+                            "ignoring unexpected control message during trace fetch"
+                        );
+                    }
+                }
+            }
+            Ok(TransportEvent::Closed { reason }) => {
+                return Err(format!(
+                    "server closed connection before trace dump completed: {reason}"
+                ));
+            }
+            Ok(TransportEvent::Datagram(_) | TransportEvent::IncomingStream(_)) => {}
+            Err(e) => return Err(format!("receiving trace dump from server: {e}")),
+        }
+    };
+    conn.close("trace fetched").await;
+
+    let file = crate::ui::factory_view::TraceFile {
+        target: target.clone(),
+        chunks,
+    };
+    let bytes = postcard::to_allocvec(&file).map_err(|e| format!("encoding TraceFile: {e}"))?;
+    match out {
+        Some(path) => {
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            tracing::info!(
+                target = %target,
+                chunks = total_chunks,
+                bytes = bytes.len(),
+                path = %path.display(),
+                "factory trace saved"
+            );
+        }
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&bytes)
+                .map_err(|e| format!("writing trace to stdout: {e}"))?;
+            stdout
+                .flush()
+                .map_err(|e| format!("flushing trace stdout: {e}"))?;
+            tracing::info!(
+                target = %target,
+                chunks = total_chunks,
+                bytes = bytes.len(),
+                "factory trace written to stdout"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3551,6 +3738,8 @@ mod tests {
             Ok(UiExit {
                 houseguest: Some(Ledger::new(5)),
                 factory: Some("blob".into()),
+                factory_manifest: None,
+                factory_trace: None,
                 layout: Some(layout.clone()),
                 houseguest_date: None,
             }),

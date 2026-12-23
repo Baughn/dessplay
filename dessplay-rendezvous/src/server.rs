@@ -219,6 +219,9 @@ struct Shared<T> {
     clock: Clock,
     /// Failed-password budgets per source address.
     auth_limiter: Mutex<AuthLimiter>,
+    /// Bounded in-memory Houseguest v2 trace ring buffer (strictly off CRDT
+    /// state and off SQLite; survives client disconnects until server restart).
+    trace_store: Mutex<crate::trace::FactoryTraceStore>,
 }
 
 impl<T: Transport> Shared<T> {
@@ -803,6 +806,7 @@ where
         storage: Mutex::new(storage),
         clock: Arc::clone(&clock),
         auth_limiter: Mutex::new(AuthLimiter::new(config.auth_limit)),
+        trace_store: Mutex::new(crate::trace::FactoryTraceStore::new()),
     });
     let mut next_conn_id: u64 = 0;
 
@@ -1129,7 +1133,7 @@ async fn serve_connection<T: Transport>(
     shared: Arc<Shared<T>>,
 ) {
     let clock = Arc::clone(&shared.clock);
-    // ---- Await Auth (bounded).
+    // ---- Await Auth or pre-session FetchFactoryTrace (bounded).
     enum AuthOutcome {
         Auth {
             username: UserId,
@@ -1137,6 +1141,12 @@ async fn serve_connection<T: Transport>(
             role: Role,
             epoch: Epoch,
             protocol_version: u32,
+        },
+        FetchFactoryTrace {
+            password: String,
+            protocol_version: u32,
+            target: UserId,
+            since_wall_ms: Option<u64>,
         },
         /// A control frame that does not decode as `Auth` — the
         /// signature of a pre-versioning client, whose `Auth` is a
@@ -1165,6 +1175,19 @@ async fn serve_connection<T: Transport>(
                                 protocol_version,
                             };
                         }
+                        Ok(WireMessage::Control(ServerControl::FetchFactoryTrace {
+                            password,
+                            protocol_version,
+                            target,
+                            since_wall_ms,
+                        })) => {
+                            return AuthOutcome::FetchFactoryTrace {
+                                password,
+                                protocol_version,
+                                target,
+                                since_wall_ms,
+                            };
+                        }
                         Ok(_) => return AuthOutcome::Dead, // protocol violation
                         Err(_) => return AuthOutcome::Undecodable,
                     }
@@ -1191,6 +1214,25 @@ async fn serve_connection<T: Transport>(
                 &*conn,
                 &ServerControl::AuthFailed,
                 "protocol version too old",
+            )
+            .await;
+            return;
+        }
+        Ok(AuthOutcome::FetchFactoryTrace {
+            password,
+            protocol_version,
+            target,
+            since_wall_ms,
+        }) => {
+            serve_fetch_factory_trace(
+                &*conn,
+                remote,
+                &config,
+                &shared,
+                password,
+                protocol_version,
+                target,
+                since_wall_ms,
             )
             .await;
             return;
@@ -1755,6 +1797,8 @@ async fn serve_authed<T: Transport>(
     // rather than re-answered (a second snapshot could wipe ops the
     // now-Synced client generated after the first).
     let mut initial_sync_sent = false;
+    // Per-connection rate limit for Houseguest v2 trace batches (1/15s, burst 4).
+    let mut trace_limiter = crate::trace::ConnectionRateLimiter::new();
     loop {
         let event = match conn.recv().await {
             Ok(event) => event,
@@ -2030,11 +2074,124 @@ async fn serve_authed<T: Transport>(
                 shared.reconcile_grace_windows().await;
                 shared.pin_rejoin_anchor().await;
             }
+            ServerControl::FactoryTraceBatch {
+                session_id,
+                seq,
+                first_wall_ms,
+                last_wall_ms,
+                payload,
+            } => {
+                // Reliable control stream only, rate-limited per connection,
+                // bounded in RAM, never broadcast and never touches CRDT/SQLite.
+                if via_datagram {
+                    tracing::debug!(user = %username.0, "dropping datagram FactoryTraceBatch");
+                    continue;
+                }
+                if !trace_limiter.allow(clock()) {
+                    tracing::debug!(user = %username.0, seq, "rate-limiting FactoryTraceBatch");
+                    continue;
+                }
+                let accepted = lock(&shared.trace_store).push(
+                    username,
+                    crate::trace::TraceChunk {
+                        session_id,
+                        seq,
+                        first_wall_ms,
+                        last_wall_ms,
+                        payload,
+                    },
+                );
+                if !accepted {
+                    tracing::debug!(user = %username.0, seq, "dropping oversized FactoryTraceBatch");
+                }
+            }
             other => {
                 tracing::debug!("ignoring unexpected client message: {other:?}");
             }
         }
     }
+}
+
+/// Pre-session one-shot handler for [`ServerControl::FetchFactoryTrace`]:
+/// verifies protocol version + room password (without ever touching
+/// `registry.peers`, superseding any live user, broadcasting `PeerList`, or
+/// sending a CRDT snapshot), streams matching trace chunks, and closes cleanly.
+#[allow(clippy::too_many_arguments)]
+async fn serve_fetch_factory_trace<T: Transport>(
+    conn: &T,
+    remote: SocketAddr,
+    config: &ServerConfig,
+    shared: &Shared<T>,
+    password: String,
+    protocol_version: u32,
+    target: UserId,
+    since_wall_ms: Option<u64>,
+) {
+    if protocol_version != PROTOCOL_VERSION {
+        tracing::warn!(
+            %remote,
+            client_version = protocol_version,
+            server_version = PROTOCOL_VERSION,
+            "fetch-trace refused: protocol version mismatch"
+        );
+        reject_and_close(
+            conn,
+            &ServerControl::ProtocolMismatch {
+                server_version: PROTOCOL_VERSION,
+            },
+            "protocol version mismatch",
+        )
+        .await;
+        return;
+    }
+    let verdict =
+        lock(&shared.auth_limiter).judge(remote.ip(), tokio::time::Instant::now(), || {
+            password == config.password
+        });
+    match verdict {
+        Verdict::Accept => {}
+        Verdict::Reject => {
+            tracing::warn!(%remote, "fetch-trace auth failed: bad password");
+            reject_and_close(conn, &ServerControl::AuthFailed, "bad password").await;
+            return;
+        }
+        Verdict::Throttled => {
+            tracing::warn!(%remote, "fetch-trace refused: too many failed attempts");
+            reject_and_close(conn, &ServerControl::AuthFailed, "too many failed attempts").await;
+            return;
+        }
+    }
+    conn.admit();
+    let chunks = lock(&shared.trace_store).query(&target, since_wall_ms.unwrap_or(0));
+    let total_chunks = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+    tracing::info!(
+        %remote,
+        target = %target.0,
+        chunks = total_chunks,
+        "serving pre-session factory trace dump"
+    );
+    for chunk in chunks {
+        send_control(
+            conn,
+            &ServerControl::FactoryTraceDumpChunk {
+                session_id: chunk.session_id,
+                seq: chunk.seq,
+                first_wall_ms: chunk.first_wall_ms,
+                last_wall_ms: chunk.last_wall_ms,
+                payload: chunk.payload,
+            },
+        )
+        .await;
+    }
+    reject_and_close(
+        conn,
+        &ServerControl::FactoryTraceDumpEnd {
+            target,
+            total_chunks,
+        },
+        "trace dump complete",
+    )
+    .await;
 }
 
 /// The EOF -> next-file transition (docs/design.md, Playback Rules).

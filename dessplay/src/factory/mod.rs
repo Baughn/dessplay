@@ -8,8 +8,10 @@
 pub mod brain;
 pub mod catalog;
 pub mod chat_mine;
+pub mod depot;
 pub mod layout;
 pub mod persist;
+pub mod trace;
 pub mod world;
 
 #[cfg(test)]
@@ -21,12 +23,18 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 use crate::factory::brain::{Brain, DirectorMode, WorkerKind};
-use crate::factory::catalog::{Catalog, CatalogError, ItemId, LivingSlot, MojoTier, PropId};
+use crate::factory::catalog::{
+    Catalog, CatalogError, ItemId, LivingSlot, MachineBehavior, MojoTier, PropId,
+};
 use crate::factory::chat_mine::{ChatQuarry, ChatScanRow};
+use crate::factory::depot::{
+    CommsEntry, FactoryDepotManifest, RemoteSyncSnapshot, SlipstreamState,
+};
 use crate::factory::layout::handle_resize;
 use crate::factory::persist::{
     FACTORY_SAVE_VERSION, FactorySaveEnvelope, LocalDepotBridge, PersistError,
 };
+use crate::factory::trace::{RawTraceChunk, TraceRecorder};
 use crate::factory::world::{FxEvent, GhostOp, KineticNetworkInfo, Pos, Rect, World, ZoneRects};
 
 /// Fixed simulation tick duration in milliseconds (`4 Hz = 250 ms`).
@@ -119,9 +127,13 @@ pub struct FactorySim {
     pub quarry: ChatQuarry,
     /// Phase 1 local off-screen Vault (swappable for Phase 2 CRDT bridge).
     pub depot: LocalDepotBridge,
-    /// Seeded deterministic RNG.
-    rng: SmallRng,
-    /// Seed value kept for deterministic persistence.
+    /// Phase 2 4-friend Slipstream logistics, role negotiation & derived comms state.
+    pub slipstream: SlipstreamState,
+    /// Phase 2 deterministic input-only telemetry trace recorder.
+    pub trace: TraceRecorder,
+    /// Latest focused-pane punch-through rect (recorded into trace metadata).
+    focus_punch: Option<(u16, u16, u16, u16)>,
+    /// Base seed value for per-tick deterministic RNG derivation (exact replay!).
     rng_seed: u64,
     /// Last injected `now_ms` seen (for fixed-timestep 4 Hz accumulator).
     last_now_ms: Option<u64>,
@@ -146,11 +158,42 @@ impl FactorySim {
             brain,
             quarry: ChatQuarry::default(),
             depot: LocalDepotBridge::default(),
-            rng: SmallRng::seed_from_u64(seed),
+            slipstream: SlipstreamState::default(),
+            trace: TraceRecorder::new(seed ^ 0x5452_4143_4531),
+            focus_punch: None,
             rng_seed: seed,
             last_now_ms: None,
             accum_ms: 0,
         }
+    }
+
+    /// Construct a `FactorySim` from a decoded [`crate::factory::trace::TraceKeyframe`].
+    pub(crate) fn from_replayed_parts(
+        catalog: Catalog,
+        world: World,
+        brain: Brain,
+        quarry: ChatQuarry,
+        depot: LocalDepotBridge,
+        rng_seed: u64,
+    ) -> Self {
+        Self {
+            catalog,
+            world,
+            brain,
+            quarry,
+            depot,
+            slipstream: SlipstreamState::default(),
+            trace: TraceRecorder::new(rng_seed ^ 0x5452_4143_4531),
+            focus_punch: None,
+            rng_seed,
+            last_now_ms: None,
+            accum_ms: 0,
+        }
+    }
+
+    /// Record the current UI focus punch-through rectangle `(x, y, w, h)` for trace replay.
+    pub fn set_focus_punch(&mut self, punch: Option<(u16, u16, u16, u16)>) {
+        self.focus_punch = punch;
     }
 
     /// Advance the simulation according to `input.now_ms` (fixed `250 ms` ticks,
@@ -167,6 +210,17 @@ impl FactorySim {
         if input.active && !input.chat_rows.is_empty() {
             self.quarry.sync_rows(&input.chat_rows);
         }
+
+        // Record pre-step external inputs (ore summary, viewport/focus) before stepping.
+        self.trace.observe_pre_step(
+            &self.catalog,
+            self.world.tick,
+            input.now_ms,
+            input.viewport,
+            self.focus_punch,
+            input.active,
+            &input.chat_rows,
+        );
 
         let mut stepped = false;
         if input.active {
@@ -186,6 +240,22 @@ impl FactorySim {
             self.last_now_ms = Some(input.now_ms);
         }
 
+        // Record post-step keyframe (at exact post-step `world.tick` & `now_ms`) + DecisionMark.
+        self.trace.observe_post_step(
+            &self.catalog,
+            &self.world,
+            &self.brain,
+            &self.quarry,
+            &self.depot,
+            self.rng_seed,
+            input.now_ms,
+            input.viewport,
+            self.focus_punch,
+            input.active,
+        );
+
+        self.slipstream
+            .sync_from_local_depot(&self.depot, self.world.room_tier);
         self.snapshot_output(stepped)
     }
 
@@ -193,14 +263,128 @@ impl FactorySim {
     pub fn step_one_tick(&mut self, chat_rows: &[ChatScanRow]) {
         self.world.tick_timers();
         self.world.step_machines_and_belts(&self.catalog);
+        // Per-tick seed derivation guarantees 100% bit-exact RNG replay from ANY keyframe!
+        let tick_seed = self
+            .rng_seed
+            .wrapping_add(self.world.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut tick_rng = SmallRng::seed_from_u64(tick_seed);
         self.brain.step(
             &self.catalog,
             &mut self.world,
             &mut self.quarry,
             chat_rows,
             &mut self.depot,
-            &mut self.rng,
+            &mut tick_rng,
         );
+    }
+
+    /// Apply a remote CRDT + presence sync snapshot: merges monotonic counters,
+    /// atomically claims incoming peer pods, ships surplus pods, and runs
+    /// deterministic 4-friend export-role negotiation + derived `[ Slipstream Comms ]`.
+    pub fn apply_remote_sync(&mut self, sync: &RemoteSyncSnapshot, wall_ms: u64) {
+        self.trace
+            .record_remote_sync(self.world.tick, wall_ms, sync.clone());
+
+        // Derive wanted slugs (up to 3) from active macro_project remaining items.
+        let wanted: Vec<String> = self
+            .world
+            .macro_project
+            .as_ref()
+            .map(|e| {
+                e.required
+                    .keys()
+                    .filter(|&&id| e.remaining(id) > 0 && self.catalog.item(id).tradeable)
+                    .take(3)
+                    .map(|&id| self.catalog.item(id).slug.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Candidate exportable specialties (tier 1..=4 tradeable intermediates).
+        let candidates: Vec<String> = self
+            .catalog
+            .items
+            .iter()
+            .filter(|it| it.tradeable && it.tier >= 1)
+            .map(|it| it.slug.clone())
+            .collect();
+
+        // Currently running produced slugs on placed processors.
+        let mut running = std::collections::BTreeSet::new();
+        for m in self.world.machines.values() {
+            if !m.disabled
+                && let Some(rid) = m.recipe
+            {
+                for &(oid, _) in &self.catalog.recipe(rid).outputs {
+                    running.insert(self.catalog.item(oid).slug.clone());
+                }
+            }
+        }
+
+        // Quantized capability bid bucket (tier + active processors + canvas size).
+        let proc_count = self
+            .world
+            .machines
+            .values()
+            .filter(|m| {
+                matches!(
+                    self.catalog.machine(m.kind).behavior,
+                    MachineBehavior::Processor { .. }
+                )
+            })
+            .count() as u16;
+        let area_bucket =
+            ((u32::from(self.world.width) * u32::from(self.world.height)) / 200).min(50) as u16;
+        let bid_bucket = u16::from(self.world.room_tier)
+            .saturating_mul(100)
+            .saturating_add(proc_count.saturating_mul(25))
+            .saturating_add(area_bucket);
+
+        let bonus_credits = self.slipstream.apply_remote_sync(
+            &self.catalog,
+            &mut self.world,
+            &mut self.depot,
+            sync,
+            wanted,
+            &candidates,
+            &running,
+            bid_bucket,
+            wall_ms,
+        );
+        if bonus_credits > 0
+            && let Some(isako) = self.brain.workers.first_mut()
+        {
+            isako.add_item(self.catalog.credit_item, bonus_credits);
+            *self
+                .world
+                .ledger
+                .recipe_out
+                .entry(self.catalog.credit_item)
+                .or_insert(0) += u64::from(bonus_credits);
+        }
+    }
+
+    /// Take a dirty [`FactoryDepotManifest`] ready for CRDT flush (gated on
+    /// `sync_adopted` and `>= 60s` throttle unless `force == true` on exit).
+    pub fn take_dirty_manifest(
+        &mut self,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<FactoryDepotManifest> {
+        self.slipstream
+            .sync_from_local_depot(&self.depot, self.world.room_tier);
+        self.slipstream.take_dirty_manifest(now_ms, force)
+    }
+
+    /// Read recent derived `[ Slipstream Comms ]` banter entries (0 wire strings).
+    pub fn slipstream_comms(&self) -> &[CommsEntry] {
+        &self.slipstream.comms
+    }
+
+    /// Take a deflated `<= 32 KiB` [`RawTraceChunk`] when ready for
+    /// `ServerControl::FactoryTraceBatch`.
+    pub fn take_trace_batch(&mut self, now_ms: u64, force: bool) -> Option<RawTraceChunk> {
+        self.trace.take_batch(now_ms, force)
     }
 
     /// Verify exact per-tick mass conservation across `World` + `WorkerPool` + `ProjectEscrow`.
@@ -236,7 +420,9 @@ impl FactorySim {
             brain,
             quarry: env.quarry,
             depot: env.depot,
-            rng: SmallRng::seed_from_u64(env.rng_state),
+            slipstream: SlipstreamState::default(),
+            trace: TraceRecorder::new(env.rng_state ^ 0x5452_4143_4531),
+            focus_punch: None,
             rng_seed: env.rng_state,
             last_now_ms: None,
             accum_ms: 0,

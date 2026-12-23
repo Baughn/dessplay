@@ -551,6 +551,96 @@ fn tagged_snapshot_round_trips() {
 }
 
 #[test]
+fn factory_depot_converges_hashes_and_survives_compaction() {
+    use dessplay_core::compact;
+    use dessplay_core::{DepotCounter, FactoryDepotManifest, RoleClaim};
+    use std::collections::BTreeMap;
+
+    let baughn = UserId::new("baughn");
+    let kim = UserId::new("kim");
+    let baughn_manifest = FactoryDepotManifest {
+        tech_tier: 2,
+        last_active_sec: 12_345,
+        vault: BTreeMap::from([(
+            "iron_sheet".to_owned(),
+            DepotCounter {
+                exported: 120,
+                imported: 32,
+            },
+        )]),
+        wanted: vec!["zinc_ore".to_owned()],
+        shipped_to: BTreeMap::from([((kim.clone(), "iron_sheet".to_owned()), 16)]),
+        received_from: BTreeMap::new(),
+        relay_contrib: BTreeMap::from([("cogwheel".to_owned(), 64)]),
+        role_claim: Some(RoleClaim {
+            item_slug: "iron_sheet".to_owned(),
+            has_running_line: true,
+            bid_bucket: 90,
+            claimed_since_sec: 12_000,
+        }),
+    };
+    let kim_manifest = FactoryDepotManifest {
+        tech_tier: 3,
+        last_active_sec: 12_350,
+        vault: BTreeMap::from([(
+            "zinc_ore".to_owned(),
+            DepotCounter {
+                exported: 80,
+                imported: 16,
+            },
+        )]),
+        wanted: vec!["iron_sheet".to_owned()],
+        shipped_to: BTreeMap::new(),
+        received_from: BTreeMap::from([((baughn.clone(), "iron_sheet".to_owned()), 16)]),
+        relay_contrib: BTreeMap::new(),
+        role_claim: Some(RoleClaim {
+            item_slug: "zinc_ore".to_owned(),
+            has_running_line: true,
+            bid_bucket: 110,
+            claimed_since_sec: 12_100,
+        }),
+    };
+
+    let mut r1 = CrdtState::new();
+    let mut r2 = CrdtState::new();
+    let hash_empty = r1.view_hash();
+
+    let op1 = r1.set_factory_depot(A, ts(100), baughn.clone(), baughn_manifest.clone());
+    let op2 = r2.set_factory_depot(A2, ts(101), kim.clone(), kim_manifest.clone());
+    assert_ne!(
+        r1.view_hash(),
+        hash_empty,
+        "factory_depot must contribute to view_hash"
+    );
+
+    r1.apply(op2);
+    r2.apply(op1);
+    assert_eq!(
+        r1.view(),
+        r2.view(),
+        "concurrent per-user depot ops converge"
+    );
+    assert_eq!(r1.view_hash(), r2.view_hash());
+
+    // Compaction under ActorId::SERVER preserves factory_depot verbatim.
+    let mut next_ts = 200u64;
+    let compacted = compact::rebuild(&r1.view(), ActorId::SERVER, 100, || {
+        let t = next_ts;
+        next_ts += 1;
+        SharedTimestamp(t)
+    });
+    assert_eq!(compacted.view().factory_depot, r1.view().factory_depot);
+    assert_eq!(compacted.view().factory_depot[&baughn], baughn_manifest);
+    assert_eq!(compacted.view().factory_depot[&kim], kim_manifest);
+
+    // Snapshot round-trip preserves factory_depot cleanly.
+    let blob = compacted.encode_snapshot().unwrap();
+    let (decoded, migrated) = CrdtState::decode_snapshot_flagged(&blob).unwrap();
+    assert!(!migrated);
+    assert_eq!(decoded.view().factory_depot, r1.view().factory_depot);
+}
+
+#[test]
 fn untagged_legacy_blob_decodes_flagged() {
     // The fallback plumbing, via the test-support fixture encoder. Note
     // this encoder freezes only the v6 *top-level field list* — nested

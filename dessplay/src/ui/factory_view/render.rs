@@ -7,6 +7,7 @@ use tuirealm::ratatui::style::{Color, Modifier};
 
 use crate::factory::brain::WorkerKind;
 use crate::factory::catalog::{Dir, LivingSlot, MachineBehavior};
+use crate::factory::depot::CommsEntry;
 use crate::factory::world::{FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole};
 use crate::factory::{FactorySim, SimOutput};
 use crate::ui::cells::{Ink, put, untouchable};
@@ -238,9 +239,12 @@ pub(crate) fn paint_workshop(
     // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks).
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
-    // 9. Compact top header + optional bottom micro-bark bar.
+    // 9. Compact top header + `[ Slipstream Comms ]` footer (or micro-bark bar).
     paint_header(buf, out, canvas, focus_punch, &pal);
-    if let Some(bark) = &out.telemetry.latest_bark {
+    let comms = sim.slipstream_comms();
+    if !comms.is_empty() && canvas.height >= 10 {
+        paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
+    } else if let Some(bark) = &out.telemetry.latest_bark {
         paint_bark(buf, bark, canvas, focus_punch, &pal);
     }
 }
@@ -1128,4 +1132,101 @@ fn paint_bark(
         Modifier::empty(),
         focus_punch,
     );
+}
+
+fn paint_slipstream_comms(
+    buf: &mut Buffer,
+    comms: &[CommsEntry],
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    let max_body = if canvas.height >= 28 { 2 } else { 1 };
+    let body_lines = comms.len().min(max_body);
+    if body_lines == 0 {
+        return;
+    }
+    let footer_h = (body_lines + 1) as u16;
+    let y_hdr = canvas.bottom().saturating_sub(footer_h);
+
+    // Header separator bar: `─[ Slipstream Comms ]───────`
+    for x in canvas.left()..canvas.right() {
+        paint_cell(
+            buf,
+            x,
+            y_hdr,
+            '─',
+            pal.frame_t1,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+    }
+    paint_str(
+        buf,
+        canvas.left().saturating_add(1),
+        y_hdr,
+        canvas.right(),
+        "[ Slipstream Comms ]",
+        pal.chalk,
+        pal.header_bg,
+        Modifier::BOLD,
+        focus_punch,
+    );
+
+    let start = comms.len().saturating_sub(body_lines);
+    for (idx, entry) in comms[start..].iter().enumerate() {
+        let y = y_hdr.saturating_add(1 + idx as u16);
+        for x in canvas.left()..canvas.right() {
+            paint_cell(
+                buf,
+                x,
+                y,
+                ' ',
+                pal.dim,
+                pal.header_bg,
+                Modifier::empty(),
+                focus_punch,
+            );
+        }
+        let prefix = format!(" {}.isako: ", entry.speaker_user);
+        let prefix_fg = crate::ui::theme::user_style(&entry.speaker_user)
+            .fg
+            .unwrap_or(pal.chalk);
+        paint_str(
+            buf,
+            canvas.left(),
+            y,
+            canvas.right(),
+            &prefix,
+            prefix_fg,
+            pal.header_bg,
+            Modifier::BOLD,
+            focus_punch,
+        );
+        let prefix_len = prefix.chars().count() as u16;
+        let msg_x = canvas.left().saturating_add(prefix_len);
+        if msg_x >= canvas.right() {
+            continue;
+        }
+        let avail = usize::from(canvas.right().saturating_sub(msg_x));
+        let msg = if entry.text.chars().count() > avail && avail >= 2 {
+            let mut clipped: String = entry.text.chars().take(avail - 1).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            entry.text.clone()
+        };
+        paint_str(
+            buf,
+            msg_x,
+            y,
+            canvas.right(),
+            &msg,
+            pal.text,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+    }
 }

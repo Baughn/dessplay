@@ -88,6 +88,11 @@ pub struct UiSnapshot {
     /// playlist (design.md, Connection Health Line). Run-loop state like
     /// `link`, not CRDT state.
     pub health: props::HealthProps,
+    /// True once CRDT state has been loaded from disk or adopted from the
+    /// server this session (`SyncConfig::subscribe_adopted`). Gates
+    /// Houseguest v2's `CrdtState::factory_depot` writes so a fresh device
+    /// never overwrites an existing remote manifest before adoption.
+    pub sync_adopted: bool,
 }
 
 /// Log one outgoing [`UserAction`] at debug. Mutations log their
@@ -140,6 +145,8 @@ fn log_action(action: &UserAction) {
         UserAction::SaveLayoutSettings(..) => tracing::debug!("user action: SaveLayoutSettings"),
         UserAction::SaveHouseguest(..) => tracing::trace!("user action: SaveHouseguest"),
         UserAction::SaveFactory(..) => tracing::trace!("user action: SaveFactory"),
+        UserAction::SyncFactoryDepot(..) => tracing::trace!("user action: SyncFactoryDepot"),
+        UserAction::SendFactoryTrace(..) => tracing::trace!("user action: SendFactoryTrace"),
         UserAction::AniDbSearch { query } => {
             tracing::debug!(%query, "user action: AniDbSearch");
         }
@@ -658,6 +665,38 @@ impl Ui {
             chat_mining_paused,
             chat_skip_rects,
             truecolor: self.color_depth == ColorDepth::TrueColor,
+        }
+    }
+
+    /// Build a [`crate::factory::depot::RemoteSyncSnapshot`] from the latest
+    /// CRDT view + presence snapshot for Houseguest v2's 4-friend Slipstream.
+    pub fn factory_remote_sync(&self) -> crate::factory::depot::RemoteSyncSnapshot {
+        use dessplay_core::net::{Presence, Role};
+        let present_peers: BTreeSet<String> = self
+            .snapshot
+            .peers
+            .iter()
+            .filter(|peer| peer.role == Role::Interactive && peer.presence == Presence::Present)
+            .map(|peer| peer.username.0.clone())
+            .collect();
+        let manifests: BTreeMap<String, crate::factory::depot::FactoryDepotManifest> = self
+            .snapshot
+            .view
+            .factory_depot
+            .iter()
+            .map(|(user, manifest)| {
+                (
+                    user.0.clone(),
+                    super::factory_view::manifest_from_wire(manifest),
+                )
+            })
+            .collect();
+        crate::factory::depot::RemoteSyncSnapshot {
+            self_user: self.me.0.clone(),
+            sync_adopted: self.snapshot.sync_adopted,
+            shared_now_sec: self.snapshot.shared_now / 1_000,
+            present_peers,
+            manifests,
         }
     }
 

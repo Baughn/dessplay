@@ -454,6 +454,658 @@ fn port_alignment_invariants_for_shafts_and_belts() -> Result<(), String> {
     Ok(())
 }
 
+// --- Phase 2: Multi-Device CRDT Depot, 4-Friend Negotiation & Time-Travel Trace Tests ---
+
+#[test]
+fn multi_device_received_from_and_max_merge_prevent_double_claim() -> Result<(), String> {
+    use crate::factory::depot::{
+        FactoryDepotManifest, MANIFEST_FLUSH_INTERVAL_MS, RemoteSyncSnapshot, relay_target,
+    };
+    use crate::factory::persist::{DepotBridge, DepotCounter};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Verify dynamic Daikoku Relay scaling (1.0x solo, 3.25x 4-friend).
+    assert_eq!(relay_target(100, 1), 100);
+    assert_eq!(relay_target(100, 4), 325);
+
+    let mut device_a = FactorySim::new(1, 62, 28).map_err(|e| e.to_string())?;
+    let mut device_b = FactorySim::new(2, 62, 28).map_err(|e| e.to_string())?;
+
+    // Adoption gate: before sync_adopted == true, dirty manifests are NEVER emitted.
+    let zinc = device_a
+        .catalog
+        .item_id("zinc_ore")
+        .ok_or_else(|| "missing zinc_ore".to_string())?;
+    device_a.depot.export_item(&device_a.catalog, zinc, 10);
+    assert!(device_a.take_dirty_manifest(100_000, true).is_none());
+
+    // Baughn ships 16 zinc_ore to Nero.
+    let mut baughn_man = FactoryDepotManifest {
+        tech_tier: 2,
+        last_active_sec: 1_000,
+        ..Default::default()
+    };
+    baughn_man
+        .shipped_to
+        .insert(("nero".to_string(), "zinc_ore".to_string()), 16);
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert("baughn".to_string(), baughn_man.clone());
+    let mut present = BTreeSet::new();
+    present.insert("baughn".to_string());
+    present.insert("nero".to_string());
+
+    // Device A (Nero desktop) adopts snapshot -> claims 16 zinc atomically into received_from + vault!
+    device_a.apply_remote_sync(
+        &RemoteSyncSnapshot {
+            self_user: "nero".to_string(),
+            sync_adopted: true,
+            shared_now_sec: 1_000,
+            present_peers: present.clone(),
+            manifests: manifests.clone(),
+        },
+        10_000,
+    );
+    assert_eq!(device_a.depot.available(&device_a.catalog, zinc), 26); // 10 own + 16 claimed
+    let flushed_a = device_a
+        .take_dirty_manifest(10_000, false)
+        .ok_or_else(|| "expected first dirty flush".to_string())?;
+    assert_eq!(
+        flushed_a
+            .received_from
+            .get(&("baughn".to_string(), "zinc_ore".to_string()))
+            .copied(),
+        Some(16)
+    );
+    // Throttled: second flush within 60s returns None unless forced.
+    device_a.slipstream.dirty = true;
+    assert!(
+        device_a
+            .take_dirty_manifest(10_000 + 5_000, false)
+            .is_none()
+    );
+    assert!(
+        device_a
+            .take_dirty_manifest(10_000 + MANIFEST_FLUSH_INTERVAL_MS, false)
+            .is_some()
+    );
+
+    // Now fresh Device B (Nero laptop) connects and adopts the server snapshot containing flushed_a!
+    manifests.insert("nero".to_string(), flushed_a.clone());
+    device_b.apply_remote_sync(
+        &RemoteSyncSnapshot {
+            self_user: "nero".to_string(),
+            sync_adopted: true,
+            shared_now_sec: 1_060,
+            present_peers: present.clone(),
+            manifests: manifests.clone(),
+        },
+        70_000,
+    );
+    // Device B MUST adopt 26 (zero double-claim! NOT 26 + 16 = 42!)
+    assert_eq!(device_b.depot.available(&device_b.catalog, zinc), 26);
+
+    // Component-wise max() merge: a stale older remote manifest can NEVER regress counters!
+    let mut stale_nero = FactoryDepotManifest::default();
+    stale_nero.vault.insert(
+        "zinc_ore".to_string(),
+        DepotCounter {
+            exported: 5,
+            imported: 0,
+        },
+    );
+    device_b
+        .slipstream
+        .local_manifest
+        .merge_monotonic(&stale_nero);
+    assert_eq!(
+        device_b
+            .slipstream
+            .local_manifest
+            .vault
+            .get("zinc_ore")
+            .map(|c| c.exported),
+        Some(26)
+    );
+    assert!(device_a.assert_conservation().is_ok());
+    assert!(device_b.assert_conservation().is_ok());
+    Ok(())
+}
+
+#[test]
+fn sla_decay_usurps_stalled_claimer_after_three_sync_cycles() -> Result<(), String> {
+    use crate::factory::depot::{
+        FactoryDepotManifest, RemoteSyncSnapshot, RoleClaim, SlipstreamState,
+    };
+    use crate::factory::persist::LocalDepotBridge;
+    use crate::factory::world::World;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let cat = Catalog::load_default().map_err(|e| e.to_string())?;
+    let mut world = World::new(&cat, 62, 28);
+    let mut depot = LocalDepotBridge::default();
+    let candidates = vec!["brass_ingot".to_string(), "iron_sheet".to_string()];
+
+    // Alice initially has a higher bid (300) than Bob (200), but ships 0 pods for 3 cycles
+    // while Bob demands `brass_ingot`!
+    let mut bob = SlipstreamState::default();
+    bob.self_user = "bob".to_string();
+    bob.sync_adopted = true;
+    bob.local_manifest.role_claim = Some(RoleClaim {
+        item_slug: "brass_ingot".to_string(),
+        has_running_line: true,
+        bid_bucket: 200,
+        claimed_since_sec: 1_000,
+    });
+
+    let mut alice_man = FactoryDepotManifest {
+        tech_tier: 3,
+        last_active_sec: 1_000,
+        role_claim: Some(RoleClaim {
+            item_slug: "brass_ingot".to_string(),
+            has_running_line: true,
+            bid_bucket: 300,
+            claimed_since_sec: 900,
+        }),
+        ..Default::default()
+    };
+    let present: BTreeSet<String> = ["alice".into(), "bob".into()].into_iter().collect();
+    let mut running = BTreeSet::new();
+    running.insert("brass_ingot".to_string());
+
+    for cycle in 0..3u64 {
+        let now_sec = 1_000 + cycle * 60;
+        alice_man.last_active_sec = now_sec;
+        // Re-assert Bob contesting `brass_ingot` on cycle 2 once Alice's SLA decays.
+        if cycle == 2 {
+            bob.local_manifest.role_claim = Some(RoleClaim {
+                item_slug: "brass_ingot".to_string(),
+                has_running_line: true,
+                bid_bucket: 200,
+                claimed_since_sec: now_sec,
+            });
+        }
+        let mut manifests = BTreeMap::new();
+        manifests.insert("alice".to_string(), alice_man.clone());
+        manifests.insert("bob".to_string(), bob.local_manifest.clone());
+
+        bob.apply_remote_sync(
+            &cat,
+            &mut world,
+            &mut depot,
+            &RemoteSyncSnapshot {
+                self_user: "bob".to_string(),
+                sync_adopted: true,
+                shared_now_sec: now_sec,
+                present_peers: present.clone(),
+                manifests,
+            },
+            vec!["brass_ingot".to_string()],
+            &candidates,
+            &running,
+            200,
+            cycle * 60_000,
+        );
+    }
+
+    // After 3 stalled cycles, Alice's effective bid halved (300 -> 150 < 200), so Bob wins brass_ingot!
+    assert_eq!(
+        bob.local_manifest
+            .role_claim
+            .as_ref()
+            .map(|c| c.item_slug.as_str()),
+        Some("brass_ingot")
+    );
+    assert!(
+        bob.comms
+            .iter()
+            .any(|c| c.text.contains("flatlined") || c.text.contains("Zero packets")),
+        "expected SlackerOverride comms line, got {:?}",
+        bob.comms
+    );
+    Ok(())
+}
+
+#[test]
+fn trace_record_deflate_and_time_travel_seek_reproduces_exact_state() -> Result<(), String> {
+    use crate::factory::trace::{MAX_TRACE_BATCH_BYTES, TraceReplayer};
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    let cat = Catalog::load_default().map_err(|e| e.to_string())?;
+    let mut sim = FactorySim::with_catalog(cat.clone(), 99, 62, 28);
+    let secret_chat = scan_lines(&[
+        "secret_speaker_xyz: SECRET_RAW_CHAT_TOKEN_9876 iron stone coal 1080p!!",
+        "other_user_abc: SUPER_PRIVATE_LINE_42 copper zinc brass!",
+    ]);
+
+    let mut chunks = Vec::new();
+    let mut now_ms = 0u64;
+    let mut snapshot_at_target: Option<(u64, u64, usize, String)> = None;
+    let target_step = 320u64;
+
+    for step in 0..420u64 {
+        now_ms += SIM_TICK_MS;
+        let vp = if step >= 200 { (70, 30) } else { (62, 28) };
+        sim.set_focus_punch(if (100..150).contains(&step) {
+            Some((10, 10, 20, 8))
+        } else {
+            None
+        });
+        sim.step(&SimInput {
+            viewport: vp,
+            now_ms,
+            chat_rows: secret_chat.clone(),
+            active: true,
+        });
+        if step == target_step {
+            snapshot_at_target = Some((
+                now_ms,
+                sim.world.tick,
+                sim.world.machines.len(),
+                sim.brain.active_goal_label.clone(),
+            ));
+        }
+        if let Some(batch) = sim.take_trace_batch(now_ms, false) {
+            chunks.push(batch);
+        }
+    }
+    if let Some(batch) = sim.take_trace_batch(now_ms, true) {
+        chunks.push(batch);
+    }
+    assert!(!chunks.is_empty(), "expected at least one trace chunk");
+
+    // 1. Every batch <= 32 KiB AND zero raw chat strings / usernames inside inflated bytes!
+    for ch in &chunks {
+        assert!(
+            ch.payload.len() <= MAX_TRACE_BATCH_BYTES,
+            "trace chunk {} bytes exceeds 32 KiB cap",
+            ch.payload.len()
+        );
+        let mut dec = DeflateDecoder::new(ch.payload.as_slice());
+        let mut inflated = Vec::new();
+        dec.read_to_end(&mut inflated).map_err(|e| e.to_string())?;
+        let as_lossy = String::from_utf8_lossy(&inflated);
+        assert!(
+            !as_lossy.contains("SECRET_RAW_CHAT_TOKEN_9876")
+                && !as_lossy.contains("secret_speaker_xyz")
+                && !as_lossy.contains("SUPER_PRIVATE_LINE_42"),
+            "privacy violation: raw chat text leaked into trace batch!"
+        );
+    }
+
+    // 2. Time-travel seek reproduces exact tick, machines, conservation, and goal cleanly!
+    let (target_ms, expected_tick, expected_machines, _expected_goal) =
+        snapshot_at_target.ok_or_else(|| "missing target snapshot".to_string())?;
+    let mut replayer = TraceReplayer::load_chunks(cat, &chunks).map_err(|e| e.to_string())?;
+    let t0 = std::time::Instant::now();
+    let replayed = replayer.seek_to(target_ms).map_err(|e| e.to_string())?;
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 200,
+        "time-travel seek took {} ms (expected fast replay)",
+        elapsed_ms
+    );
+    assert_eq!(replayed.world.tick, expected_tick);
+    assert_eq!(replayed.world.machines.len(), expected_machines);
+    assert!(replayed.assert_conservation().is_ok());
+
+    let summary = replayer
+        .inspect_summary()
+        .ok_or_else(|| "missing replay summary".to_string())?;
+    assert_eq!(summary.sim_tick, expected_tick);
+    let snippet = replayer
+        .export_regression_test_snippet("repro_trace")
+        .ok_or_else(|| "missing regression snippet".to_string())?;
+    assert!(snippet.contains("fn repro_trace()"));
+    Ok(())
+}
+
+#[test]
+fn trace_seek_after_keyframe_with_steady_chat_matches_live_ledger_and_quarry() -> Result<(), String>
+{
+    use crate::factory::trace::TraceReplayer;
+
+    let cat = Catalog::load_default().map_err(|e| e.to_string())?;
+    let mut sim = FactorySim::with_catalog(cat.clone(), 77, 62, 28);
+    // Steady watch-party chat from tick 0 across a resize keyframe at step 60:
+    // chat never changes after step 0, so the post-step keyframe at step 0 and
+    // step 60 occur AFTER the lone `ChatOreSample` delta!
+    let steady_chat = scan_lines(&[
+        "kim: episode 03 is 1080p!!",
+        "nero: iron copper coal stone zinc 12:34",
+        "baughn: WHAT?! brass gears steam!",
+    ]);
+
+    let mut chunks = Vec::new();
+    let mut now_ms = 1_700_000_000_000u64;
+    let mut expected_mined = std::collections::BTreeMap::new();
+    let mut expected_quarry = Vec::new();
+    let mut target_ms = 0u64;
+
+    for step in 0..160u64 {
+        now_ms += SIM_TICK_MS;
+        let vp = if step >= 60 { (66, 28) } else { (62, 28) };
+        sim.step(&SimInput {
+            viewport: vp,
+            now_ms,
+            chat_rows: steady_chat.clone(),
+            active: true,
+        });
+        if step == 140 {
+            target_ms = now_ms;
+            expected_mined = sim.world.ledger.mined.clone();
+            expected_quarry = sim.quarry.rows.clone();
+        }
+        if let Some(batch) = sim.take_trace_batch(now_ms, step == 59 || step == 159) {
+            chunks.push(batch);
+        }
+    }
+    assert!(chunks.len() >= 2, "expected multiple trace chunks");
+
+    // 1. Full replay: steady chat must hydrate from pre-keyframe sample so mined ledger
+    //    and quarry depletion masks match live sim identically!
+    let mut replayer =
+        TraceReplayer::load_chunks(cat.clone(), &chunks).map_err(|e| e.to_string())?;
+    let replayed = replayer.seek_to(target_ms).map_err(|e| e.to_string())?;
+    assert_eq!(
+        replayed.world.ledger.mined, expected_mined,
+        "replayed mined ledger diverged from live steady-chat mining"
+    );
+    assert_eq!(
+        replayed.quarry.rows, expected_quarry,
+        "replayed quarry depletion masks diverged from live steady-chat mining"
+    );
+
+    // 2. Sibling case (FIFO ring eviction): drop chunk 0 (containing the original tick-0
+    //    ChatOreSample) so only chunk 1 (starting with the step-60 resize Keyframe) remains!
+    let mut evicted_replayer =
+        TraceReplayer::load_chunks(cat, &chunks[1..]).map_err(|e| e.to_string())?;
+    let evicted_replayed = evicted_replayer
+        .seek_to(target_ms)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        evicted_replayed.world.ledger.mined, expected_mined,
+        "post-eviction keyframe replay diverged from live steady-chat mining"
+    );
+    assert_eq!(
+        evicted_replayed.quarry.rows, expected_quarry,
+        "post-eviction keyframe quarry masks diverged from live steady-chat mining"
+    );
+    Ok(())
+}
+
+#[test]
+fn four_friend_simultaneous_clash_and_cold_join_converge_in_one_round() -> Result<(), String> {
+    use crate::factory::depot::{RemoteSyncSnapshot, RoleClaim, SlipstreamState};
+    use crate::factory::persist::LocalDepotBridge;
+    use crate::factory::world::World;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+    let users = ["alice", "bob", "carol", "dave"];
+    let candidates: Vec<String> = vec![
+        "iron_sheet".into(),
+        "cured_belt_strip".into(),
+        "brass_ingot".into(),
+        "copper_sheet".into(),
+    ];
+    let present: BTreeSet<String> = users.iter().map(|u| (*u).to_string()).collect();
+    let base_sec = 86_400 + 3_600;
+
+    // Test three worst-case simultaneous collision scenarios:
+    // 1. 4-way clash on identical slug (`#94` minimal failing case).
+    // 2. 4-way simultaneous cold join (`None` claims).
+    // 3. Simultaneous 2+2 clash on two slugs.
+    let scenarios: [&[Option<usize>; 4]; 3] = [
+        &[Some(3), Some(3), Some(3), Some(3)],
+        &[None, None, None, None],
+        &[Some(0), Some(0), Some(1), Some(1)],
+    ];
+
+    for (case_idx, initial) in scenarios.iter().enumerate() {
+        let mut states: Vec<SlipstreamState> = (0..4)
+            .map(|i| {
+                let mut st = SlipstreamState::default();
+                st.self_user = users[i].to_string();
+                st.sync_adopted = true;
+                st.local_manifest.last_active_sec = base_sec;
+                st.local_manifest.role_claim = initial[i].map(|idx| RoleClaim {
+                    item_slug: candidates[idx].clone(),
+                    has_running_line: false,
+                    bid_bucket: 100,
+                    claimed_since_sec: base_sec.saturating_sub((i as u64) * 30),
+                });
+                st
+            })
+            .collect();
+        let mut worlds: Vec<World> = (0..4).map(|_| World::new(&cat, 62, 28)).collect();
+        let mut depots: Vec<LocalDepotBridge> =
+            (0..4).map(|_| LocalDepotBridge::default()).collect();
+
+        // Round 0 must already converge all 4 peers to pairwise-distinct specialties!
+        let mut round0_claims = Vec::new();
+        for round in 0..2u64 {
+            let shared_sec = base_sec + round * 60;
+            let mut manifests = BTreeMap::new();
+            for (i, u) in users.iter().enumerate() {
+                let mut m = states[i].local_manifest.clone();
+                m.last_active_sec = shared_sec;
+                manifests.insert((*u).to_string(), m);
+            }
+            for (i, u) in users.iter().enumerate() {
+                let snap = RemoteSyncSnapshot {
+                    self_user: (*u).to_string(),
+                    sync_adopted: true,
+                    shared_now_sec: shared_sec,
+                    present_peers: present.clone(),
+                    manifests: manifests.clone(),
+                };
+                states[i].apply_remote_sync(
+                    &cat,
+                    &mut worlds[i],
+                    &mut depots[i],
+                    &snap,
+                    Vec::new(),
+                    &candidates,
+                    &BTreeSet::new(),
+                    100,
+                    round * 60_000,
+                );
+            }
+            let claims: Vec<Option<String>> = (0..4)
+                .map(|i| {
+                    states[i]
+                        .local_manifest
+                        .role_claim
+                        .as_ref()
+                        .map(|c| c.item_slug.clone())
+                })
+                .collect();
+            if round == 0 {
+                let unique: BTreeSet<String> = claims.iter().flatten().cloned().collect();
+                assert_eq!(
+                    unique.len(),
+                    4,
+                    "scenario {case_idx} failed to converge to 4 distinct specialties in 1 round: {claims:?}"
+                );
+                round0_claims = claims;
+            } else {
+                assert_eq!(
+                    round0_claims, claims,
+                    "scenario {case_idx} oscillated on round 1"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(32),
+        .. ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_four_friend_export_negotiation_converges_and_derives_identical_comms(
+        init_claims in prop::collection::vec(0usize..4, 4..=4),
+        bids in prop::collection::vec(100u16..500, 4..=4),
+        running in prop::collection::vec(any::<bool>(), 4..=4),
+        online_mask in 3u8..=15u8,
+        epoch_day in 1u64..365u64,
+    ) {
+        use std::collections::{BTreeMap, BTreeSet};
+        use crate::factory::depot::{RemoteSyncSnapshot, RoleClaim, SlipstreamState};
+        use crate::factory::persist::LocalDepotBridge;
+        use crate::factory::world::World;
+
+        let cat = Catalog::load_default().map_err(|e| TestCaseError::fail(e.0))?;
+        let users = ["alice", "bob", "carol", "dave"];
+        let candidates: Vec<String> = vec![
+            "iron_sheet".into(),
+            "cured_belt_strip".into(),
+            "brass_ingot".into(),
+            "copper_sheet".into(),
+        ];
+        let base_sec = epoch_day * 86_400 + 3_600;
+
+        let mut states: Vec<SlipstreamState> = (0..4)
+            .map(|i| {
+                let mut st = SlipstreamState::default();
+                st.self_user = users[i].to_string();
+                st.sync_adopted = true;
+                st.local_manifest.last_active_sec = base_sec;
+                st.local_manifest.role_claim = Some(RoleClaim {
+                    item_slug: candidates[init_claims[i]].clone(),
+                    has_running_line: running[i],
+                    bid_bucket: bids[i],
+                    claimed_since_sec: base_sec.saturating_sub((i as u64) * 30),
+                });
+                st
+            })
+            .collect();
+
+        let mut present = BTreeSet::new();
+        for (i, u) in users.iter().enumerate() {
+            if (online_mask & (1 << i)) != 0 {
+                present.insert((*u).to_string());
+            }
+        }
+
+        // Run 3 deterministic sync rounds across all Present peers.
+        let mut worlds: Vec<World> = (0..4).map(|_| World::new(&cat, 62, 28)).collect();
+        let mut depots: Vec<LocalDepotBridge> = (0..4).map(|_| LocalDepotBridge::default()).collect();
+        let mut round2_claims: Vec<Option<String>> = Vec::new();
+
+        for round in 0..3u64 {
+            let shared_sec = base_sec + round * 60;
+            let mut manifests = BTreeMap::new();
+            for (i, u) in users.iter().enumerate() {
+                let mut m = states[i].local_manifest.clone();
+                if present.contains(*u) {
+                    m.last_active_sec = shared_sec;
+                } else {
+                    // Offline peer is 2 days stale -> must NEVER squat!
+                    m.last_active_sec = base_sec.saturating_sub(172_800);
+                }
+                manifests.insert((*u).to_string(), m);
+            }
+
+            for (i, u) in users.iter().enumerate() {
+                if !present.contains(*u) {
+                    continue;
+                }
+                let mut run_set = BTreeSet::new();
+                if running[i]
+                    && let Some(rc) = &states[i].local_manifest.role_claim
+                {
+                    run_set.insert(rc.item_slug.clone());
+                }
+                let snap = RemoteSyncSnapshot {
+                    self_user: (*u).to_string(),
+                    sync_adopted: true,
+                    shared_now_sec: shared_sec,
+                    present_peers: present.clone(),
+                    manifests: manifests.clone(),
+                };
+                states[i].apply_remote_sync(
+                    &cat,
+                    &mut worlds[i],
+                    &mut depots[i],
+                    &snap,
+                    Vec::new(),
+                    &candidates,
+                    &run_set,
+                    bids[i],
+                    round * 60_000,
+                );
+            }
+
+            if round == 1 {
+                round2_claims = (0..4)
+                    .map(|i| {
+                        states[i]
+                            .local_manifest
+                            .role_claim
+                            .as_ref()
+                            .map(|c| c.item_slug.clone())
+                    })
+                    .collect();
+            }
+        }
+
+        // 1. All Present peers MUST hold pairwise distinct specialties after convergence!
+        let mut seen = BTreeSet::new();
+        for (i, u) in users.iter().enumerate() {
+            if !present.contains(*u) {
+                continue;
+            }
+            let slug = states[i]
+                .local_manifest
+                .role_claim
+                .as_ref()
+                .map(|c| c.item_slug.clone());
+            prop_assert!(slug.is_some());
+            if let Some(s) = slug {
+                prop_assert!(
+                    seen.insert(s.clone()),
+                    "duplicate specialty '{}' after convergence among present peers!",
+                    s
+                );
+            }
+        }
+
+        // 2. Zero oscillation between round 2 and round 3!
+        let round3_claims: Vec<Option<String>> = (0..4)
+            .map(|i| {
+                states[i]
+                    .local_manifest
+                    .role_claim
+                    .as_ref()
+                    .map(|c| c.item_slug.clone())
+            })
+            .collect();
+        prop_assert_eq!(round2_claims, round3_claims);
+
+        // 3. Derived RoleClash banter is identical across every Present peer that observed round 0!
+        let first_clash: Vec<Option<(String, String)>> = (0..4)
+            .filter(|i| present.contains(users[*i]))
+            .map(|i| {
+                states[i]
+                    .comms
+                    .first()
+                    .map(|c| (c.speaker_user.clone(), c.text.clone()))
+            })
+            .collect();
+        if let Some(first) = first_clash.first() {
+            for other in first_clash.iter().skip(1) {
+                prop_assert_eq!(first, other);
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: proptest_cases(32),

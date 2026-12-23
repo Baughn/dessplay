@@ -4175,23 +4175,25 @@ untouched behind `Settings → Houseguest → Mode` (`HouseguestMode`: `Off`,
 legacy `"houseguest"`; a one-time `"houseguest_isako_default_applied"` flip
 to `FactoryOnPlay` is staged for after v2 is battle-tested.
 
-- **Phase 1 (Core Vertical Slice, ~2,775 prod LOC, 0 protocol bump):**
+- **Phase 1 (Core Vertical Slice — implemented 2026-12-23, 0 protocol bump):**
   Freeze v1 & add `HouseguestMode` config/settings/shell gating; lift
   `dessplay/src/ui/cells.rs`; headless data-driven `dessplay/src/factory/`
   (`catalog.ron`, zero-thin-air conservation kernel, 2-plane layout +
-  underfloor kinetic shafts, Dual-Track Pain-ROI `Director` + `ProjectEscrow`,
-  human-gofer bootstrap, Day-1 `MojoTier::Dumb` → `Hauler`, upper-third
-  non-destructive chat mining, local SQLite `DepotBridge`) +
-  `dessplay/src/ui/factory_view/` right-column overlay with focus
-  punch-through; 3-layer fast `proptest` suites + `perf.rs` CPU gate.
-- **Phase 2 (CRDT Slipstream + Arguing + Rendezvous Trace, ~850 prod LOC,
-  single `PROTOCOL_VERSION` 16 → 17 bump + `stable` advance):**
+  underfloor kinetic shafts, port-anchored shaft/belt routing, Dual-Track
+  Pain-ROI `Director` + `ProjectEscrow`, human-gofer bootstrap, Day-1
+  `MojoTier::Dumb` → `Hauler`, upper-third non-destructive chat mining,
+  local SQLite `DepotBridge`) + `dessplay/src/ui/factory_view/` right-column
+  overlay with focus punch-through + `dessplay/examples/factory.rs`;
+  fast `proptest` suites + `perf.rs` CPU gate.
+- **Phase 2 (CRDT Slipstream + Arguing + Rendezvous Trace — implemented
+  2026-12-23, single `PROTOCOL_VERSION` 16 → 17 bump + `stable` advance):**
   `CrdtState::factory_depot` (`LwwMap<UserId, FactoryDepotManifest>`),
-  deterministic 4-friend export-role negotiation & derived
-  `[ Slipstream Comms ]` arguing, non-CRDT `ServerControl::FactoryTraceBatch`
-  bounded in-memory ring on `dessplay-rendezvous`, pre-session
-  `dessplay --fetch-trace <user>`, and `factory_replay` deterministic
-  time-travel tool.
+  `snapshot-v16.bin` + `CrdtStateV16` migration + `compact::rebuild`,
+  multi-device monotonic counter merging, deterministic 4-friend
+  export-role negotiation & derived `[ Slipstream Comms ]` footer,
+  non-CRDT `ServerControl::FactoryTraceBatch` bounded in-memory ring on
+  `dessplay-rendezvous`, pre-session `dessplay --fetch-trace <user>`, and
+  `dessplay/examples/factory_replay.rs` deterministic time-travel tool.
 - **Phase 3 (Visual `easel` Living Space + Full `catalog.ron`, ~820 prod LOC):**
   `LivingZone` 3-stage carve-out (`Mezzanine Alcove` → `Workshop Studio` →
   `Encoder Sanctum`), cheap makeshift → mid → factory-forged slot ladder

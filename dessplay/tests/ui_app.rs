@@ -167,6 +167,7 @@ fn snapshot(view: StateView, peers: Vec<PeerInfo>) -> UiSnapshot {
             link: dessplay::ui::props::LinkStatus::Connected,
             ..Default::default()
         },
+        sync_adopted: true,
     }
 }
 
@@ -182,6 +183,7 @@ fn snapshot_with_cache(view: StateView, peers: Vec<PeerInfo>, cache: &[Ed2kHash]
         personal_watched: Default::default(),
         link: dessplay::ui::props::LinkStatus::Connected,
         health: Default::default(),
+        sync_adopted: true,
     }
 }
 

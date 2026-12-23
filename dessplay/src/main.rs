@@ -4,7 +4,8 @@
 
 use clap::Parser;
 use dessplay::run::{
-    HeadlessArgs, load_dotenv, run_dump, run_headless, run_import, run_interactive, run_reset_sync,
+    HeadlessArgs, load_dotenv, run_dump, run_fetch_trace, run_headless, run_import,
+    run_interactive, run_reset_sync,
 };
 
 // glibc malloc doesn't return freed memory to the OS after a burst of
@@ -113,6 +114,23 @@ struct Cli {
     #[arg(long = "section", value_name = "SECTION", requires = "dump")]
     section: Vec<String>,
 
+    /// Fetch a user's Houseguest v2 diagnostic trace ring from the rendezvous
+    /// server (pre-session, never disrupts live sessions) and exit.
+    #[arg(
+        long,
+        value_name = "USER",
+        conflicts_with_all = ["dump", "reset_sync", "seeder", "oracle", "headless"]
+    )]
+    fetch_trace: Option<String>,
+
+    /// Only return trace chunks with `last_wall_ms >= MS` (requires `--fetch-trace`).
+    #[arg(long, value_name = "MS", requires = "fetch_trace")]
+    since: Option<u64>,
+
+    /// Write fetched trace file to PATH instead of stdout (requires `--fetch-trace`).
+    #[arg(long, value_name = "PATH", requires = "fetch_trace")]
+    out: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -197,7 +215,8 @@ fn main() -> color_eyre::Result<()> {
         && !cli.oracle
         && !cli.headless
         && !cli.dump
-        && !cli.reset_sync;
+        && !cli.reset_sync
+        && cli.fetch_trace.is_none();
     // The TUI owns the screen: route logs to a file there. Without
     // this, supervisory failures (a crashed thread, a wedged shutdown)
     // are completely invisible.
@@ -217,10 +236,11 @@ fn main() -> color_eyre::Result<()> {
         }
         dessplay::logging::init_interactive(filter, log_dir.clone());
         tracing::info!("dessplay {} starting", env!("CARGO_PKG_VERSION"));
-    } else if cli.dump || cli.reset_sync {
-        // `--dump` writes JSON to stdout; keep logs off it so the output
-        // is machine-parseable. `--reset-sync` prints its confirmation
-        // there too.
+    } else if cli.dump || cli.reset_sync || cli.fetch_trace.is_some() {
+        // `--dump` writes JSON to stdout and `--fetch-trace` writes binary
+        // postcard to stdout when `--out` is omitted; keep logs on stderr so
+        // stdout stays machine-parseable. `--reset-sync` prints its
+        // confirmation there too.
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
@@ -280,15 +300,19 @@ fn main() -> color_eyre::Result<()> {
         return Ok(());
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = match cli.command {
-        None if interactive => runtime.block_on(run_interactive(args)),
-        None => runtime.block_on(run_headless(args)),
-        Some(Command::ImportList {
-            files,
-            watchers,
-            dry_run,
-        }) => runtime.block_on(run_import(args, files, watchers, dry_run)),
-        Some(Command::Layout { .. } | Command::LauncherPruneBuildCache { .. }) => Ok(()),
+    let result = if let Some(target) = cli.fetch_trace {
+        runtime.block_on(run_fetch_trace(args, target, cli.since, cli.out))
+    } else {
+        match cli.command {
+            None if interactive => runtime.block_on(run_interactive(args)),
+            None => runtime.block_on(run_headless(args)),
+            Some(Command::ImportList {
+                files,
+                watchers,
+                dry_run,
+            }) => runtime.block_on(run_import(args, files, watchers, dry_run)),
+            Some(Command::Layout { .. } | Command::LauncherPruneBuildCache { .. }) => Ok(()),
+        }
     };
     if let Err(message) = result {
         eprintln!("error: {message}");

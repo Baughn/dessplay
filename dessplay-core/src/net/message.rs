@@ -38,7 +38,11 @@ use crate::types::{AniDbSeriesId, Ed2kHash, Epoch, UserId};
 /// `CrdtState::now_playing` to `LwwCell<Option<NowPlaying>>`, and added
 /// `series_cursor`, `series_count`, and `file_duration` maps + ops
 /// (v14–v15 decode through the frozen `CrdtStateV15` arm).
-pub const PROTOCOL_VERSION: u32 = 16;
+/// v17 (2026-12-23): appended `CrdtState::factory_depot` +
+/// `CrdtOp::FactoryDepot` (v16 decodes through the frozen `CrdtStateV16` arm)
+/// and non-CRDT `ServerControl::FactoryTraceBatch`, `FetchFactoryTrace`,
+/// `FactoryTraceDumpChunk`, and `FactoryTraceDumpEnd`.
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Top-level wire message: only control traffic. File-transfer relay
 /// envelopes are **not** a `WireMessage` variant -- they are framed as
@@ -310,6 +314,60 @@ pub enum ServerControl {
         /// The client's `CrdtState::view_hash()` output.
         state_hash: [u8; 32],
     },
+
+    // ---- Houseguest v2 in-memory trace buffer (protocol v17, non-CRDT)
+    /// Client -> server: one compressed, input-only Houseguest v2 trace batch
+    /// stored in the rendezvous server's bounded per-user RAM ring. Never
+    /// broadcast to peers and never touches `CrdtState` or SQLite. Appended
+    /// last (bump policy).
+    FactoryTraceBatch {
+        /// Random per-session identifier distinguishing reconnects/runs.
+        session_id: u64,
+        /// Monotonic per-session batch sequence number.
+        seq: u32,
+        /// Wall-clock millis of the earliest event in this batch.
+        first_wall_ms: u64,
+        /// Wall-clock millis of the latest event in this batch.
+        last_wall_ms: u64,
+        /// Deflated postcard payload (`<= 32 KiB`).
+        payload: Vec<u8>,
+    },
+    /// Pre-session client -> server: one-shot authenticated request to fetch a
+    /// user's buffered Houseguest v2 trace chunks (handled before peer
+    /// registration so it never supersedes a live watch-party connection).
+    /// Password is verified under TLS and never logged. Appended last.
+    FetchFactoryTrace {
+        /// Shared room password, plaintext under TLS.
+        password: String,
+        /// The client's [`PROTOCOL_VERSION`].
+        protocol_version: u32,
+        /// Username whose trace buffer to dump.
+        target: UserId,
+        /// Optional lower bound on `last_wall_ms` (inclusive).
+        since_wall_ms: Option<u64>,
+    },
+    /// Server -> client: one buffered trace chunk answering
+    /// [`Self::FetchFactoryTrace`]. Appended last.
+    FactoryTraceDumpChunk {
+        /// Session identifier of the recorded batch.
+        session_id: u64,
+        /// Sequence number within the session.
+        seq: u32,
+        /// Wall-clock millis of the earliest event in this batch.
+        first_wall_ms: u64,
+        /// Wall-clock millis of the latest event in this batch.
+        last_wall_ms: u64,
+        /// Deflated postcard payload.
+        payload: Vec<u8>,
+    },
+    /// Server -> client: terminator closing a [`Self::FetchFactoryTrace`]
+    /// response stream. Appended last.
+    FactoryTraceDumpEnd {
+        /// Target username that was queried.
+        target: UserId,
+        /// Exact count of [`Self::FactoryTraceDumpChunk`] frames sent before this.
+        total_chunks: u32,
+    },
 }
 
 /// One AniDB name-search result.
@@ -349,6 +407,10 @@ impl ServerControl {
             ServerControl::TransferAuth { .. } => "TransferAuth",
             ServerControl::SetAnthropicToken { .. } => "SetAnthropicToken",
             ServerControl::SyncStatus { .. } => "SyncStatus",
+            ServerControl::FactoryTraceBatch { .. } => "FactoryTraceBatch",
+            ServerControl::FetchFactoryTrace { .. } => "FetchFactoryTrace",
+            ServerControl::FactoryTraceDumpChunk { .. } => "FactoryTraceDumpChunk",
+            ServerControl::FactoryTraceDumpEnd { .. } => "FactoryTraceDumpEnd",
         }
     }
 }

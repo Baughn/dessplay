@@ -35,6 +35,54 @@ pub type LwwMapOp<K, V> = crdts::map::Op<K, LwwCell<V>, ActorId>;
 /// itself.
 pub type LwwRegOp<V> = Lww<V>;
 
+/// Personal monotonic PN-counter for one item slug inside a user's off-screen
+/// Houseguest v2 industrial depot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DepotCounter {
+    /// Cumulative units exported from local factory into the depot.
+    pub exported: u64,
+    /// Cumulative units imported from the depot back into the local factory.
+    pub imported: u64,
+}
+
+/// Export specialty claim advertised by a user's Isako workshop for
+/// deterministic 4-friend negotiation (tie-breaking and derived arguing).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RoleClaim {
+    /// Item slug this workshop is specializing in exporting.
+    pub item_slug: String,
+    /// Incumbency flag: whether an active production line is already running.
+    pub has_running_line: bool,
+    /// Quantized throughput + feedstock bid score.
+    pub bid_bucket: u16,
+    /// Shared-clock seconds when this claim was first established.
+    pub claimed_since_sec: u64,
+}
+
+/// Per-user industrial depot manifest synced via single-writer `LwwMap<UserId, _>`.
+///
+/// Keyed by string item slugs so expanding `catalog.ron` never requires another
+/// `PROTOCOL_VERSION` bump.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FactoryDepotManifest {
+    /// Highest industrial tech tier reached (`0..=4`).
+    pub tech_tier: u8,
+    /// Shared-clock seconds of last active workshop tick (gates offline claims).
+    pub last_active_sec: u64,
+    /// Personal off-screen vault PN-counters keyed by item slug.
+    pub vault: BTreeMap<String, DepotCounter>,
+    /// Up to 3 bottleneck item slugs this workshop is currently requesting.
+    pub wanted: Vec<String>,
+    /// Cumulative peer cargo pods shipped from this user, keyed by `(recipient, slug)`.
+    pub shipped_to: BTreeMap<(UserId, String), u64>,
+    /// Cumulative peer cargo pods claimed by this user, keyed by `(sender, slug)`.
+    pub received_from: BTreeMap<(UserId, String), u64>,
+    /// Cumulative Daikoku Relay monument contributions keyed by item slug.
+    pub relay_contrib: BTreeMap<String, u64>,
+    /// Active export-specialty claim for 4-friend negotiation, if any.
+    pub role_claim: Option<RoleClaim>,
+}
+
 /// All replicated DessPlay state. See docs/sync-state.md for the full
 /// table of types, owners, and conflict-resolution rationale.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +150,9 @@ pub struct CrdtState {
     /// backfill; durable across compaction so series-resolved episodes and
     /// `saved_position` always have durations without racing playlist moves.
     pub file_duration: LwwMap<Ed2kHash, NonZeroU64>,
+    /// Houseguest v2 per-user industrial depot manifests (single-writer per
+    /// `UserId` key; durable across compaction).
+    pub factory_depot: LwwMap<UserId, FactoryDepotManifest>,
     /// The [`PROTOCOL_VERSION`](crate::net::message::PROTOCOL_VERSION) this
     /// struct's shape matches. Storage snapshots carry an explicit version
     /// tag (the [`SNAPSHOT_MAGIC`] envelope — see
@@ -172,6 +223,8 @@ pub enum CrdtOp {
     SeriesCount(LwwMapOp<SeriesPlaylistId, u16>),
     /// File duration backfill write.
     FileDuration(LwwMapOp<Ed2kHash, NonZeroU64>),
+    /// Houseguest v2 per-user factory depot manifest write.
+    FactoryDepot(LwwMapOp<UserId, FactoryDepotManifest>),
 }
 
 impl CrdtOp {
@@ -207,6 +260,7 @@ impl CrdtOp {
             CrdtOp::SeriesCursor(op) => map_ts(op),
             CrdtOp::SeriesCount(op) => map_ts(op),
             CrdtOp::FileDuration(op) => map_ts(op),
+            CrdtOp::FactoryDepot(op) => map_ts(op),
             CrdtOp::NowPlaying(op) => Some(op.timestamp),
             CrdtOp::SeekAuthority(op) => Some(op.timestamp),
             CrdtOp::PlaybackIntent(op) => Some(op.timestamp),
@@ -241,6 +295,7 @@ impl CrdtOp {
             CrdtOp::SeriesCursor(_) => "SeriesCursor",
             CrdtOp::SeriesCount(_) => "SeriesCount",
             CrdtOp::FileDuration(_) => "FileDuration",
+            CrdtOp::FactoryDepot(_) => "FactoryDepot",
         }
     }
 }
@@ -546,6 +601,7 @@ impl From<CrdtStateV10> for CrdtState {
             series_cursor: LwwMap::default(),
             series_count: LwwMap::default(),
             file_duration: LwwMap::default(),
+            factory_depot: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -605,6 +661,7 @@ impl From<CrdtStateV13> for CrdtState {
             series_cursor: LwwMap::default(),
             series_count: LwwMap::default(),
             file_duration: LwwMap::default(),
+            factory_depot: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -665,6 +722,68 @@ impl From<CrdtStateV15> for CrdtState {
             series_cursor: LwwMap::default(),
             series_count: LwwMap::default(),
             file_duration: LwwMap::default(),
+            factory_depot: LwwMap::default(),
+            protocol_version: crate::net::message::PROTOCOL_VERSION,
+        }
+    }
+}
+
+/// Frozen layout of [`CrdtState`] at protocol v16, before v17 appended
+/// `factory_depot`. Pinned by `snapshot-v16.bin`.
+#[derive(Deserialize)]
+struct CrdtStateV16 {
+    playlist: LwwMap<PlaylistEntryId, Option<PlaylistEntryState>>,
+    watched: LwwMap<Ed2kHash, bool>,
+    now_playing: LwwCell<Option<NowPlaying>>,
+    seek_authority: LwwCell<SeekAuthority>,
+    playback_intent: LwwCell<PlaybackIntent>,
+    series_preference: LwwMap<(UserId, ListEntryId), SeriesPreference>,
+    manual_override: LwwMap<UserId, Option<ManualState>>,
+    file_availability: LwwMap<(UserId, Ed2kHash), FileAvailability>,
+    anidb_metadata: LwwMap<Ed2kHash, Option<AniDbMetadata>>,
+    series_relations: LwwMap<AniDbSeriesId, SeriesRelations>,
+    file_catalog: LwwMap<Ed2kHash, FileCatalogEntry>,
+    list_entries: LwwMap<ListEntryId, SeriesListEntry>,
+    list_next_ep: LwwMap<ListEntryId, NextEpState>,
+    lookup_requests: GSet<FileHashInfo>,
+    chat: GList<ChatMessage>,
+    playback_position: LwwMap<UserId, PlaybackPosition>,
+    acknowledged_absent: GSet<(Ed2kHash, UserId)>,
+    marquee: LwwCell<Option<MarqueeMessage>>,
+    saved_position: LwwMap<Ed2kHash, u64>,
+    series_cursor: LwwMap<SeriesPlaylistId, SeriesCursor>,
+    series_count: LwwMap<SeriesPlaylistId, u16>,
+    file_duration: LwwMap<Ed2kHash, NonZeroU64>,
+    /// Read for layout only; the stored value is discarded on upgrade.
+    _protocol_version: u32,
+}
+
+impl From<CrdtStateV16> for CrdtState {
+    fn from(v16: CrdtStateV16) -> Self {
+        CrdtState {
+            playlist: v16.playlist,
+            watched: v16.watched,
+            now_playing: v16.now_playing,
+            seek_authority: v16.seek_authority,
+            playback_intent: v16.playback_intent,
+            series_preference: v16.series_preference,
+            manual_override: v16.manual_override,
+            file_availability: v16.file_availability,
+            anidb_metadata: v16.anidb_metadata,
+            series_relations: v16.series_relations,
+            file_catalog: v16.file_catalog,
+            list_entries: v16.list_entries,
+            list_next_ep: v16.list_next_ep,
+            lookup_requests: v16.lookup_requests,
+            chat: v16.chat,
+            playback_position: v16.playback_position,
+            acknowledged_absent: v16.acknowledged_absent,
+            marquee: v16.marquee,
+            saved_position: v16.saved_position,
+            series_cursor: v16.series_cursor,
+            series_count: v16.series_count,
+            file_duration: v16.file_duration,
+            factory_depot: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -753,6 +872,7 @@ impl From<CrdtStateUntaggedV6> for CrdtState {
             series_cursor: LwwMap::default(),
             series_count: LwwMap::default(),
             file_duration: LwwMap::default(),
+            factory_depot: LwwMap::default(),
             protocol_version: crate::net::message::PROTOCOL_VERSION,
         }
     }
@@ -854,9 +974,9 @@ impl CrdtState {
     /// decode arm in [`decode_snapshot_flagged`](Self::decode_snapshot_flagged)
     /// — a frozen copy of that version's layout plus an upgrade, for a
     /// bump that *did* reshape persisted state. v7–v10 decode through
-    /// [`CrdtStateV10`], v11–v13 through [`CrdtStateV13`], and v14–v15
-    /// through [`CrdtStateV15`].
-    pub const FROZEN_LAYOUT_SNAPSHOT_VERSIONS: [u32; 9] = [7, 8, 9, 10, 11, 12, 13, 14, 15];
+    /// [`CrdtStateV10`], v11–v13 through [`CrdtStateV13`], v14–v15
+    /// through [`CrdtStateV15`], and v16 through [`CrdtStateV16`].
+    pub const FROZEN_LAYOUT_SNAPSHOT_VERSIONS: [u32; 10] = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
     /// [`decode_snapshot`](Self::decode_snapshot), also reporting whether
     /// a **migration** was used (`true` = the blob was written by an
@@ -896,8 +1016,10 @@ impl CrdtState {
                     CrdtState::from(crate::wire::decode::<CrdtStateV10>(body)?)
                 } else if version <= 13 {
                     CrdtState::from(crate::wire::decode::<CrdtStateV13>(body)?)
-                } else {
+                } else if version <= 15 {
                     CrdtState::from(crate::wire::decode::<CrdtStateV15>(body)?)
+                } else {
+                    CrdtState::from(crate::wire::decode::<CrdtStateV16>(body)?)
                 };
                 return Ok((state, true));
             }
@@ -990,6 +1112,7 @@ impl CrdtState {
             CrdtOp::SeriesCursor(op) => self.series_cursor.apply(op),
             CrdtOp::SeriesCount(op) => self.series_count.apply(op),
             CrdtOp::FileDuration(op) => self.file_duration.apply(op),
+            CrdtOp::FactoryDepot(op) => self.factory_depot.apply(op),
         }
     }
 
@@ -1018,6 +1141,7 @@ impl CrdtState {
         self.series_cursor.merge(other.series_cursor);
         self.series_count.merge(other.series_count);
         self.file_duration.merge(other.file_duration);
+        self.factory_depot.merge(other.factory_depot);
         // Not a CRDT type -- both sides are always the current binary's
         // PROTOCOL_VERSION in practice (the connect-time gate refuses a
         // mismatched peer), so which side wins is moot; `max` is a
@@ -1326,6 +1450,18 @@ impl CrdtState {
         ))
     }
 
+    /// Update a user's Houseguest v2 industrial depot manifest (single-writer
+    /// per `UserId` key).
+    pub fn set_factory_depot(
+        &mut self,
+        actor: ActorId,
+        ts: SharedTimestamp,
+        user: UserId,
+        manifest: FactoryDepotManifest,
+    ) -> CrdtOp {
+        CrdtOp::FactoryDepot(map_put(&mut self.factory_depot, actor, ts, user, manifest))
+    }
+
     // ---- Resolved views.
 
     /// Resolve the whole state to plain values (LWW winners, sorted
@@ -1366,6 +1502,7 @@ impl CrdtState {
             series_cursor: map_view(&self.series_cursor),
             series_count: map_view(&self.series_count),
             file_duration: map_view(&self.file_duration),
+            factory_depot: map_view(&self.factory_depot),
         }
     }
 }
@@ -1406,6 +1543,7 @@ impl CrdtState {
             map_max(&self.series_cursor),
             map_max(&self.series_count),
             map_max(&self.file_duration),
+            map_max(&self.factory_depot),
         ]
         .into_iter()
         .max()
@@ -1477,6 +1615,7 @@ impl CrdtState {
             CrdtOp::SeriesCursor(op) => guarded!(series_cursor, op),
             CrdtOp::SeriesCount(op) => guarded!(series_count, op),
             CrdtOp::FileDuration(op) => guarded!(file_duration, op),
+            CrdtOp::FactoryDepot(op) => guarded!(factory_depot, op),
             // Order-free types.
             op @ (CrdtOp::NowPlaying(_)
             | CrdtOp::SeekAuthority(_)
@@ -1540,6 +1679,7 @@ impl CrdtState {
             CrdtOp::SeriesCursor(op) => reliable!(series_cursor, op),
             CrdtOp::SeriesCount(op) => reliable!(series_count, op),
             CrdtOp::FileDuration(op) => reliable!(file_duration, op),
+            CrdtOp::FactoryDepot(op) => reliable!(factory_depot, op),
             // Order-free types are handled by the caller before the map arm;
             // reached only defensively, they apply and rebroadcast.
             other => {
@@ -1673,6 +1813,8 @@ pub struct StateView {
     pub series_count: BTreeMap<SeriesPlaylistId, u16>,
     /// Probed file durations (milliseconds, non-zero).
     pub file_duration: BTreeMap<Ed2kHash, NonZeroU64>,
+    /// Houseguest v2 per-user industrial depot manifests.
+    pub factory_depot: BTreeMap<UserId, FactoryDepotManifest>,
 }
 
 impl StateView {

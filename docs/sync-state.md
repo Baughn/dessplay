@@ -1,6 +1,6 @@
 # Sync State Design
 
-Last updated: 2026-12-18
+Last updated: 2026-12-23
 
 DessPlay uses the **`crdts`** crate for state synchronization. All shared state
 is expressed as CRDT types from this library, synced through the server as
@@ -809,6 +809,36 @@ retransmissions on lossy links (head-of-line blocking) -- position is the
 one type where dropping intermediate values is strictly correct. See
 [network-design.md](network-design.md).
 
+### Factory Depot
+
+`Map<UserId, LwwCell<FactoryDepotManifest>, ActorId>` (protocol v17,
+2026-12-23; see `docs/proposals/2026-12-23-houseguest-v2.md`).
+
+Single-writer per `UserId` key: each client publishes only its own
+`FactoryDepotManifest` (throttled to at most once every 60s when dirty, plus a
+forced flush on clean exit, and gated on `SyncConfig::subscribe_adopted` so a
+fresh device never overwrites a remote manifest before adopting it). All item
+keys inside the manifest are `String` slugs from `catalog.ron` so future
+factory content expansions require zero `PROTOCOL_VERSION` bumps.
+
+- `vault: BTreeMap<String, DepotCounter>` — monotonic PN-counters
+  (`exported`, `imported`) for the user's personal off-screen Vault.
+- `wanted: Vec<String>` — up to 3 bottleneck item slugs requested from peers.
+- `shipped_to: BTreeMap<(UserId, String), u64>` — cumulative monotonic units
+  shipped to each peer.
+- `received_from: BTreeMap<(UserId, String), u64>` — cumulative monotonic
+  units claimed from each peer (stored in CRDT so a second device never
+  double-claims).
+- `relay_contrib: BTreeMap<String, u64>` — cumulative contributions to the
+  shared 4-friend Daikoku Relay monument.
+- `role_claim: Option<RoleClaim>` — deterministic 4-friend export-specialty
+  claim (`item_slug`, `has_running_line`, `bid_bucket`, `claimed_since_sec`);
+  the `[ Slipstream Comms ]` banter footer is derived purely locally from
+  manifest diffs (zero chat/banter strings cross the wire).
+
+`factory_depot` is included in `view_hash` and preserved across compaction by
+`compact::rebuild` under `ActorId::SERVER`.
+
 ---
 
 ## Transport
@@ -1135,12 +1165,12 @@ for storage because *blobs outlive deployments*; connections don't.
   of decoding misaligned (postcard is positional; a wrong compat entry
   can otherwise succeed with silently wrong values). Today the list is
   **empty**: v7–v10 left it for the frozen arm below when v11 reshaped
-  `SeriesRelations`, v11–v13 left it when v14 inserted `saved_position`, and
+  `SeriesRelations`, v11–v13 left it when v14 inserted `saved_position`,
   v14–v15 left it when v16 reshaped `playlist` and `now_playing` and appended
-  `series_cursor`, `series_count`, and `file_duration`. Policy details in
-  tests/fixtures/README.md.
+  `series_cursor`, `series_count`, and `file_duration`, and v16 left it when
+  v17 appended `factory_depot`. Policy details in tests/fixtures/README.md.
 - **Tagged, frozen older layout**
-  (`FROZEN_LAYOUT_SNAPSHOT_VERSIONS`, today v7–v15): decode through a
+  (`FROZEN_LAYOUT_SNAPSHOT_VERSIONS`, today v7–v16): decode through a
   frozen copy of that layout plus an upgrade, flagged. v11 (2026-08-17)
   appended `short_titles` **inside** `SeriesRelations` — postcard is
   positional, so an old body simply ends where the new field would
@@ -1204,6 +1234,11 @@ for storage because *blobs outlive deployments*; connections don't.
   preserving `watched` and `now_playing`, setting all-watched shows to `N = 0`
   at their next episode, leaving unlinked files untouched) and bumping the
   epoch so upgrading clients adopt the collapsed playlist wholesale.
+  A fourth frozen layout, `CrdtStateV16`, covers v16: v17 (2026-12-23)
+  appended `factory_depot: LwwMap<UserId, FactoryDepotManifest>` immediately
+  before the trailing `protocol_version`. Its upgrade preserves every v16
+  field untouched and leaves `factory_depot` empty. `snapshot-v16.bin` was
+  captured right before the v17 bump.
 - **Tagged, any other version**: hard error naming both versions -- the
   refuse-to-start posture. A deliberate migration adds an explicit
   decode arm for that version; nothing is ever guessed from bytes.

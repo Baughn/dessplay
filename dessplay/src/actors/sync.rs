@@ -238,6 +238,12 @@ pub enum Mutation {
         /// The line to show; `None` clears the register.
         message: Option<MarqueeMessage>,
     },
+    /// Publish this user's Houseguest v2 ("Isako's Workshop") Slipstream depot
+    /// manifest into `CrdtState::factory_depot` (single-writer per `UserId`).
+    SetFactoryDepot {
+        /// Compact manifest with monotonic counters and optional specialty claim.
+        manifest: dessplay_core::FactoryDepotManifest,
+    },
 }
 
 impl Mutation {
@@ -271,6 +277,7 @@ impl Mutation {
             Mutation::SetFileDuration { .. } => "SetFileDuration",
             Mutation::AcknowledgeAbsent { .. } => "AcknowledgeAbsent",
             Mutation::SetMarquee { .. } => "SetMarquee",
+            Mutation::SetFactoryDepot { .. } => "SetFactoryDepot",
         }
     }
 }
@@ -948,6 +955,12 @@ impl SyncActor {
                 vec![self.state.acknowledge_absent(file, user)]
             }
             Mutation::SetMarquee { message } => vec![self.state.set_marquee(actor, ts, message)],
+            Mutation::SetFactoryDepot { manifest } => {
+                vec![
+                    self.state
+                        .set_factory_depot(actor, ts, self.user.clone(), manifest),
+                ]
+            }
         };
 
         for op in ops {

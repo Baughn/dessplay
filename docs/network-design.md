@@ -1,6 +1,6 @@
 # Network Design
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 This document covers connection establishment, wire protocols, relay, and file
 transfer. For the replicated data types built on top of this layer, see
@@ -371,6 +371,45 @@ enum ServerControl {
     /// StateSnapshot. The hash gate is the DB-restore defense: a bare
     /// epoch match must never buy a merge (see Sync Flow).
     SyncStatus { epoch: u64, state_hash: [u8; 32] },
+
+    /// Client -> server (v17, reliable control stream only, non-CRDT):
+    /// deflated input-only diagnostic trace batch (`payload <= 32 KiB`) for
+    /// Houseguest v2 ("Isako's Workshop"). Stored in a bounded in-memory ring
+    /// on the rendezvous server (`2 MiB/user`, `16 MiB` global, `16` LRU
+    /// users, rate-limited per connection) and never written to SQLite or
+    /// broadcast to peers.
+    FactoryTraceBatch {
+        session_id: u64,
+        seq: u32,
+        first_wall_ms: u64,
+        last_wall_ms: u64,
+        payload: Vec<u8>,
+    },
+
+    /// Pre-session diagnostic request (v17, `dessplay --fetch-trace <user>`):
+    /// sent as the very first control frame on a fresh control QUIC
+    /// connection (authenticated by room password + `PROTOCOL_VERSION`). The
+    /// server streams the target user's buffered trace chunks and closes
+    /// without registering a peer, emitting `PeerList`, or touching CRDT
+    /// state — so fetching a trace never disrupts a live session.
+    FetchFactoryTrace {
+        password: String,
+        protocol_version: u32,
+        target: UserId,
+        since_wall_ms: Option<u64>,
+    },
+    /// Server -> client (v17): one buffered trace chunk in response to
+    /// `FetchFactoryTrace`.
+    FactoryTraceDumpChunk {
+        session_id: u64,
+        seq: u32,
+        first_wall_ms: u64,
+        last_wall_ms: u64,
+        payload: Vec<u8>,
+    },
+    /// Server -> client (v17): end-of-stream terminator for
+    /// `FetchFactoryTrace`.
+    FactoryTraceDumpEnd { target: UserId, total_chunks: u32 },
 }
 
 enum Role { Interactive, Seeder }

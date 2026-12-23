@@ -59,6 +59,7 @@ impl UiClient {
             personal_watched: Default::default(),
             link: dessplay::ui::props::LinkStatus::Connected,
             health: Default::default(),
+            sync_adopted: *self.handle.state_adopted.borrow(),
         };
         self.ui.apply_snapshot(snapshot);
     }

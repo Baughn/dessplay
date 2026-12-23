@@ -237,6 +237,10 @@ pub enum BarkEvent {
     RoleClash,
     /// 4-friend specialty yield.
     RoleYield,
+    /// Usurping a stalled peer's specialty after 0 pods in 3 sync cycles.
+    SlackerOverride,
+    /// Nagging a peer for a starved `wanted` item.
+    DemandNag,
     /// Slipstream cargo pod arrived.
     PodDocked,
     /// 100% steady-state break in the Living Space.

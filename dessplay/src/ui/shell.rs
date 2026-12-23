@@ -348,6 +348,10 @@ pub struct UiExit {
     pub houseguest: Option<super::houseguest::Ledger>,
     /// Houseguest v2 ("Isako's Workshop") saved base64 state blob, when dirty.
     pub factory: Option<String>,
+    /// Houseguest v2 final dirty CRDT depot manifest to flush before shutdown.
+    pub factory_manifest: Option<dessplay_core::FactoryDepotManifest>,
+    /// Houseguest v2 final diagnostic trace batch to flush before shutdown.
+    pub factory_trace: Option<crate::factory::trace::RawTraceChunk>,
     /// The pane sizes, when they differ from the ones loaded at startup.
     pub layout: Option<super::layout::LayoutSettings>,
     /// The real date the houseguest was last told (tests check the
@@ -498,6 +502,7 @@ where
     let mut ledger_unsent: Option<super::houseguest::Ledger> = None;
     let mut factory: Option<super::factory_view::FactoryOverlay> = None;
     let mut factory_unsent: Option<String> = None;
+    let mut manifest_unsent: Option<dessplay_core::FactoryDepotManifest> = None;
     // Stills of the film for Osaka's TV (phase 5c D7; Classic only).
     let mut tv = super::tv_feed::TvFeed::default();
     let layout_loaded = ui.layout_settings.clone();
@@ -558,16 +563,38 @@ where
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
                 }
             }
-            if let Some(overlay) = ensure_factory_overlay(&mut ui, &mut factory)
-                && let Some(blob) = overlay.state_to_save(now_millis())
-            {
-                factory_unsent = Some(blob);
+            if let Some(overlay) = ensure_factory_overlay(&mut ui, &mut factory) {
+                let now = now_millis();
+                if let Some(blob) = overlay.state_to_save(now) {
+                    factory_unsent = Some(blob);
+                }
+                if let Some(manifest) = overlay.take_dirty_manifest(now, false) {
+                    manifest_unsent = Some(manifest);
+                }
+                if let Some(chunk) = overlay.take_trace_batch(now, false) {
+                    match actions.try_send(UserAction::SendFactoryTrace(chunk)) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
+                    }
+                }
             }
             if let Some(blob) = factory_unsent.take() {
                 match actions.try_send(UserAction::SaveFactory(blob)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(UserAction::SaveFactory(blob))) => {
                         factory_unsent = Some(blob);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
+                }
+            }
+            if let Some(manifest) = manifest_unsent.take() {
+                match actions.try_send(UserAction::SyncFactoryDepot(manifest)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(UserAction::SyncFactoryDepot(
+                        manifest,
+                    ))) => {
+                        manifest_unsent = Some(manifest);
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => {}
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
@@ -790,12 +817,20 @@ where
     if let Some(classic) = guest.as_mut() {
         take_move_out(&mut ui, classic);
     }
+    let exit_now = now_millis();
     let exit = UiExit {
-        houseguest: guest.as_mut().and_then(|g| g.final_ledger(now_millis())),
+        houseguest: guest.as_mut().and_then(|g| g.final_ledger(exit_now)),
         factory: factory
             .as_mut()
             .and_then(super::factory_view::FactoryOverlay::final_state)
             .or(factory_unsent.take()),
+        factory_manifest: factory
+            .as_mut()
+            .and_then(|o| o.take_dirty_manifest(exit_now, true))
+            .or(manifest_unsent.take()),
+        factory_trace: factory
+            .as_mut()
+            .and_then(|o| o.take_trace_batch(exit_now, true)),
         layout: (ui.layout_settings != layout_loaded).then(|| ui.layout_settings.clone()),
         #[cfg(test)]
         houseguest_date: guest.as_ref().and_then(super::houseguest::Guest::date),
@@ -931,6 +966,8 @@ where
             crate::config::HouseguestMode::FactoryOnPlay
             | crate::config::HouseguestMode::FactoryAlways => {
                 if let Some(overlay) = ensure_factory_overlay(ui, factory) {
+                    let remote = ui.factory_remote_sync();
+                    overlay.sync_remote(&remote, now);
                     let view = ui.factory_view(renderer.image_regions());
                     overlay.paint(frame.buffer_mut(), &view, now);
                 }

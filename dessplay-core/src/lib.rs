@@ -33,5 +33,8 @@ pub mod wire;
 pub use lww::{Lww, LwwCell, resolve, resolve_value};
 pub use playlist::{NewPlaylistEntry, PlaylistEntry};
 pub use series_order::ResolvedPlaylistFile;
-pub use state::{CrdtOp, CrdtState, LwwMap, StateSnapshot, StateView};
+pub use state::{
+    CrdtOp, CrdtState, DepotCounter, FactoryDepotManifest, LwwMap, RoleClaim, StateSnapshot,
+    StateView,
+};
 pub use types::*;

@@ -422,6 +422,13 @@ pub enum UserAction {
     /// Persist the Houseguest v2 ("Isako's Workshop") state blob (local,
     /// base64-encoded postcard under SQLite KV `"factory_state"`).
     SaveFactory(String),
+    /// Publish this user's Houseguest v2 Slipstream depot manifest to
+    /// `CrdtState::factory_depot` via `SyncActor` (coalesced; no immediate
+    /// synchronous UI snapshot refresh).
+    SyncFactoryDepot(dessplay_core::FactoryDepotManifest),
+    /// Send a deflated `<= 32 KiB` Houseguest v2 diagnostic trace batch over
+    /// the reliable control stream (`ServerControl::FactoryTraceBatch`).
+    SendFactoryTrace(crate::factory::trace::RawTraceChunk),
     /// Ask the server for an AniDB name search (results come back as a
     /// UI input).
     AniDbSearch {
