@@ -1,0 +1,577 @@
+// Declarative Houseguest v2 ("Isako's Workshop") catalog.
+// Zero per-item or per-machine logic lives in Rust: every ore, intermediate,
+// logistics piece, machine, tool, living prop, provision, milestone, and bark
+// pool is defined here and validated at startup by `Catalog::load`.
+(
+    starter_kit: (
+        tool: "chalk_pickaxe",
+        workbench: "alcove_workbench",
+        mojos: 2,
+    ),
+
+    // Upper-third chat lexical geology + west-seam deep-bore fallback weights.
+    ores: [
+        (
+            item: "stone",
+            chars: "aeiou.,-_'\"",
+            match_digits: false,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 50,
+            quiet_chat_source: true,
+        ),
+        (
+            item: "iron_ore",
+            chars: "tnrdlbp[]()/\\|",
+            match_digits: false,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 25,
+            quiet_chat_source: false,
+        ),
+        (
+            item: "coal",
+            chars: "shfwm~^*#",
+            match_digits: false,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 25,
+            quiet_chat_source: true,
+        ),
+        (
+            item: "copper_ore",
+            chars: "cgyvk:;+=&@",
+            match_digits: false,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 0,
+            quiet_chat_source: false,
+        ),
+        (
+            item: "zinc_ore",
+            chars: "zxjq$%",
+            match_digits: true,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 0,
+            quiet_chat_source: false,
+        ),
+        (
+            item: "kira_shard",
+            chars: "!?",
+            match_digits: false,
+            match_upper_run: true,
+            match_non_ascii: true,
+            west_seam_weight: 0,
+            quiet_chat_source: false,
+        ),
+    ],
+
+    items: [
+        // --- 6 Raw Chat Ores ---
+        (slug: "stone", name: "Andesite", glyph: '▒', color: "slate", tier: 0, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "iron_ore", name: "Iron Ore", glyph: 'o', color: "rust", tier: 0, export_value: 1, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "coal", name: "Coal", glyph: '▴', color: "ember", tier: 0, export_value: 1, fuel_ticks: 48, placeable: None, provision: None, tradeable: true),
+        (slug: "copper_ore", name: "Copper Ore", glyph: '⠶', color: "copper", tier: 0, export_value: 1, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "zinc_ore", name: "Zinc Ore", glyph: '◊', color: "mint", tier: 0, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "kira_shard", name: "Kira Shard", glyph: '*', color: "kira", tier: 0, export_value: 8, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+
+        // --- 13 Compressed Intermediates ---
+        (slug: "crushed_iron", name: "Crushed Iron", glyph: '⠿', color: "gold_rust", tier: 1, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "crushed_copper", name: "Crushed Copper", glyph: '⠿', color: "copper", tier: 2, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "iron_ingot", name: "Iron Ingot", glyph: '▄', color: "steel", tier: 1, export_value: 4, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "copper_ingot", name: "Copper Ingot", glyph: '▄', color: "copper", tier: 2, export_value: 5, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "andesite_alloy", name: "Andesite Alloy", glyph: '#', color: "warm_slate", tier: 1, export_value: 4, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "cured_belt_strip", name: "Cured Belt Strip", glyph: '~', color: "teal", tier: 1, export_value: 4, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "iron_sheet", name: "Iron Sheet", glyph: '=', color: "silver", tier: 1, export_value: 8, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "copper_sheet", name: "Copper Sheet", glyph: '=', color: "bright_copper", tier: 2, export_value: 10, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "cogwheel", name: "Cogwheel", glyph: '+', color: "ochre", tier: 1, export_value: 12, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "brass_ingot", name: "Brass Ingot", glyph: '▄', color: "brass", tier: 3, export_value: 24, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "precision_mech", name: "Precision Mech", glyph: '%', color: "bright_gold", tier: 3, export_value: 50, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "logic_coil", name: "Logic Coil", glyph: '@', color: "cyan", tier: 4, export_value: 100, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "dennou_core", name: "Dennou Core", glyph: '╬', color: "prism", tier: 4, export_value: 180, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+
+        // --- 5 Physical Logistics Items (Strict 1:1 Conservation) ---
+        (slug: "shaft_segment", name: "Kinetic Shaft", glyph: '╌', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Shaft), provision: None, tradeable: false),
+        (slug: "belt_segment", name: "Andesite Belt", glyph: '─', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Belt(1)), provision: None, tradeable: false),
+        (slug: "tunnel_hood", name: "Tunnel Hood", glyph: '[', color: "steel", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(TunnelEnd), provision: None, tradeable: false),
+        (slug: "splitter_unit", name: "Splitter", glyph: '┼', color: "brass", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Splitter), provision: None, tradeable: false),
+        (slug: "express_belt_segment", name: "Express Belt", glyph: '━', color: "brass", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(Belt(3)), provision: None, tradeable: false),
+
+        // --- Craftable Machine Items (1:1 Placeable) ---
+        (slug: "alcove_workbench", name: "Alcove Workbench", glyph: '╦', color: "slate", tier: 0, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("alcove_workbench")), provision: None, tradeable: false),
+        (slug: "burner_smelter", name: "Burner Smelter", glyph: '▴', color: "ember", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("burner_smelter")), provision: None, tradeable: false),
+        (slug: "storage_crate", name: "Storage Crate", glyph: '▆', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("storage_crate")), provision: None, tradeable: false),
+        (slug: "windmill", name: "Windmill Sail", glyph: '+', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("windmill")), provision: None, tradeable: false),
+        (slug: "mechanical_press", name: "Mechanical Press", glyph: '╦', color: "silver", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("mechanical_press")), provision: None, tradeable: false),
+        (slug: "deployer_assembler", name: "Deployer Assembler", glyph: '╦', color: "brass", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("deployer_assembler")), provision: None, tradeable: false),
+        (slug: "millstone_crusher", name: "Millstone Crusher", glyph: '+', color: "gold_rust", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("millstone_crusher")), provision: None, tradeable: false),
+        (slug: "bulk_washer", name: "Bulk Washer", glyph: '░', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("bulk_washer")), provision: None, tradeable: false),
+        (slug: "gantry_rig", name: "Gantry Rig", glyph: '╤', color: "copper", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("gantry_rig")), provision: None, tradeable: false),
+        (slug: "coal_flywheel", name: "Coal Flywheel", glyph: '+', color: "ember", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("coal_flywheel")), provision: None, tradeable: false),
+        (slug: "slipstream_depot", name: "Slipstream Depot", glyph: '▴', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("slipstream_depot")), provision: None, tradeable: false),
+        (slug: "heated_mixer", name: "Heated Mixer", glyph: 'x', color: "brass", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("heated_mixer")), provision: None, tradeable: false),
+        (slug: "steam_boiler", name: "Steam Boiler", glyph: '░', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("steam_boiler")), provision: None, tradeable: false),
+        (slug: "brass_gantry_rig", name: "Brass Gantry Rig", glyph: '╤', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("brass_gantry_rig")), provision: None, tradeable: false),
+
+        // --- Tools & Mojo Firmware ---
+        (slug: "chalk_pickaxe", name: "Chalk Pickaxe", glyph: '/', color: "cyan", tier: 0, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "kinetic_hand_auger", name: "Kinetic Hand Auger", glyph: '»', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "mojo_directive_v1", name: "Mojo Directive v1", glyph: '@', color: "teal", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "mojo_kira_kernel_v2", name: "Mojo Kira Kernel v2", glyph: '*', color: "prism", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+
+        // --- Credits & Provisions (Zero Tamagotchi Penalties) ---
+        (slug: "credit_scrip", name: "Slipstream Scrip", glyph: 'c', color: "bright_gold", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "canned_coffee", name: "Canned Coffee", glyph: '▄', color: "ember", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 38, duration_ticks: 1200, mojo_boost: false, req_prop: None)), tradeable: false),
+        (slug: "pour_over_tea", name: "Pour-Over Tea", glyph: '▄', color: "teal", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 64, duration_ticks: 1920, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
+        (slug: "cup_ramen", name: "Cup Ramen", glyph: '▄', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 77, duration_ticks: 2400, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
+        (slug: "andagi_parcel", name: "Andagi Parcel", glyph: 'o', color: "gold_rust", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 90, duration_ticks: 2400, mojo_boost: false, req_prop: None)), tradeable: false),
+        (slug: "kirabug_treat", name: "Kirabug Treat", glyph: '*', color: "kira", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 38, duration_ticks: 1800, mojo_boost: true, req_prop: Some("mojo_cushion"))), tradeable: false),
+
+        // --- Living Space Props: Cheap Hand-Crafted -> Mid -> Factory-Forged ---
+        (slug: "crate_planning_table", name: "Planning Table", glyph: '┬', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("crate_planning_table")), provision: None, tradeable: false),
+        (slug: "iron_drafting_desk", name: "Iron Drafting Desk", glyph: '╦', color: "steel", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("iron_drafting_desk")), provision: None, tradeable: false),
+        (slug: "triple_crt_rack", name: "Triple-CRT Rack", glyph: '╬', color: "cyan", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("triple_crt_rack")), provision: None, tradeable: false),
+
+        (slug: "bedroll_pallet", name: "Bedroll Pallet", glyph: '▄', color: "slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("bedroll_pallet")), provision: None, tradeable: false),
+        (slug: "camp_cot", name: "Camp Cot", glyph: '═', color: "steel", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("camp_cot")), provision: None, tradeable: false),
+        (slug: "sage_sofa_futon", name: "Sage Sofa Futon", glyph: '▆', color: "teal", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("sage_sofa_futon")), provision: None, tradeable: false),
+
+        (slug: "coal_oil_lamp", name: "Coal Oil Lamp", glyph: '▴', color: "ember", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("coal_oil_lamp")), provision: None, tradeable: false),
+        (slug: "amber_work_lamp", name: "Amber Work Lamp", glyph: '*', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("amber_work_lamp")), provision: None, tradeable: false),
+        (slug: "electric_strip_light", name: "Electric Strip Light", glyph: '═', color: "silver", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("electric_strip_light")), provision: None, tradeable: false),
+
+        (slug: "corner_provision_stack", name: "Provision Stack", glyph: '▒', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("corner_provision_stack")), provision: None, tradeable: false),
+        (slug: "brass_kettle_bar", name: "Brass Kettle Bar", glyph: '╦', color: "brass", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("brass_kettle_bar")), provision: None, tradeable: false),
+        (slug: "mini_fridge", name: "Mini Fridge", glyph: '█', color: "silver", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("mini_fridge")), provision: None, tradeable: false),
+
+        (slug: "chalk_wallboard", name: "Chalk Wallboard", glyph: '░', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("chalk_wallboard")), provision: None, tradeable: false),
+        (slug: "pointless_bookshelf", name: "Pointless Bookshelf", glyph: '║', color: "gold_rust", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("pointless_bookshelf")), provision: None, tradeable: false),
+        (slug: "relay_globe", name: "Relay Globe", glyph: '@', color: "prism", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("relay_globe")), provision: None, tradeable: false),
+
+        (slug: "handheld_monitor", name: "Handheld Monitor", glyph: '▄', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("handheld_monitor")), provision: None, tradeable: false),
+        (slug: "retro_crt_tv", name: "Retro CRT TV", glyph: '█', color: "bright_copper", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("retro_crt_tv")), provision: None, tradeable: false),
+
+        (slug: "folded_rag", name: "Folded Rag", glyph: '▁', color: "slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("folded_rag")), provision: None, tradeable: false),
+        (slug: "mojo_basket", name: "Mojo Basket", glyph: '▄', color: "warm_slate", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("mojo_basket")), provision: None, tradeable: false),
+        (slug: "mojo_cushion", name: "Mojo Cushion", glyph: '▆', color: "kira", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("mojo_cushion")), provision: None, tradeable: false),
+    ],
+
+    // Every machine has exact single-width Unicode art matching `size`.
+    machines: [
+        (
+            slug: "alcove_workbench",
+            item: "alcove_workbench",
+            size: (4, 2),
+            behavior: Utility(role: Workbench),
+            power_draw_su: 0,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [],
+            art: (idle: ["┌──┐", "└╦▄┘"], active: ["┌..┐", "└╦▄┘"]),
+        ),
+        (
+            slug: "burner_smelter",
+            item: "burner_smelter",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "smelt", speed_q8: 256),
+            power_draw_su: 0,
+            fuel_tag: true,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┌.┐", "└▄┘"], active: ["┌▴┐", "▸▄▸"]),
+        ),
+        (
+            slug: "storage_crate",
+            item: "storage_crate",
+            size: (2, 2),
+            behavior: Storage(slots: 8, stack_limit: 128),
+            power_draw_su: 0,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: Bidir),
+                (rel: (1, 1), dir: East, io: Bidir),
+            ],
+            art: (idle: ["┌┐", "└▆"], active: ["┌┐", "└█"]),
+        ),
+        (
+            slug: "windmill",
+            item: "windmill",
+            size: (3, 2),
+            behavior: Generator(supply_su: 48, rpm_tier: 1, fueled: false),
+            power_draw_su: 0,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [],
+            art: (idle: ["╭+╮", "╰┼╯"], active: ["╭x╮", "╰┼╯"]),
+        ),
+        (
+            slug: "mechanical_press",
+            item: "mechanical_press",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "press", speed_q8: 256),
+            power_draw_su: 16,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┌╦┐", "└=┘"], active: ["┌╩┐", "▸=▸"]),
+        ),
+        (
+            slug: "deployer_assembler",
+            item: "deployer_assembler",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "assemble", speed_q8: 256),
+            power_draw_su: 24,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 0), dir: West, io: In),
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┏╦┓", "┗+┛"], active: ["┏╩┓", "▸+▸"]),
+        ),
+        (
+            slug: "millstone_crusher",
+            item: "millstone_crusher",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "crush", speed_q8: 256),
+            power_draw_su: 16,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┌+┐", "└⠿┘"], active: ["┌x┐", "▸⠿▸"]),
+        ),
+        (
+            slug: "bulk_washer",
+            item: "bulk_washer",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "wash", speed_q8: 256),
+            power_draw_su: 12,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["╔░╗", "╚~╝"], active: ["╔▒╗", "▸~▸"]),
+        ),
+        (
+            slug: "gantry_rig",
+            item: "gantry_rig",
+            size: (3, 2),
+            behavior: ChatMiner(vein_mult: 3, period_ticks: 2, deep_bore_q8: 115),
+            power_draw_su: 24,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["╔╤╗", "╚│╝"], active: ["╔╤╗", "╚▾▸"]),
+        ),
+        (
+            slug: "coal_flywheel",
+            item: "coal_flywheel",
+            size: (3, 2),
+            behavior: Generator(supply_su: 160, rpm_tier: 2, fueled: true),
+            power_draw_su: 0,
+            fuel_tag: true,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+            ],
+            art: (idle: ["╔+╗", "╚▴╝"], active: ["╔x╗", "╚▴╝"]),
+        ),
+        (
+            slug: "slipstream_depot",
+            item: "slipstream_depot",
+            size: (3, 2),
+            behavior: DepotPort(batch_size: 16),
+            power_draw_su: 16,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┏▴┓", "┗▾┛"], active: ["┏▴┓", "▸◊▸"]),
+        ),
+        (
+            slug: "heated_mixer",
+            item: "heated_mixer",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "mix", speed_q8: 256),
+            power_draw_su: 24,
+            fuel_tag: true,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 0), dir: West, io: In),
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["╔+╗", "╚▄╝"], active: ["╔x╗", "▸▄▸"]),
+        ),
+        (
+            slug: "steam_boiler",
+            item: "steam_boiler",
+            size: (3, 2),
+            behavior: Generator(supply_su: 512, rpm_tier: 3, fueled: true),
+            power_draw_su: 0,
+            fuel_tag: true,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+            ],
+            art: (idle: ["┏░┓", "┗▴┛"], active: ["┏▓┓", "┗▴┛"]),
+        ),
+        (
+            slug: "brass_gantry_rig",
+            item: "brass_gantry_rig",
+            size: (3, 2),
+            behavior: ChatMiner(vein_mult: 4, period_ticks: 1, deep_bore_q8: 224),
+            power_draw_su: 48,
+            fuel_tag: false,
+            upgrade_from: Some("gantry_rig"),
+            ports: [
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            art: (idle: ["┏╤┓", "┗║┛"], active: ["┏╤┓", "┗▾▸"]),
+        ),
+    ],
+
+    // Mining tools (hand-held progression).
+    tools: [
+        (slug: "chalk_pickaxe", item: "chalk_pickaxe", mine_ticks: 3, vein_mult: 1, deep_bore_q8: 32, tier: 0),
+        (slug: "kinetic_hand_auger", item: "kinetic_hand_auger", mine_ticks: 1, vein_mult: 2, deep_bore_q8: 64, tier: 1),
+    ],
+
+    // Complete zero-thin-air recipes: painful hand_ticks vs brisk 1-4s machine_ticks.
+    recipes: [
+        // --- Quiet-chat emergency panning & ore crushing/sifting ---
+        (slug: "hand_pan_iron", craft_tag: "bench", inputs: [("stone", 6)], outputs: [("iron_ore", 1)], hand_ticks: Some(32), machine_ticks: 32, tier: 0),
+        (slug: "crush_iron", craft_tag: "crush", inputs: [("iron_ore", 1)], outputs: [("crushed_iron", 1)], hand_ticks: None, machine_ticks: 4, tier: 2),
+        (slug: "crush_copper", craft_tag: "crush", inputs: [("copper_ore", 1)], outputs: [("crushed_copper", 1)], hand_ticks: None, machine_ticks: 4, tier: 2),
+        (slug: "sift_iron", craft_tag: "crush", inputs: [("stone", 3)], outputs: [("crushed_iron", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
+        (slug: "sift_copper", craft_tag: "crush", inputs: [("stone", 5)], outputs: [("crushed_copper", 1)], hand_ticks: None, machine_ticks: 8, tier: 2),
+        (slug: "sift_zinc", craft_tag: "crush", inputs: [("stone", 6), ("coal", 1)], outputs: [("zinc_ore", 1)], hand_ticks: None, machine_ticks: 12, tier: 2),
+
+        // --- Smelting & Washing (Machine-only -> forces Burner Smelter #1) ---
+        (slug: "smelt_iron_raw", craft_tag: "smelt", inputs: [("iron_ore", 4)], outputs: [("iron_ingot", 1)], hand_ticks: None, machine_ticks: 8, tier: 1),
+        (slug: "smelt_iron_crushed", craft_tag: "smelt", inputs: [("crushed_iron", 2)], outputs: [("iron_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
+        (slug: "wash_iron_crushed", craft_tag: "wash", inputs: [("crushed_iron", 2)], outputs: [("iron_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
+        (slug: "smelt_copper_raw", craft_tag: "smelt", inputs: [("copper_ore", 4)], outputs: [("copper_ingot", 1)], hand_ticks: None, machine_ticks: 8, tier: 2),
+        (slug: "smelt_copper_crushed", craft_tag: "smelt", inputs: [("crushed_copper", 2)], outputs: [("copper_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
+        (slug: "wash_copper_crushed", craft_tag: "wash", inputs: [("crushed_copper", 2)], outputs: [("copper_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
+
+        // --- Intermediates (Slow hand-craft vs fast machine-craft) ---
+        (slug: "alloy_hand_or_mix", craft_tag: "mix", inputs: [("stone", 2), ("iron_ingot", 1)], outputs: [("andesite_alloy", 2)], hand_ticks: Some(24), machine_ticks: 6, tier: 1),
+        (slug: "belt_strip_wash", craft_tag: "wash", inputs: [("coal", 2), ("stone", 1)], outputs: [("cured_belt_strip", 2)], hand_ticks: Some(28), machine_ticks: 6, tier: 1),
+        (slug: "press_iron_sheet", craft_tag: "press", inputs: [("iron_ingot", 2)], outputs: [("iron_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 1),
+        (slug: "press_copper_sheet", craft_tag: "press", inputs: [("copper_ingot", 2)], outputs: [("copper_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 2),
+        (slug: "assemble_cogwheel", craft_tag: "assemble", inputs: [("andesite_alloy", 1), ("iron_sheet", 1)], outputs: [("cogwheel", 1)], hand_ticks: Some(32), machine_ticks: 4, tier: 1),
+        (slug: "mix_brass", craft_tag: "mix", inputs: [("copper_ingot", 2), ("zinc_ore", 2)], outputs: [("brass_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 3),
+        (slug: "condense_kira", craft_tag: "mix", inputs: [("zinc_ore", 2), ("copper_sheet", 2), ("coal", 2)], outputs: [("kira_shard", 1)], hand_ticks: None, machine_ticks: 16, tier: 3),
+        (slug: "assemble_precision_mech", craft_tag: "assemble", inputs: [("brass_ingot", 3), ("cogwheel", 2), ("iron_sheet", 3)], outputs: [("precision_mech", 1)], hand_ticks: None, machine_ticks: 8, tier: 3),
+        (slug: "assemble_logic_coil", craft_tag: "assemble", inputs: [("precision_mech", 3), ("copper_sheet", 6), ("kira_shard", 3)], outputs: [("logic_coil", 1)], hand_ticks: None, machine_ticks: 10, tier: 4),
+        (slug: "assemble_dennou_core", craft_tag: "assemble", inputs: [("logic_coil", 4), ("brass_ingot", 8), ("kira_shard", 6)], outputs: [("dennou_core", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
+
+        // --- Physical Logistics Items (1:1 Crafted) ---
+        (slug: "craft_shaft_segment", craft_tag: "assemble", inputs: [("andesite_alloy", 1)], outputs: [("shaft_segment", 2)], hand_ticks: Some(20), machine_ticks: 4, tier: 1),
+        (slug: "craft_belt_segment", craft_tag: "assemble", inputs: [("iron_sheet", 1), ("cured_belt_strip", 1)], outputs: [("belt_segment", 2)], hand_ticks: Some(28), machine_ticks: 4, tier: 1),
+        (slug: "craft_tunnel_hood", craft_tag: "assemble", inputs: [("andesite_alloy", 2), ("belt_segment", 1)], outputs: [("tunnel_hood", 2)], hand_ticks: Some(24), machine_ticks: 4, tier: 1),
+        (slug: "craft_splitter_unit", craft_tag: "assemble", inputs: [("andesite_alloy", 2), ("cogwheel", 1), ("iron_sheet", 1)], outputs: [("splitter_unit", 1)], hand_ticks: Some(28), machine_ticks: 6, tier: 2),
+        (slug: "craft_express_belt", craft_tag: "assemble", inputs: [("belt_segment", 2), ("brass_ingot", 1), ("cogwheel", 1)], outputs: [("express_belt_segment", 2)], hand_ticks: None, machine_ticks: 4, tier: 3),
+
+        // --- Affordable Unit Machines (Built repeatedly from Mall reserve) ---
+        (slug: "craft_burner_smelter", craft_tag: "assemble", inputs: [("stone", 12)], outputs: [("burner_smelter", 1)], hand_ticks: Some(16), machine_ticks: 6, tier: 1),
+        (slug: "craft_storage_crate", craft_tag: "assemble", inputs: [("stone", 4), ("andesite_alloy", 2)], outputs: [("storage_crate", 1)], hand_ticks: Some(16), machine_ticks: 6, tier: 1),
+        (slug: "craft_windmill", craft_tag: "assemble", inputs: [("andesite_alloy", 4), ("iron_sheet", 2), ("cogwheel", 1)], outputs: [("windmill", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 1),
+        (slug: "craft_mechanical_press", craft_tag: "assemble", inputs: [("andesite_alloy", 3), ("iron_ingot", 2), ("cogwheel", 1)], outputs: [("mechanical_press", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 1),
+        (slug: "craft_deployer_assembler", craft_tag: "assemble", inputs: [("andesite_alloy", 6), ("iron_sheet", 6), ("cogwheel", 3)], outputs: [("deployer_assembler", 1)], hand_ticks: Some(32), machine_ticks: 10, tier: 1),
+        (slug: "craft_millstone_crusher", craft_tag: "assemble", inputs: [("stone", 12), ("andesite_alloy", 8), ("cogwheel", 4)], outputs: [("millstone_crusher", 1)], hand_ticks: Some(32), machine_ticks: 10, tier: 2),
+        (slug: "craft_bulk_washer", craft_tag: "assemble", inputs: [("andesite_alloy", 8), ("iron_sheet", 8), ("copper_sheet", 6), ("cogwheel", 4)], outputs: [("bulk_washer", 1)], hand_ticks: Some(36), machine_ticks: 12, tier: 2),
+        (slug: "craft_gantry_rig", craft_tag: "assemble", inputs: [("andesite_alloy", 10), ("iron_sheet", 10), ("cogwheel", 6), ("copper_sheet", 4)], outputs: [("gantry_rig", 1)], hand_ticks: Some(40), machine_ticks: 12, tier: 2),
+        (slug: "craft_coal_flywheel", craft_tag: "assemble", inputs: [("andesite_alloy", 10), ("iron_sheet", 10), ("copper_sheet", 8), ("cogwheel", 6)], outputs: [("coal_flywheel", 1)], hand_ticks: Some(40), machine_ticks: 12, tier: 2),
+        (slug: "craft_slipstream_depot", craft_tag: "assemble", inputs: [("andesite_alloy", 12), ("copper_sheet", 12), ("iron_sheet", 10), ("cogwheel", 6)], outputs: [("slipstream_depot", 1)], hand_ticks: Some(40), machine_ticks: 12, tier: 2),
+        (slug: "craft_heated_mixer", craft_tag: "assemble", inputs: [("andesite_alloy", 12), ("copper_sheet", 12), ("iron_sheet", 10), ("cogwheel", 6)], outputs: [("heated_mixer", 1)], hand_ticks: Some(40), machine_ticks: 12, tier: 3),
+        (slug: "craft_steam_boiler", craft_tag: "assemble", inputs: [("brass_ingot", 12), ("copper_sheet", 12), ("precision_mech", 4)], outputs: [("steam_boiler", 1)], hand_ticks: None, machine_ticks: 16, tier: 3),
+        (slug: "craft_brass_gantry_rig", craft_tag: "assemble", inputs: [("gantry_rig", 1), ("brass_ingot", 12), ("precision_mech", 4)], outputs: [("brass_gantry_rig", 1)], hand_ticks: None, machine_ticks: 16, tier: 3),
+
+        // --- Tools & Mojo Firmware ---
+        (slug: "craft_hand_auger", craft_tag: "assemble", inputs: [("andesite_alloy", 8), ("iron_sheet", 6), ("cogwheel", 4)], outputs: [("kinetic_hand_auger", 1)], hand_ticks: Some(36), machine_ticks: 12, tier: 1),
+        (slug: "craft_mojo_v1", craft_tag: "assemble", inputs: [("copper_sheet", 12), ("cogwheel", 8), ("andesite_alloy", 10)], outputs: [("mojo_directive_v1", 1)], hand_ticks: Some(36), machine_ticks: 12, tier: 2),
+        (slug: "craft_mojo_v2", craft_tag: "assemble", inputs: [("logic_coil", 4), ("precision_mech", 6), ("kira_shard", 6)], outputs: [("mojo_kira_kernel_v2", 1)], hand_ticks: None, machine_ticks: 16, tier: 3),
+
+        // --- Provisions (Ordered with Credit Scrip or Crafted) ---
+        (slug: "order_canned_coffee", craft_tag: "depot_order", inputs: [("credit_scrip", 25)], outputs: [("canned_coffee", 1)], hand_ticks: Some(8), machine_ticks: 4, tier: 2),
+        (slug: "order_pour_over_tea", craft_tag: "depot_order", inputs: [("credit_scrip", 40)], outputs: [("pour_over_tea", 1)], hand_ticks: Some(8), machine_ticks: 4, tier: 3),
+        (slug: "order_cup_ramen", craft_tag: "depot_order", inputs: [("credit_scrip", 65)], outputs: [("cup_ramen", 1)], hand_ticks: Some(8), machine_ticks: 4, tier: 3),
+        (slug: "order_andagi_parcel", craft_tag: "depot_order", inputs: [("credit_scrip", 90)], outputs: [("andagi_parcel", 1)], hand_ticks: Some(8), machine_ticks: 4, tier: 3),
+        (slug: "craft_kirabug_treat", craft_tag: "assemble", inputs: [("kira_shard", 1), ("coal", 2)], outputs: [("kirabug_treat", 1)], hand_ticks: Some(12), machine_ticks: 4, tier: 3),
+
+        // --- Living Space Props: Cheap Hand-Crafted (Night 1) -> Mid -> Factory ---
+        (slug: "craft_crate_planning_table", craft_tag: "bench", inputs: [("stone", 4), ("andesite_alloy", 1)], outputs: [("crate_planning_table", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
+        (slug: "craft_iron_drafting_desk", craft_tag: "assemble", inputs: [("crate_planning_table", 1), ("andesite_alloy", 8), ("iron_sheet", 6)], outputs: [("iron_drafting_desk", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
+        (slug: "craft_triple_crt_rack", craft_tag: "assemble", inputs: [("iron_drafting_desk", 1), ("logic_coil", 4), ("dennou_core", 1), ("copper_sheet", 8)], outputs: [("triple_crt_rack", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
+
+        (slug: "craft_bedroll_pallet", craft_tag: "bench", inputs: [("stone", 4), ("cured_belt_strip", 1)], outputs: [("bedroll_pallet", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
+        (slug: "craft_camp_cot", craft_tag: "assemble", inputs: [("bedroll_pallet", 1), ("iron_sheet", 4), ("cured_belt_strip", 4)], outputs: [("camp_cot", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
+        (slug: "craft_sage_sofa_futon", craft_tag: "assemble", inputs: [("camp_cot", 1), ("brass_ingot", 6), ("cured_belt_strip", 12), ("iron_sheet", 8)], outputs: [("sage_sofa_futon", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+
+        (slug: "craft_coal_oil_lamp", craft_tag: "bench", inputs: [("stone", 2), ("coal", 2)], outputs: [("coal_oil_lamp", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
+        (slug: "craft_amber_work_lamp", craft_tag: "assemble", inputs: [("coal_oil_lamp", 1), ("brass_ingot", 4), ("kira_shard", 2)], outputs: [("amber_work_lamp", 1)], hand_ticks: None, machine_ticks: 10, tier: 3),
+        (slug: "craft_electric_strip_light", craft_tag: "assemble", inputs: [("amber_work_lamp", 1), ("copper_sheet", 8), ("precision_mech", 2)], outputs: [("electric_strip_light", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+
+        (slug: "craft_corner_provision_stack", craft_tag: "bench", inputs: [("stone", 4), ("iron_ingot", 1)], outputs: [("corner_provision_stack", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
+        (slug: "craft_brass_kettle_bar", craft_tag: "assemble", inputs: [("corner_provision_stack", 1), ("copper_sheet", 8), ("brass_ingot", 6)], outputs: [("brass_kettle_bar", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+        (slug: "craft_mini_fridge", craft_tag: "assemble", inputs: [("brass_kettle_bar", 1), ("precision_mech", 4), ("copper_sheet", 12), ("iron_sheet", 12)], outputs: [("mini_fridge", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
+
+        (slug: "craft_chalk_wallboard", craft_tag: "bench", inputs: [("stone", 6), ("andesite_alloy", 2)], outputs: [("chalk_wallboard", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 2),
+        (slug: "craft_pointless_bookshelf", craft_tag: "assemble", inputs: [("andesite_alloy", 10), ("iron_sheet", 8), ("brass_ingot", 4)], outputs: [("pointless_bookshelf", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+        (slug: "craft_relay_globe", craft_tag: "assemble", inputs: [("dennou_core", 1), ("brass_ingot", 6), ("kira_shard", 4)], outputs: [("relay_globe", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
+
+        (slug: "craft_handheld_monitor", craft_tag: "assemble", inputs: [("copper_sheet", 6), ("iron_sheet", 4), ("cogwheel", 2)], outputs: [("handheld_monitor", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
+        (slug: "craft_retro_crt_tv", craft_tag: "assemble", inputs: [("handheld_monitor", 1), ("precision_mech", 4), ("logic_coil", 2), ("copper_sheet", 8)], outputs: [("retro_crt_tv", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
+
+        (slug: "craft_folded_rag", craft_tag: "bench", inputs: [("cured_belt_strip", 1)], outputs: [("folded_rag", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
+        (slug: "craft_mojo_basket", craft_tag: "assemble", inputs: [("folded_rag", 1), ("andesite_alloy", 4), ("cured_belt_strip", 4)], outputs: [("mojo_basket", 1)], hand_ticks: Some(20), machine_ticks: 8, tier: 2),
+        (slug: "craft_mojo_cushion", craft_tag: "assemble", inputs: [("mojo_basket", 1), ("cured_belt_strip", 8), ("brass_ingot", 4), ("kira_shard", 2)], outputs: [("mojo_cushion", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+    ],
+
+    // Slot-bound Living Space props (cheap -> mid -> factory ladder; zero room.rs).
+    living_props: [
+        (slug: "crate_planning_table", slot: Desk, tier: 1, room_tier_req: 1, comfort_pts: 4, upgrade_from: None, glyph: ["┌┬┐", "└┴┘"]),
+        (slug: "iron_drafting_desk", slot: Desk, tier: 2, room_tier_req: 1, comfort_pts: 10, upgrade_from: Some("crate_planning_table"), glyph: ["┌╦┐", "└╩┘"]),
+        (slug: "triple_crt_rack", slot: Desk, tier: 4, room_tier_req: 3, comfort_pts: 24, upgrade_from: Some("iron_drafting_desk"), glyph: ["┏╬┓", "┗╩┛"]),
+
+        (slug: "bedroll_pallet", slot: Bed, tier: 1, room_tier_req: 1, comfort_pts: 4, upgrade_from: None, glyph: ["▄▄▄", "───"]),
+        (slug: "camp_cot", slot: Bed, tier: 2, room_tier_req: 1, comfort_pts: 10, upgrade_from: Some("bedroll_pallet"), glyph: ["╔═╗", "╚═╝"]),
+        (slug: "sage_sofa_futon", slot: Bed, tier: 3, room_tier_req: 2, comfort_pts: 22, upgrade_from: Some("camp_cot"), glyph: ["┏▆┓", "┗═┛"]),
+
+        (slug: "coal_oil_lamp", slot: Light, tier: 1, room_tier_req: 1, comfort_pts: 3, upgrade_from: None, glyph: ["┌▴┐", "└─┘"]),
+        (slug: "amber_work_lamp", slot: Light, tier: 3, room_tier_req: 2, comfort_pts: 12, upgrade_from: Some("coal_oil_lamp"), glyph: ["╭*╮", "└─┘"]),
+        (slug: "electric_strip_light", slot: Light, tier: 3, room_tier_req: 2, comfort_pts: 20, upgrade_from: Some("amber_work_lamp"), glyph: ["═══", "░░░"]),
+
+        (slug: "corner_provision_stack", slot: Pantry, tier: 1, room_tier_req: 1, comfort_pts: 3, upgrade_from: None, glyph: ["▒▄▒", "▒▒▒"]),
+        (slug: "brass_kettle_bar", slot: Pantry, tier: 3, room_tier_req: 2, comfort_pts: 14, upgrade_from: Some("corner_provision_stack"), glyph: ["╔╦╗", "╚▄╝"]),
+        (slug: "mini_fridge", slot: Pantry, tier: 4, room_tier_req: 3, comfort_pts: 24, upgrade_from: Some("brass_kettle_bar"), glyph: ["┏█┓", "┗═┛"]),
+
+        (slug: "chalk_wallboard", slot: Wall, tier: 2, room_tier_req: 1, comfort_pts: 6, upgrade_from: None, glyph: ["┌░┐", "└─┘"]),
+        (slug: "pointless_bookshelf", slot: Wall, tier: 3, room_tier_req: 2, comfort_pts: 12, upgrade_from: Some("chalk_wallboard"), glyph: ["╔║╗", "╚║╝"]),
+        (slug: "relay_globe", slot: Wall, tier: 4, room_tier_req: 3, comfort_pts: 28, upgrade_from: Some("pointless_bookshelf"), glyph: ["┏@┓", "┗┴┛"]),
+
+        (slug: "handheld_monitor", slot: Media, tier: 2, room_tier_req: 2, comfort_pts: 8, upgrade_from: None, glyph: ["┌▄┐", "└─┘"]),
+        (slug: "retro_crt_tv", slot: Media, tier: 4, room_tier_req: 3, comfort_pts: 24, upgrade_from: Some("handheld_monitor"), glyph: ["┏█┓", "┗═┛"]),
+
+        (slug: "folded_rag", slot: Pet, tier: 1, room_tier_req: 1, comfort_pts: 3, upgrade_from: None, glyph: ["▁▁▁", "───"]),
+        (slug: "mojo_basket", slot: Pet, tier: 2, room_tier_req: 1, comfort_pts: 9, upgrade_from: Some("folded_rag"), glyph: ["╭▄╮", "╰─╯"]),
+        (slug: "mojo_cushion", slot: Pet, tier: 3, room_tier_req: 2, comfort_pts: 18, upgrade_from: Some("mojo_basket"), glyph: ["╭▆╮", "╰─╯"]),
+    ],
+
+    // 3 RoomTierDef carve-out stages (large 78x34 vs compact 48x24).
+    room_tiers: [
+        (tier: 1, name: "Mezzanine Alcove", large_size: (16, 7), compact_size: (14, 5)),
+        (tier: 2, name: "Workshop Studio", large_size: (24, 9), compact_size: (16, 5)),
+        (tier: 3, name: "Encoder Sanctum", large_size: (30, 10), compact_size: (18, 5)),
+    ],
+
+    // Multi-night 60-90h ProjectEscrow progression milestones.
+    // Costs are tuned so cumulative solo ROE lands cleanly in [60h, 90h].
+    milestones: [
+        // Week 1 (Hours 1.0 - 7.0 @ ~4,200 ore/hr)
+        (slug: "unlock_auger", name: "Hand Auger", tier: 1, kind: ToolUnlock("kinetic_hand_auger"), bom: [("andesite_alloy", 40), ("iron_sheet", 40), ("cogwheel", 25)], relay_scalable: false),
+        (slug: "unlock_crusher", name: "Millstone Crusher", tier: 2, kind: MachineUnlock("millstone_crusher"), bom: [("stone", 120), ("andesite_alloy", 80), ("cogwheel", 45)], relay_scalable: false),
+        (slug: "unlock_gantry", name: "West-Edge Gantry", tier: 2, kind: MachineUnlock("gantry_rig"), bom: [("andesite_alloy", 400), ("iron_sheet", 450), ("cogwheel", 220), ("copper_sheet", 150)], relay_scalable: false),
+        (slug: "unlock_washer", name: "Bulk Washer", tier: 2, kind: MachineUnlock("bulk_washer"), bom: [("andesite_alloy", 250), ("iron_sheet", 250), ("copper_sheet", 200), ("cogwheel", 120)], relay_scalable: false),
+        (slug: "unlock_depot", name: "Slipstream Depot", tier: 2, kind: MachineUnlock("slipstream_depot"), bom: [("andesite_alloy", 500), ("copper_sheet", 500), ("iron_sheet", 400), ("cogwheel", 250)], relay_scalable: false),
+
+        // Weeks 2-4 / Month 1 (Hours 7.0 - 32.4 @ ~9,000 ore/hr)
+        (slug: "unlock_mojo_v1", name: "Mojo Directive v1", tier: 2, kind: MojoUpgrade(Hauler), bom: [("copper_sheet", 1200), ("cogwheel", 800), ("andesite_alloy", 1000)], relay_scalable: false),
+        (slug: "unlock_flywheel", name: "Coal Flywheel", tier: 2, kind: MachineUnlock("coal_flywheel"), bom: [("andesite_alloy", 1500), ("copper_sheet", 1600), ("iron_sheet", 1500), ("cogwheel", 900)], relay_scalable: false),
+        (slug: "carve_studio", name: "Workshop Studio", tier: 2, kind: RoomCarveOut(2), bom: [("andesite_alloy", 3500), ("iron_sheet", 3000), ("copper_sheet", 2500), ("cogwheel", 1500)], relay_scalable: false),
+        (slug: "unlock_brass", name: "Brass Foundry", tier: 3, kind: MachineUnlock("heated_mixer"), bom: [("andesite_alloy", 2000), ("copper_sheet", 2500), ("iron_sheet", 2000), ("cogwheel", 1000)], relay_scalable: false),
+        (slug: "forge_studio_comforts", name: "Kettle, Sofa & Bookshelf", tier: 3, kind: PropGrant("sage_sofa_futon"), bom: [("copper_sheet", 2000), ("brass_ingot", 2000), ("iron_sheet", 3000), ("cured_belt_strip", 3500), ("andesite_alloy", 2000)], relay_scalable: false),
+        (slug: "relay_stage_1", name: "Daikoku Relay I", tier: 3, kind: RelayStage(1), bom: [("precision_mech", 420)], relay_scalable: true),
+
+        // Months 2-3 (Hours 32.4 - 89.4 solo / ~74h 4p co-op @ ~16,500 ore/hr)
+        (slug: "unlock_brass_gantry", name: "Brass Fortune Gantry", tier: 3, kind: MachineUnlock("brass_gantry_rig"), bom: [("brass_ingot", 2200), ("precision_mech", 450), ("copper_sheet", 2000)], relay_scalable: false),
+        (slug: "unlock_express_bus", name: "Express Belt Bus", tier: 3, kind: ItemUnlock("express_belt_segment"), bom: [("brass_ingot", 1800), ("cogwheel", 1500), ("iron_sheet", 1500), ("cured_belt_strip", 1500)], relay_scalable: false),
+        (slug: "unlock_steam_boiler", name: "Steam Boiler & Lights", tier: 3, kind: MachineUnlock("steam_boiler"), bom: [("brass_ingot", 4500), ("copper_sheet", 4200), ("precision_mech", 900), ("kira_shard", 400)], relay_scalable: false),
+        (slug: "unlock_mojo_v2", name: "Mojo Cushion & Kernel v2", tier: 3, kind: MojoUpgrade(Builder), bom: [("cured_belt_strip", 4000), ("brass_ingot", 2000), ("kira_shard", 900), ("precision_mech", 800), ("logic_coil", 240)], relay_scalable: false),
+        (slug: "relay_stage_2", name: "Daikoku Relay II", tier: 4, kind: RelayStage(2), bom: [("logic_coil", 260)], relay_scalable: true),
+        (slug: "carve_sanctum", name: "Encoder Sanctum", tier: 4, kind: RoomCarveOut(3), bom: [("brass_ingot", 2400), ("precision_mech", 550), ("logic_coil", 220)], relay_scalable: false),
+        (slug: "forge_sanctum_rig", name: "Fridge, CRT TV & Triple-CRT", tier: 4, kind: PropGrant("triple_crt_rack"), bom: [("iron_sheet", 1800), ("copper_sheet", 3300), ("precision_mech", 300), ("logic_coil", 330), ("dennou_core", 50)], relay_scalable: false),
+        (slug: "relay_stage_3", name: "Daikoku Relay III", tier: 4, kind: RelayStage(3), bom: [("dennou_core", 75)], relay_scalable: true),
+        (slug: "relay_stage_4", name: "Daikoku Relay IV", tier: 4, kind: RelayStage(4), bom: [("dennou_core", 115)], relay_scalable: true),
+    ],
+
+    // Data-driven micro-barks (triggered strictly by real sim events).
+    barks: [
+        (event: SlowHandCraft, lines: [
+            "Ten seconds to hammer ONE plate. Caveman engineering.",
+            "My wrists aren't hydraulic. Building a press next.",
+            "Filing gear teeth by hand... embarrassing.",
+            "Riveting belt links one by one. Never again.",
+        ]),
+        (event: HumanGofer, lines: [
+            "I'm an Angoya, not a forklift.",
+            "Third trip hauling ingots by hand. Need belts on this port.",
+            "Carrying coal in my pockets. Unacceptable.",
+        ]),
+        (event: FirstBeltConnected, lines: [
+            "...Finally. Walk yourselves, ingots.",
+            "Belt online. Hands reclaimed.",
+        ]),
+        (event: MojoWrongItem, lines: [
+            "That's andesite, genius. It doesn't burn.",
+            "Read the port header before stuffing rocks in it.",
+            "Mojo, drop the rock. Coal is the black one.",
+        ]),
+        (event: MojoStaleBlink, lines: [
+            "Belt's already live, dummy. Drop the old route.",
+        ]),
+        (event: MojoBump, lines: [
+            "Two-tile aisle and you STILL collide.",
+            "Stop gawking at the kirabug and haul.",
+        ]),
+        (event: MojoWarmNap, lines: [
+            "Up. Not a pillow--I'm routing a shaft there.",
+        ]),
+        (event: Overstress, lines: [
+            "Tch. Under-torqued.",
+            "Shaft stalled. Adding torque.",
+        ]),
+        (event: RoleClash, lines: [
+            "Duplicate tooling is sloppy. I have the SU.",
+            "My furnace is already hot. Bus is mine.",
+        ]),
+        (event: RoleYield, lines: [
+            "Tch. Choke on the slag then. Pivoting lines.",
+            "Fine. Anyone can stamp those. Re-encoding.",
+        ]),
+        (event: PodDocked, lines: [
+            "Packet verified. ...Adequate tolerances.",
+            "Slipstream pod docked. Feeding the press.",
+        ]),
+        (event: SanctumNominal, lines: [
+            "Nominal.",
+            "Throughput holding. Tea break.",
+        ]),
+        (event: BookshelfVanity, lines: [
+            "Hardcover books. Purely decorative. ...Don't ask.",
+        ]),
+        (event: AndagiParcel, lines: [
+            "Misrouted parcel. ...Sweet.",
+        ]),
+    ],
+)

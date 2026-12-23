@@ -9,6 +9,15 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-23
+
+- Added: Opt-in Houseguest v2 ("Isako's Workshop") mode in Settings →
+  Houseguest (`Isako (while playing)` and `Isako (always on)`). Isako mines
+  letters non-destructively from the upper third of chat and builds a
+  data-driven assembly line with her two starter Mojos across the right-hand
+  panes, punching through cleanly whenever you tab into a pane. Osaka remains
+  the default (`Osaka (classic)`).
+
 ## 2026-12-22
 
 - Added: Active Nyaa downloads now show a clickable `[Stop]` button on the

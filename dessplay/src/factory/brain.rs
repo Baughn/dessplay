@@ -1,0 +1,2021 @@
+//! Autonomous engineer AI: Dual-Track Pain-ROI `Director`, cycle-safe
+//! backward-chaining BOM solver, 8-primitive reactive `TaskStack`, automatic
+//! gofer-to-belt handoff, and Day-1 Dumb Mojos → Upgraded Bots inside a single
+//! unified `WorkerPool`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+use crate::factory::catalog::{
+    BarkEvent, Catalog, ItemId, MachineBehavior, MachineId, MilestoneKind, MojoTier, PlaceableKind,
+    PortIo, PropId, RecipeId,
+};
+use crate::factory::chat_mine::{ChatQuarry, ChatScanRow};
+use crate::factory::layout::{
+    PlannedNet, PlannedNode, plan_blueprint, repair_disconnected_kinetics,
+};
+use crate::factory::persist::DepotBridge;
+use crate::factory::world::{
+    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, SurfaceTile, WorkerId, World,
+    compute_zones,
+};
+
+/// Current high-level strategic mode of the Dual-Track `Director`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectorMode {
+    /// Resolving kinetic overstress, fuel drought, or resize evacuation.
+    Emergency,
+    /// Executing active machine-first blueprint ghosts or Pain-ROI automation.
+    #[default]
+    SpeedUpMacro,
+    /// Shipping surplus pods to Slipstream Depot / friends.
+    CoopPod,
+    /// Crafting Living Space props, ordering snacks, or resting in the Sanctum.
+    LifeAndUpkeep,
+}
+
+/// Role of one worker inside the unified `WorkerPool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkerKind {
+    /// Master Encoder Isako (`workers[0]`, full capabilities).
+    Isako,
+    /// Helper bot (`Mojo-1`, `Mojo-2`, optional `Mojo-3` — gated by `world.mojo_tier`).
+    Mojo,
+}
+
+/// Exactly 8 atomic execution primitives (`RimWorld` `Toil`/`FailOn` style).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Task {
+    /// Walk to target cell (steps over belts, navigates around machines).
+    MoveTo(Pos),
+    /// Strike upper-third chat / west seam until `ores_needed` of ore are extracted.
+    MineChat {
+        /// Preferred ore (`None` = any).
+        target_ore: Option<ItemId>,
+        /// Remaining ore units to collect in this trip (prevents 60-cell ping-pong!).
+        ores_needed: u8,
+        /// Hard safety tick cap on this mining burst.
+        ticks_budget: u16,
+        /// Ticks left on current strike.
+        cooldown: u16,
+    },
+    /// Hand-craft `recipe` at the workbench (inputs held inside `active_craft`).
+    HandCraft {
+        /// Recipe to craft.
+        recipe: RecipeId,
+    },
+    /// Consume `1× item` from inventory to materialize a ghost at `pos`.
+    PlaceGhost(Pos),
+    /// Dismantle entity at `pos` (`1:1` refund into inventory).
+    RemoveEntity(Pos),
+    /// Deposit or withdraw items at a machine, crate, depot, or escrow site.
+    Transfer {
+        /// Target machine UID (`None` = macro `ProjectEscrow` site).
+        machine_uid: Option<u32>,
+        /// Item to move.
+        item: ItemId,
+        /// Signed delta (`> 0` deposit into target, `< 0` withdraw to worker).
+        delta: i32,
+        /// Whether depositing into the machine's fuel firebox.
+        as_fuel: bool,
+    },
+    /// Configure a placed processor's active recipe.
+    SetRecipe {
+        /// Target machine UID.
+        machine_uid: u32,
+        /// Recipe to assign.
+        recipe: RecipeId,
+    },
+    /// Cozy rest / Mojo idle bounce / dumb Mojo comedy pause.
+    Rest {
+        /// Resting spot.
+        pos: Pos,
+        /// Optional bark tag on arrival.
+        bark: Option<BarkEvent>,
+        /// Remaining ticks.
+        ticks_left: u16,
+    },
+}
+
+/// One autonomous agent in the unified `WorkerPool` (Isako or a Mojo).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Worker {
+    /// Worker index (`0` = Isako, `1..` = Mojos).
+    pub id: WorkerId,
+    /// Isako vs Mojo capabilities.
+    pub kind: WorkerKind,
+    /// Current grid coordinate (`world.zones.living.contains(pos)` drives threshold switch!).
+    pub pos: Pos,
+    /// Unbounded distinct-slug personal inventory (`BTreeMap` prevents slot-full softlocks).
+    pub inventory: BTreeMap<ItemId, u32>,
+    /// Equipped mining tool item (`Some(chalk_pickaxe)` / `Some(kinetic_hand_auger)` for Isako).
+    pub equipped_tool: Option<ItemId>,
+    /// In-progress hand craft holding consumed inputs (`Δ = 0` on cancel!).
+    pub active_craft: Option<ActiveCraft>,
+    /// LIFO reactive execution stack.
+    pub stack: Vec<Task>,
+    /// Ticks spent walking fractional step (Day-1 Mojos waddle at `0.5×` speed).
+    pub move_accum: u8,
+}
+
+impl Worker {
+    /// Total carried units across all slugs.
+    pub fn carried_total(&self) -> u32 {
+        self.inventory.values().copied().sum()
+    }
+
+    /// Add `qty` of `item` to worker inventory.
+    pub fn add_item(&mut self, item: ItemId, qty: u32) {
+        if qty > 0 {
+            *self.inventory.entry(item).or_insert(0) += qty;
+        }
+    }
+
+    /// Remove up to `qty` of `item` from worker inventory, returning actual removed.
+    pub fn take_item(&mut self, item: ItemId, qty: u32) -> u32 {
+        let Some(slot) = self.inventory.get_mut(&item) else {
+            return 0;
+        };
+        let take = (*slot).min(qty);
+        *slot -= take;
+        if *slot == 0 {
+            self.inventory.remove(&item);
+        }
+        take
+    }
+
+    /// Count held units of `item`.
+    pub fn count(&self, item: ItemId) -> u32 {
+        self.inventory.get(&item).copied().unwrap_or(0)
+    }
+}
+
+/// Rolling-window pain telemetry & unified `WorkerPool` state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Brain {
+    /// Unified pool: `workers[0]` = Isako, `workers[1..]` = Mojos.
+    pub workers: Vec<Worker>,
+    /// Current `Director` strategic mode.
+    pub mode: DirectorMode,
+    /// Human-readable active micro-goal summary (for header / trace inspector).
+    pub active_goal_label: String,
+    /// Rolling-window hand-craft counts per recipe (decays periodically so old
+    /// recipes never overflow or permanently dominate Pain-ROI).
+    pub recent_hand_crafts: BTreeMap<RecipeId, u64>,
+    /// Rolling-window manual gofer trips per machine UID.
+    pub recent_gofer_trips: BTreeMap<u32, u64>,
+    /// Rolling-window manual mining ticks.
+    pub recent_mine_ticks: u64,
+    /// Last gofered `(source_uid, dest_uid, item)` for Day-1 Mojo Copycat-Crumb.
+    pub last_gofer_hint: Option<(Option<u32>, u32, ItemId)>,
+    /// Cooldown ticks before emitting another complaint bark.
+    pub bark_cooldown: u16,
+    /// Tick of last `Director` strategic re-evaluation (hysteresis).
+    pub last_director_tick: u64,
+    /// Locked automation recipe target (incumbency anti-thrash lock).
+    pub locked_automation: Option<MachineId>,
+    /// True once Isako has celebrated her very first connected belt.
+    pub celebrated_first_belt: bool,
+    /// Accumulated ticks waiting for next Depot export batch.
+    pub depot_export_accum: u16,
+}
+
+impl Brain {
+    /// Initialize Day-1 `WorkerPool`: Isako with `chalk_pickaxe` + 2 starter Mojos.
+    pub fn new(catalog: &Catalog, world: &World) -> Self {
+        let start = world.zones.threshold;
+        let mut workers = Vec::with_capacity(1 + usize::from(catalog.starter_kit.starter_mojos));
+        workers.push(Worker {
+            id: 0,
+            kind: WorkerKind::Isako,
+            pos: start,
+            inventory: BTreeMap::new(),
+            equipped_tool: Some(catalog.starter_kit.tool_item),
+            active_craft: None,
+            stack: Vec::new(),
+            move_accum: 0,
+        });
+        for i in 0..catalog.starter_kit.starter_mojos {
+            workers.push(Worker {
+                id: 1 + i,
+                kind: WorkerKind::Mojo,
+                pos: Pos::new(
+                    start.x.saturating_sub(u16::from(i) + 1),
+                    start.y.min(world.height.saturating_sub(1)),
+                ),
+                inventory: BTreeMap::new(),
+                equipped_tool: None,
+                active_craft: None,
+                stack: Vec::new(),
+                move_accum: 0,
+            });
+        }
+        Self {
+            workers,
+            mode: DirectorMode::SpeedUpMacro,
+            active_goal_label: "Bootstrap Smelter".to_string(),
+            recent_hand_crafts: BTreeMap::new(),
+            recent_gofer_trips: BTreeMap::new(),
+            recent_mine_ticks: 0,
+            last_gofer_hint: None,
+            bark_cooldown: 0,
+            last_director_tick: 0,
+            locked_automation: None,
+            celebrated_first_belt: false,
+            depot_export_accum: 0,
+        }
+    }
+
+    /// Tally all items currently held by workers (inventory + tools + in-progress hand-crafts)
+    /// for [`World::assert_conservation`].
+    pub fn conservation_counts(&self) -> BTreeMap<ItemId, u64> {
+        let mut counts: BTreeMap<ItemId, u64> = BTreeMap::new();
+        for w in &self.workers {
+            for (&id, &qty) in &w.inventory {
+                *counts.entry(id).or_insert(0) += u64::from(qty);
+            }
+            if let Some(tool) = w.equipped_tool {
+                *counts.entry(tool).or_insert(0) += 1;
+            }
+            if let Some(ac) = &w.active_craft {
+                for &(id, qty) in &ac.held_inputs {
+                    *counts.entry(id).or_insert(0) += u64::from(qty);
+                }
+            }
+        }
+        counts
+    }
+
+    /// Step the Dual-Track Director, automated ChatMiners, ProjectEscrow sweeps,
+    /// and every worker in `WorkerPool` by 1 tick (`4 Hz`).
+    pub fn step(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        quarry: &mut ChatQuarry,
+        chat_rows: &[ChatScanRow],
+        depot: &mut dyn DepotBridge,
+        rng: &mut impl Rng,
+    ) {
+        self.bark_cooldown = self.bark_cooldown.saturating_sub(1);
+
+        // Advance chalk reveal sweep cursor smoothly across both ghost planes.
+        let total_ghosts = world.total_ghosts();
+        if usize::from(world.chalk_revealed) < total_ghosts {
+            world.chalk_revealed = world
+                .chalk_revealed
+                .saturating_add(6)
+                .min(total_ghosts as u16);
+        }
+
+        // Decay rolling-window telemetry every 240 ticks (60s) so early recipes
+        // never overflow or dominate Pain-ROI permanently.
+        if world.tick > 0 && world.tick.is_multiple_of(240) {
+            for v in self.recent_hand_crafts.values_mut() {
+                *v /= 2;
+            }
+            for v in self.recent_gofer_trips.values_mut() {
+                *v /= 2;
+            }
+            self.recent_mine_ticks /= 2;
+        }
+
+        // Step autonomous West-Edge ChatMiner rigs (Gantry / Brass Gantry).
+        self.step_chat_miners(catalog, world, quarry, chat_rows);
+
+        // Step Slipstream Depot batch exports & continuous surplus sweep into ProjectEscrow.
+        self.step_depot_and_escrow(catalog, world, depot);
+
+        // Ensure macro_project is initialized once Night-1 T1 core is running.
+        self.ensure_macro_project(catalog, world);
+
+        // Re-evaluate Dual-Track Director on boundaries or every 20 ticks (5s).
+        let isako_idle = self.workers.first().is_some_and(|w| w.stack.is_empty());
+        if isako_idle || world.tick.saturating_sub(self.last_director_tick) >= 20 {
+            self.run_director(catalog, world, depot);
+            self.last_director_tick = world.tick;
+        }
+
+        // Assign tasks to any idle worker in the unified pool (Isako first, then Mojos).
+        let n_workers = self.workers.len();
+        for wid in 0..n_workers {
+            if self.workers[wid].stack.is_empty() {
+                if self.workers[wid].kind == WorkerKind::Isako {
+                    self.assign_isako_task(catalog, world);
+                } else {
+                    self.assign_mojo_task(wid, catalog, world, rng);
+                }
+            }
+            self.step_worker(wid, catalog, world, quarry, chat_rows);
+        }
+    }
+
+    fn step_chat_miners(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        quarry: &mut ChatQuarry,
+        chat_rows: &[ChatScanRow],
+    ) {
+        let uids: Vec<u32> = world.machines.keys().copied().collect();
+        for uid in uids {
+            let Some((kind, pos, target_ore, net_id, disabled)) = world
+                .machines
+                .get(&uid)
+                .map(|m| (m.kind, m.pos, m.target_ore, m.network_id, m.disabled))
+            else {
+                continue;
+            };
+            if disabled {
+                continue;
+            }
+            let def = catalog.machine(kind);
+            let MachineBehavior::ChatMiner {
+                vein_mult,
+                period_ticks,
+                deep_bore_q8,
+            } = def.behavior
+            else {
+                continue;
+            };
+            let net = world
+                .networks
+                .get(usize::from(net_id))
+                .copied()
+                .unwrap_or_default();
+            if net.overstressed || net.rpm_tier == 0 {
+                continue;
+            }
+            let Some(m) = world.machines.get_mut(&uid) else {
+                continue;
+            };
+            let out_total: u32 = m.outputs.values().copied().sum();
+            if out_total >= 32 {
+                m.blocked_ticks = m.blocked_ticks.saturating_add(1);
+                continue;
+            }
+            if m.miner_cooldown > 0 {
+                m.miner_cooldown -= 1;
+                continue;
+            }
+            m.miner_cooldown = period_ticks.saturating_sub(1);
+            if let Some(hit) =
+                quarry.mine_strike(catalog, chat_rows, target_ore, vein_mult, deep_bore_q8)
+            {
+                *m.outputs.entry(hit.item).or_insert(0) += hit.qty;
+                *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
+                world.push_fx(
+                    pos,
+                    FxKind::Strike {
+                        chat_cell: hit.chat_cell,
+                    },
+                    2,
+                );
+            }
+        }
+    }
+
+    fn step_depot_and_escrow(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        depot: &mut dyn DepotBridge,
+    ) {
+        // 1. Sweep surplus above operational_reserve into active ProjectEscrow!
+        if let Some(mut escrow) = world.macro_project.take() {
+            let needed_items: Vec<(ItemId, u32)> = escrow
+                .required
+                .keys()
+                .filter_map(|&id| {
+                    let rem = escrow.remaining(id);
+                    (rem > 0).then_some((id, rem))
+                })
+                .collect();
+
+            for (item, mut rem) in needed_items {
+                let reserve = operational_reserve(catalog, item);
+                // Sweep surplus from Storage crates first (keeps belts moving!).
+                for m in world.machines.values_mut() {
+                    if rem == 0 {
+                        break;
+                    }
+                    if !matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. } | MachineBehavior::DepotPort { .. }
+                    ) {
+                        continue;
+                    }
+                    let have = m.inputs.get(&item).copied().unwrap_or(0);
+                    let surplus = have.saturating_sub(reserve);
+                    let take = surplus.min(rem);
+                    if take > 0 {
+                        if let Some(slot) = m.inputs.get_mut(&item) {
+                            *slot -= take;
+                        }
+                        *escrow.delivered.entry(item).or_insert(0) += take;
+                        rem -= take;
+                    }
+                }
+                // Sweep surplus from Isako's inventory above reserve.
+                if rem > 0
+                    && let Some(isako) = self.workers.first_mut()
+                {
+                    let have = isako.count(item);
+                    let surplus = have.saturating_sub(reserve);
+                    let take = surplus.min(rem);
+                    if take > 0 {
+                        isako.take_item(item, take);
+                        *escrow.delivered.entry(item).or_insert(0) += take;
+                        rem -= take;
+                    }
+                }
+                // Pull from off-screen Vault if available.
+                if rem > 0 && depot.available(catalog, item) > 0 {
+                    let pulled = depot.import_item(catalog, item, rem.min(32));
+                    if pulled > 0 {
+                        *world.ledger.depot_imported.entry(item).or_insert(0) += u64::from(pulled);
+                        *escrow.delivered.entry(item).or_insert(0) += pulled;
+                    }
+                }
+            }
+
+            if escrow.is_complete() {
+                self.complete_milestone(catalog, world, depot, escrow);
+            } else {
+                world.macro_project = Some(escrow);
+            }
+        }
+
+        // 2. Periodic DepotPort surplus export -> Vault + credit_scrip.
+        self.depot_export_accum = self.depot_export_accum.saturating_add(1);
+        if self.depot_export_accum >= 40 {
+            self.depot_export_accum = 0;
+            let mut exported_any: Vec<(ItemId, u32)> = Vec::new();
+            for m in world.machines.values_mut() {
+                let MachineBehavior::DepotPort { batch_size } = catalog.machine(m.kind).behavior
+                else {
+                    continue;
+                };
+                let candidates: Vec<(ItemId, u32)> = m
+                    .inputs
+                    .iter()
+                    .filter(|&(&id, &q)| catalog.item(id).tradeable && q >= u32::from(batch_size))
+                    .map(|(&id, &q)| (id, q))
+                    .collect();
+                for (id, _) in candidates {
+                    let take = u32::from(batch_size);
+                    if let Some(slot) = m.inputs.get_mut(&id)
+                        && *slot >= take
+                    {
+                        *slot -= take;
+                        exported_any.push((id, take));
+                    }
+                }
+            }
+            for (id, qty) in exported_any {
+                let credits = depot.export_item(catalog, id, qty);
+                *world.ledger.depot_exported.entry(id).or_insert(0) += u64::from(qty);
+                if credits > 0
+                    && let Some(isako) = self.workers.first_mut()
+                {
+                    isako.add_item(catalog.credit_item, credits);
+                    *world
+                        .ledger
+                        .recipe_out
+                        .entry(catalog.credit_item)
+                        .or_insert(0) += u64::from(credits);
+                }
+            }
+        }
+    }
+
+    fn complete_milestone(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        depot: &mut dyn DepotBridge,
+        escrow: ProjectEscrow,
+    ) {
+        let ms = catalog.milestone(escrow.milestone);
+        // Delivered escrow items are permanently consumed by the completed milestone/relay.
+        for (&id, &qty) in &escrow.delivered {
+            *world.ledger.relay_sent.entry(id).or_insert(0) += u64::from(qty);
+            if ms.relay_scalable {
+                depot.record_relay(catalog, id, qty);
+            }
+        }
+        world.completed_milestones.insert(escrow.milestone);
+
+        match ms.kind {
+            MilestoneKind::ToolUnlock(tool_item) => {
+                if let Some(isako) = self.workers.first_mut() {
+                    if let Some(old_tool) = isako.equipped_tool.replace(tool_item) {
+                        isako.add_item(old_tool, 1);
+                    }
+                    *world.ledger.recipe_out.entry(tool_item).or_insert(0) += 1;
+                }
+            }
+            MilestoneKind::MachineUnlock(mid) => {
+                world.unlocked_machines.insert(mid);
+            }
+            MilestoneKind::ItemUnlock(_) => {}
+            MilestoneKind::MojoUpgrade(tier) => {
+                world.mojo_tier = world.mojo_tier.max(tier);
+                if tier == MojoTier::Builder && self.workers.len() < 4 {
+                    let start = world.zones.threshold;
+                    self.workers.push(Worker {
+                        id: self.workers.len() as WorkerId,
+                        kind: WorkerKind::Mojo,
+                        pos: start,
+                        inventory: BTreeMap::new(),
+                        equipped_tool: None,
+                        active_craft: None,
+                        stack: Vec::new(),
+                        move_accum: 0,
+                    });
+                }
+            }
+            MilestoneKind::RoomCarveOut(rt) => {
+                world.room_tier = world.room_tier.max(rt);
+                world.zones = compute_zones(catalog, world.width, world.height, world.room_tier);
+                world.relocate_workbench_into_living(catalog);
+            }
+            MilestoneKind::PropGrant(prop_id) => {
+                let prop = catalog.prop(prop_id);
+                if let Some(old_prop) = world.living_props.insert(prop.slot, prop_id)
+                    && let Some(isako) = self.workers.first_mut()
+                {
+                    isako.add_item(catalog.prop(old_prop).item, 1);
+                }
+                *world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
+            }
+            MilestoneKind::RelayStage(_) => {}
+        }
+        self.active_goal_label = format!("Completed {}", ms.name);
+    }
+
+    fn ensure_macro_project(&mut self, catalog: &Catalog, world: &mut World) {
+        if world.macro_project.is_some() {
+            return;
+        }
+        // Start multi-night milestones once basic Smelter + Press + Assembler exist.
+        let has_basics = catalog
+            .machine_id("burner_smelter")
+            .is_some_and(|m| world.machine_count(m) > 0)
+            && catalog
+                .machine_id("mechanical_press")
+                .is_some_and(|m| world.machine_count(m) > 0)
+            && catalog
+                .machine_id("deployer_assembler")
+                .is_some_and(|m| world.machine_count(m) > 0);
+        if !has_basics {
+            return;
+        }
+        if let Some(next_ms) = catalog
+            .milestones
+            .iter()
+            .find(|ms| !world.completed_milestones.contains(&ms.id))
+        {
+            let mut required = BTreeMap::new();
+            for &(id, qty) in &next_ms.bom {
+                required.insert(id, qty);
+            }
+            world.macro_project = Some(ProjectEscrow {
+                milestone: next_ms.id,
+                required,
+                delivered: BTreeMap::new(),
+                site_pos: world.workbench_pos(catalog),
+            });
+        }
+    }
+
+    /// Dual-Track Director: Emergency -> Pain-ROI SpeedUpMacro -> LifeAndUpkeep.
+    fn run_director(&mut self, catalog: &Catalog, world: &mut World, _depot: &dyn DepotBridge) {
+        // 1. Emergency: kinetic overstress (scoped strictly to actually overstressed networks!).
+        if world.networks.iter().any(|n| n.overstressed) {
+            self.mode = DirectorMode::Emergency;
+            self.active_goal_label = "Recover Kinetic Overstress".to_string();
+            // Temporarily disable highest-SU consumer ON an overstressed network.
+            if let Some(uid) = world
+                .machines
+                .values()
+                .filter(|m| {
+                    !m.disabled
+                        && catalog.machine(m.kind).power_draw_su > 0
+                        && world
+                            .networks
+                            .get(usize::from(m.network_id))
+                            .is_some_and(|n| n.overstressed)
+                })
+                .max_by_key(|m| catalog.machine(m.kind).power_draw_su)
+                .map(|m| m.uid)
+                && let Some(m) = world.machines.get_mut(&uid)
+            {
+                m.disabled = true;
+            }
+            // If any kinetic machine is isolated on a 0-SU network while generators exist,
+            // self-heal by re-routing missing underfloor shafts!
+            let has_gen = world.machines.values().any(|m| {
+                matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Generator { .. }
+                )
+            });
+            if has_gen && world.kinetic_ghosts.is_empty() {
+                repair_disconnected_kinetics(catalog, world);
+            }
+            if self.bark_cooldown == 0 {
+                let pos = self.workers.first().map(|w| w.pos).unwrap_or_default();
+                world.emit_bark(catalog, pos, BarkEvent::Overstress);
+                self.bark_cooldown = 120;
+            }
+            return;
+        }
+        // Re-enable disabled machines once SU headroom is restored, or repair disconnected shafts.
+        let mut any_disconnected = false;
+        for m in world.machines.values_mut() {
+            let draw = catalog.machine(m.kind).power_draw_su;
+            if draw == 0 {
+                continue;
+            }
+            let net = world
+                .networks
+                .get(usize::from(m.network_id))
+                .copied()
+                .unwrap_or_default();
+            if m.disabled && net.supply_su >= net.demand_su.saturating_add(draw) {
+                m.disabled = false;
+            } else if net.supply_su == 0 {
+                any_disconnected = true;
+            }
+        }
+        if any_disconnected
+            && world.kinetic_ghosts.is_empty()
+            && world.machines.values().any(|m| {
+                matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Generator { .. }
+                )
+            })
+        {
+            repair_disconnected_kinetics(catalog, world);
+        }
+
+        if world
+            .ghosts
+            .values()
+            .any(|g| matches!(g, GhostOp::DeconstructSurface))
+        {
+            self.mode = DirectorMode::Emergency;
+            self.active_goal_label = "Evacuate Clipped Machines".to_string();
+            return;
+        }
+
+        // 2. If active ghosts exist on either plane, finish building them (Generator -> Shaft -> Machine -> Belt).
+        if !world.ghosts.is_empty() || !world.kinetic_ghosts.is_empty() {
+            self.mode = DirectorMode::SpeedUpMacro;
+            return;
+        }
+
+        // 3. Pain-ROI Automation Scoring (emergently builds Smelter -> Press -> Belts -> Assembler -> Unlocked T2/T3).
+        if let Some((goal_name, nodes, nets)) =
+            self.select_next_automation_blueprint(catalog, world)
+        {
+            let belt_item = catalog.belt_t1_item;
+            let report = plan_blueprint(catalog, world, nodes, &nets, belt_item);
+            if report.ghosts_emitted > 0 {
+                self.mode = DirectorMode::SpeedUpMacro;
+                self.active_goal_label = goal_name;
+                return;
+            }
+        }
+
+        // 4. Life & Upkeep: cheap Night-1 furniture & snacks when core line is humming.
+        self.mode = DirectorMode::LifeAndUpkeep;
+        if let Some(escrow) = &world.macro_project {
+            let ms = catalog.milestone(escrow.milestone);
+            self.active_goal_label = format!("{} ({}%)", ms.name, escrow.progress_bps() / 100);
+        } else {
+            self.active_goal_label = "Tend Workshop".to_string();
+        }
+    }
+
+    /// Algorithmic Pain-ROI candidate selector (zero hardcoded script — scores
+    /// recipes from `catalog.ron` `hand_ticks` vs `machine_ticks` + rolling demand).
+    fn select_next_automation_blueprint(
+        &mut self,
+        catalog: &Catalog,
+        world: &World,
+    ) -> Option<(String, Vec<PlannedNode>, Vec<PlannedNet>)> {
+        let mut nodes: Vec<PlannedNode> = Vec::new();
+        let mut nets: Vec<PlannedNet> = Vec::new();
+
+        // Keep all currently placed non-workbench machines in the plan.
+        let mut machine_to_node: BTreeMap<u32, usize> = BTreeMap::new();
+        for (&uid, m) in &world.machines {
+            if m.kind == catalog.starter_kit.workbench_machine {
+                continue;
+            }
+            let layer = match catalog.machine(m.kind).behavior {
+                MachineBehavior::ChatMiner { .. } | MachineBehavior::Generator { .. } => 0,
+                MachineBehavior::Processor { .. } => 1,
+                MachineBehavior::Storage { .. } | MachineBehavior::DepotPort { .. } => 2,
+                MachineBehavior::Utility { .. } => 0,
+            };
+            let idx = nodes.len();
+            nodes.push(PlannedNode {
+                kind: m.kind,
+                recipe: m.recipe,
+                target_ore: m.target_ore,
+                layer,
+            });
+            machine_to_node.insert(uid, idx);
+        }
+
+        // Score every unlocked Processor archetype by rolling Pain-ROI in u64,
+        // strictly filtering to recipes whose inputs are producible with currently unlocked machines!
+        let producible = world.producible_items(catalog);
+        let mut best_candidate: Option<(u64, MachineId, RecipeId, u8)> = None;
+        for m in &catalog.machines {
+            if !world.unlocked_machines.contains(&m.id) {
+                continue;
+            }
+            let MachineBehavior::Processor { craft_tag, .. } = m.behavior else {
+                continue;
+            };
+            if world.machine_count(m.id) > 0 {
+                continue;
+            }
+            // Pick highest-ROI recipe served by this processor tag whose inputs are producible.
+            for r in catalog.recipes.iter().filter(|r| {
+                r.craft_tag == craft_tag && r.inputs.iter().all(|(id, _)| producible.contains(id))
+            }) {
+                let hand = u64::from(r.hand_ticks.unwrap_or(999));
+                let gain = hand.saturating_sub(u64::from(r.machine_ticks));
+                let rolling = self.recent_hand_crafts.get(&r.id).copied().unwrap_or(0) + 1;
+                let machine_cost = self.estimate_hand_ticks(catalog, m.item, 1).max(1);
+                let mut roi = gain.saturating_mul(rolling).saturating_mul(100) / machine_cost;
+                // Machine-only T1 recipes (smelting) get strong natural dominance without hardcoding.
+                if r.hand_ticks.is_none() && r.tier <= 1 {
+                    roi = roi.saturating_mul(4);
+                }
+                // Favor T1 bootstrap before T2/T3 while floor is small.
+                roi /= u64::from(r.tier.max(1));
+                if self.locked_automation == Some(m.id) {
+                    roi = roi.saturating_mul(2);
+                }
+                if best_candidate.is_none_or(|(b, _, _, _)| roi > b) {
+                    best_candidate = Some((roi, m.id, r.id, r.tier.min(3)));
+                }
+            }
+        }
+
+        // Also check if an existing Smelter -> Press edge needs belts routed!
+        if world.belt_count() == 0 {
+            let smelter_node = nodes
+                .iter()
+                .position(|n| catalog.machine(n.kind).slug == "burner_smelter");
+            let press_node = nodes
+                .iter()
+                .position(|n| catalog.machine(n.kind).slug == "mechanical_press");
+            if let (Some(sn), Some(pn)) = (smelter_node, press_node)
+                && let Some(ingot) = catalog.item_id("iron_ingot")
+            {
+                nets.push(PlannedNet {
+                    src: sn,
+                    dst: pn,
+                    item: ingot,
+                });
+                return Some(("Route Smelter -> Press Belt".to_string(), nodes, nets));
+            }
+        }
+
+        // Add storage crate once Assembler is up (Mall operational reserve!).
+        if let Some(crate_id) = catalog.machine_id("storage_crate")
+            && world.machine_count(crate_id) == 0
+            && catalog
+                .machine_id("deployer_assembler")
+                .is_some_and(|a| world.machine_count(a) > 0)
+        {
+            nodes.push(PlannedNode {
+                kind: crate_id,
+                recipe: None,
+                target_ore: None,
+                layer: 2,
+            });
+            return Some(("Build Mall Storage Crate".to_string(), nodes, nets));
+        }
+
+        // Add autonomous ChatMiner / DepotPort as soon as unlocked.
+        for slug in ["gantry_rig", "slipstream_depot"] {
+            if let Some(mid) = catalog.machine_id(slug)
+                && world.unlocked_machines.contains(&mid)
+                && world.machine_count(mid) == 0
+            {
+                let target_ore = if slug == "gantry_rig" {
+                    catalog.item_id("iron_ore")
+                } else {
+                    None
+                };
+                nodes.push(PlannedNode {
+                    kind: mid,
+                    recipe: None,
+                    target_ore,
+                    layer: if slug == "gantry_rig" { 0 } else { 2 },
+                });
+                return Some((format!("Build {}", catalog.machine(mid).slug), nodes, nets));
+            }
+        }
+
+        if let Some((_, mid, rid, layer)) = best_candidate {
+            self.locked_automation = Some(mid);
+            let new_idx = nodes.len();
+            nodes.push(PlannedNode {
+                kind: mid,
+                recipe: Some(rid),
+                target_ore: None,
+                layer,
+            });
+            // Connect any existing upstream producer matching an input of `rid`.
+            let rdef = catalog.recipe(rid);
+            for &(in_item, _) in &rdef.inputs {
+                if let Some(src_idx) = nodes.iter().position(|n| {
+                    n.recipe.is_some_and(|sr| {
+                        catalog
+                            .recipe(sr)
+                            .outputs
+                            .iter()
+                            .any(|&(o, _)| o == in_item)
+                    })
+                }) {
+                    nets.push(PlannedNet {
+                        src: src_idx,
+                        dst: new_idx,
+                        item: in_item,
+                    });
+                }
+            }
+            let _ = machine_to_node;
+            return Some((
+                format!("Automate {}", catalog.recipe(rid).slug),
+                nodes,
+                nets,
+            ));
+        }
+
+        None
+    }
+
+    fn estimate_hand_ticks(&self, catalog: &Catalog, item: ItemId, qty: u32) -> u64 {
+        let Some(r) = catalog
+            .recipes_producing(item)
+            .find(|r| r.hand_ticks.is_some())
+        else {
+            return u64::from(qty) * 40;
+        };
+        let base = u64::from(r.hand_ticks.unwrap_or(24));
+        let in_sum: u64 = r
+            .inputs
+            .iter()
+            .map(|&(id, iq)| u64::from(iq) * if catalog.item(id).tier == 0 { 4 } else { 20 })
+            .sum();
+        base.saturating_add(in_sum).saturating_mul(u64::from(qty))
+    }
+
+    /// Assign the next concrete reactive task stack for Isako (`workers[0]`).
+    fn assign_isako_task(&mut self, catalog: &Catalog, world: &mut World) {
+        // 1. Cheap Night-1 makeshift Living Space props (install right after Press so the
+        //    alcove visibly warms up on Night 1 without blocking emergency/power/machine ghosts!).
+        let has_press = catalog
+            .machine_id("mechanical_press")
+            .is_some_and(|p| world.machine_count(p) > 0);
+        let has_urgent_ghost = world
+            .ghosts
+            .values()
+            .chain(world.kinetic_ghosts.values())
+            .any(|g| g.build_priority(catalog) <= 3);
+        if has_press
+            && !has_urgent_ghost
+            && world.living_props.len() < 3
+            && let Some(prop_id) = next_affordable_living_prop(catalog, world)
+        {
+            let prop_item = catalog.prop(prop_id).item;
+            if self.workers[0].count(prop_item) >= 1 {
+                let target = world.zones.threshold;
+                self.workers[0].take_item(prop_item, 1);
+                let slot = catalog.prop(prop_id).slot;
+                if let Some(old) = world.living_props.insert(slot, prop_id) {
+                    self.workers[0].add_item(catalog.prop(old).item, 1);
+                }
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Rest {
+                    pos: target,
+                    bark: Some(if catalog.prop(prop_id).slug == "pointless_bookshelf" {
+                        BarkEvent::BookshelfVanity
+                    } else {
+                        BarkEvent::SanctumNominal
+                    }),
+                    ticks_left: 4,
+                });
+                w.stack.push(Task::MoveTo(target));
+                return;
+            }
+            let mut visited = BTreeSet::new();
+            if self.push_resolve_need(catalog, world, prop_item, 1, &mut visited) {
+                return;
+            }
+        }
+
+        // 2. Execute highest-priority unreserved ghost across both surface & kinetic planes
+        //    (Deconstruct=0 -> Generator=1 -> Shaft=2 -> Machine=3 -> Belt/Tunnel/Splitter=4).
+        let next_ghost: Option<(Pos, GhostOp)> = world
+            .ghosts
+            .iter()
+            .chain(world.kinetic_ghosts.iter())
+            .filter(|&(pos, _)| !world.reserved.contains_key(pos))
+            .min_by_key(|&(_, g)| g.build_priority(catalog))
+            .map(|(&p, g)| (p, g.clone()));
+
+        if let Some((gpos, ghost)) = next_ghost {
+            match ghost {
+                GhostOp::DeconstructSurface => {
+                    world.reserved.insert(gpos, 0);
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::RemoveEntity(gpos));
+                    w.stack.push(Task::MoveTo(gpos));
+                    return;
+                }
+                _ => {
+                    if let Some(req_item) = ghost.required_item(catalog) {
+                        if self.workers[0].count(req_item) >= 1 {
+                            world.reserved.insert(gpos, 0);
+                            let w = &mut self.workers[0];
+                            w.stack.push(Task::PlaceGhost(gpos));
+                            w.stack.push(Task::MoveTo(gpos));
+                            return;
+                        }
+                        let mut visited = BTreeSet::new();
+                        if self.push_resolve_need(catalog, world, req_item, 1, &mut visited) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Feed active macro_project's most-needed remaining item!
+        if let Some((need_item, need_rem)) = world.macro_project.as_ref().and_then(|e| {
+            e.required
+                .keys()
+                .filter_map(|&id| {
+                    let rem = e.remaining(id);
+                    (rem > 0).then_some((id, rem))
+                })
+                .next()
+        }) {
+            let batch = need_rem.min(4);
+            let mut visited = BTreeSet::new();
+            if self.push_resolve_need(catalog, world, need_item, batch, &mut visited) {
+                return;
+            }
+        }
+
+        // 4. Otherwise tend any unbelted (NEEDS_GOFER) hungry machine, or take a short Living break.
+        if self.push_gofer_hungry_machine(catalog, world) {
+            return;
+        }
+
+        let rest_pos = world.zones.threshold;
+        self.workers[0].stack.push(Task::Rest {
+            pos: rest_pos,
+            bark: Some(BarkEvent::SanctumNominal),
+            ticks_left: 12,
+        });
+        self.workers[0].stack.push(Task::MoveTo(rest_pos));
+    }
+
+    /// Cycle-safe backward-chaining BOM solver: pushes tasks onto `workers[0].stack`
+    /// to obtain `qty` of `item` (using crates, machines, gofer bursts, hand-crafts, or chat mining).
+    fn push_resolve_need(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        item: ItemId,
+        qty: u32,
+        visited: &mut BTreeSet<ItemId>,
+    ) -> bool {
+        let have = self.workers[0].count(item);
+        if have >= qty {
+            return true;
+        }
+        if !visited.insert(item) {
+            return false;
+        }
+        let missing = qty - have;
+
+        // A. Pull from any placed machine's output buffer or Storage crate (or dead-end partial belt!).
+        if let Some((uid, pos, avail)) = world
+            .machines
+            .values()
+            .filter_map(|m| {
+                let out = m.outputs.get(&item).copied().unwrap_or(0);
+                if out > 0 {
+                    return Some((m.uid, m.pos, out));
+                }
+                if matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Storage { .. }
+                ) {
+                    let stored = m.inputs.get(&item).copied().unwrap_or(0);
+                    if stored > 0 {
+                        return Some((m.uid, m.pos, stored));
+                    }
+                }
+                None
+            })
+            .next()
+        {
+            let take = avail.min(missing).min(16) as i32;
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(uid),
+                item,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(pos));
+            return true;
+        }
+
+        // B. Pull from partial incomplete belt dead-end tail if item sits stalled on a belt.
+        if let Some(bpos) = find_stalled_belt_item(world, item) {
+            // Pull 1 unit directly into worker on arrival via MoveTo + transfer.
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: None,
+                item,
+                delta: -1,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(bpos));
+            return true;
+        }
+
+        // C. If a placed, powered Processor produces `item` (or can be configured to), gofer-feed it!
+        if let Some(need) = find_processor_for_item(catalog, world, item) {
+            if world.machines.get(&need.uid).and_then(|m| m.recipe) != Some(need.recipe) {
+                self.workers[0].stack.push(Task::SetRecipe {
+                    machine_uid: need.uid,
+                    recipe: need.recipe,
+                });
+                self.workers[0].stack.push(Task::MoveTo(need.pos));
+                return true;
+            }
+            if need.needs_fuel {
+                let burst = 4u32;
+                if self.workers[0].count(need.fuel_item) >= 1 {
+                    let dep = self.workers[0].count(need.fuel_item).min(burst) as i32;
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::Transfer {
+                        machine_uid: Some(need.uid),
+                        item: need.fuel_item,
+                        delta: dep,
+                        as_fuel: true,
+                    });
+                    w.stack.push(Task::MoveTo(need.pos));
+                    return true;
+                }
+                return self.push_resolve_need(catalog, world, need.fuel_item, burst, visited);
+            }
+            if let Some((in_item, burst_qty)) = need.missing_input {
+                if self.workers[0].count(in_item) >= 1 {
+                    let dep = self.workers[0].count(in_item).min(burst_qty) as i32;
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::Transfer {
+                        machine_uid: Some(need.uid),
+                        item: in_item,
+                        delta: dep,
+                        as_fuel: false,
+                    });
+                    w.stack.push(Task::MoveTo(need.pos));
+                    return true;
+                }
+                return self.push_resolve_need(catalog, world, in_item, burst_qty, visited);
+            }
+            // Machine is already fed & actively crafting: brief wait nearby.
+            self.workers[0].stack.push(Task::Rest {
+                pos: need.pos,
+                bark: None,
+                ticks_left: 4,
+            });
+            return true;
+        }
+
+        // D. Hand-craftable recipe? Prefer lowest-tier hand-craftable recipe (avoiding emergency
+        //    6-stone panning when raw iron_ore is directly mineable!).
+        let is_raw_ore = catalog.ores.iter().any(|o| o.item == item);
+        if !is_raw_ore
+            && let Some(r) = catalog
+                .recipes_producing(item)
+                .filter(|r| r.hand_ticks.is_some())
+                .min_by_key(|r| r.tier)
+        {
+            for &(in_id, in_qty) in &r.inputs {
+                if self.workers[0].count(in_id) < in_qty {
+                    return self.push_resolve_need(catalog, world, in_id, in_qty, visited);
+                }
+            }
+            let wb = world.workbench_pos(catalog);
+            let w = &mut self.workers[0];
+            w.stack.push(Task::HandCraft { recipe: r.id });
+            w.stack.push(Task::MoveTo(wb));
+            return true;
+        }
+
+        // E. Raw chat ore -> mine upper-third chat / west seam!
+        if is_raw_ore {
+            let mine_pos = Pos::new(
+                1.min(world.width.saturating_sub(1)),
+                (world.height / 6).max(1),
+            );
+            let ores_needed = missing.clamp(4, 12) as u8;
+            let w = &mut self.workers[0];
+            w.stack.push(Task::MineChat {
+                target_ore: Some(item),
+                ores_needed,
+                ticks_budget: 96,
+                cooldown: 0,
+            });
+            w.stack.push(Task::MoveTo(mine_pos));
+            return true;
+        }
+
+        // F. Machine-only item whose Processor doesn't exist yet -> request blueprint for it!
+        if let Some(r) = catalog.recipes_producing(item).min_by_key(|r| r.tier)
+            && let Some(proc_def) = catalog.processor_for_tag(r.craft_tag)
+            && world.unlocked_machines.contains(&proc_def.id)
+        {
+            let mut nodes = vec![PlannedNode {
+                kind: proc_def.id,
+                recipe: Some(r.id),
+                target_ore: None,
+                layer: r.tier.min(3),
+            }];
+            for m in world.machines.values() {
+                if m.kind != catalog.starter_kit.workbench_machine {
+                    nodes.push(PlannedNode {
+                        kind: m.kind,
+                        recipe: m.recipe,
+                        target_ore: m.target_ore,
+                        layer: 0,
+                    });
+                }
+            }
+            plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
+            return self.push_resolve_need(catalog, world, proc_def.item, 1, visited);
+        }
+
+        false
+    }
+
+    fn push_gofer_hungry_machine(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let uids: Vec<u32> = world.machines.keys().copied().collect();
+        for uid in uids {
+            let Some((kind, pos, recipe, fuel_qty, fuel_left)) = world
+                .machines
+                .get(&uid)
+                .map(|m| (m.kind, m.pos, m.recipe, m.fuel_qty, m.fuel_ticks_left))
+            else {
+                continue;
+            };
+            let def = catalog.machine(kind);
+            if def.fuel_tag && fuel_qty < 2 && fuel_left < 16 {
+                let coal = catalog.coal_item;
+                if self.workers[0].count(coal) >= 1 {
+                    let dep = self.workers[0].count(coal).min(6) as i32;
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::Transfer {
+                        machine_uid: Some(uid),
+                        item: coal,
+                        delta: dep,
+                        as_fuel: true,
+                    });
+                    w.stack.push(Task::MoveTo(pos));
+                    return true;
+                }
+                let mut visited = BTreeSet::new();
+                return self.push_resolve_need(catalog, world, coal, 4, &mut visited);
+            }
+            if let Some(rid) = recipe {
+                // Only gofer ports that have NO live connected belt!
+                let unbelted = world
+                    .machines
+                    .get(&uid)
+                    .map(|m| {
+                        m.world_ports(catalog, world.width, world.height)
+                            .iter()
+                            .any(|&(cell, _, dir, io)| {
+                                io == PortIo::In && !world.port_is_belted(cell, dir, io)
+                            })
+                    })
+                    .unwrap_or(false);
+                if !unbelted {
+                    continue;
+                }
+                let r = catalog.recipe(rid);
+                for &(in_id, iq) in &r.inputs {
+                    let have_in = world
+                        .machines
+                        .get(&uid)
+                        .and_then(|m| m.inputs.get(&in_id).copied())
+                        .unwrap_or(0);
+                    if have_in < iq.max(2) {
+                        let burst = iq.saturating_mul(2).clamp(4, 6);
+                        if self.workers[0].count(in_id) >= 1 {
+                            let dep = self.workers[0].count(in_id).min(burst) as i32;
+                            let w = &mut self.workers[0];
+                            w.stack.push(Task::Transfer {
+                                machine_uid: Some(uid),
+                                item: in_id,
+                                delta: dep,
+                                as_fuel: false,
+                            });
+                            w.stack.push(Task::MoveTo(pos));
+                            return true;
+                        }
+                        let mut visited = BTreeSet::new();
+                        return self.push_resolve_need(catalog, world, in_id, burst, &mut visited);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Unified `WorkerPool` task assignment for Mojos (`MojoTier::Dumb` → `Hauler` → `Builder`).
+    /// Zero second AI; structurally unable to grief Isako's inventory or operational reserve!
+    fn assign_mojo_task(
+        &mut self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &mut World,
+        rng: &mut impl Rng,
+    ) {
+        let tier = world.mojo_tier;
+        let carry_cap: u32 = match tier {
+            MojoTier::Dumb => 1,
+            MojoTier::Hauler => 4,
+            MojoTier::Builder => 8,
+        };
+        let isako_pos = self.workers[0].pos;
+        let mojo_pos = self.workers[wid].pos;
+
+        // First: if Mojo is already holding an item (e.g. after a cancelled transfer or mistake),
+        // return it cleanly to a hungry consumer, nearest Storage crate, or Isako (100% mass-conserved!).
+        if let Some((&held_item, &held_qty)) = self.workers[wid].inventory.iter().next() {
+            // Try feeding a burner if holding coal.
+            if held_item == catalog.coal_item
+                && let Some((uid, pos)) = world
+                    .machines
+                    .values()
+                    .find(|m| catalog.machine(m.kind).fuel_tag && m.fuel_qty < 6)
+                    .map(|m| (m.uid, m.pos))
+            {
+                self.workers[wid].stack.push(Task::Transfer {
+                    machine_uid: Some(uid),
+                    item: held_item,
+                    delta: held_qty as i32,
+                    as_fuel: true,
+                });
+                self.workers[wid].stack.push(Task::MoveTo(pos));
+                return;
+            }
+            // Otherwise return to nearest Storage crate or hand to Isako.
+            if let Some((uid, pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    )
+                })
+                .map(|m| (m.uid, m.pos))
+            {
+                self.workers[wid].stack.push(Task::Transfer {
+                    machine_uid: Some(uid),
+                    item: held_item,
+                    delta: held_qty as i32,
+                    as_fuel: false,
+                });
+                self.workers[wid].stack.push(Task::MoveTo(pos));
+                return;
+            }
+            // Hand directly back to Isako cleanly.
+            self.workers[wid].take_item(held_item, held_qty);
+            self.workers[0].add_item(held_item, held_qty);
+            return;
+        }
+
+        // Day-1 Dumb Mojo controlled comedy (~8% seeded chance, 100% conserved, 0% griefing!).
+        if tier == MojoTier::Dumb && rng.random_range(0u8..100) < 8 {
+            // WrongItemBonk: bounce to a burner carrying a harmless rock-mistake FX.
+            if let Some(smelter_pos) = world
+                .machines
+                .values()
+                .find(|m| catalog.machine(m.kind).fuel_tag && m.pos.manhattan(isako_pos) <= 12)
+                .map(|m| m.pos)
+            {
+                world.push_fx(smelter_pos, FxKind::MojoBonk, 4);
+                if self.bark_cooldown == 0 {
+                    world.emit_bark(catalog, isako_pos, BarkEvent::MojoWrongItem);
+                    self.bark_cooldown = 120;
+                }
+                self.workers[wid].stack.push(Task::Rest {
+                    pos: smelter_pos,
+                    bark: None,
+                    ticks_left: 6,
+                });
+                self.workers[wid].stack.push(Task::MoveTo(smelter_pos));
+                return;
+            }
+            // Otherwise distracted bounce / warm nap.
+            self.workers[wid].stack.push(Task::Rest {
+                pos: mojo_pos,
+                bark: None,
+                ticks_left: 8,
+            });
+            return;
+        }
+
+        // Builder tier: build unreserved belt/shaft ghosts from Mall crate stock!
+        if tier == MojoTier::Builder
+            && let Some((gpos, req_item)) = world
+                .kinetic_ghosts
+                .iter()
+                .chain(world.ghosts.iter())
+                .find_map(|(&p, g)| {
+                    if world.reserved.contains_key(&p) {
+                        return None;
+                    }
+                    if !matches!(
+                        g,
+                        GhostOp::BuildBelt { .. }
+                            | GhostOp::BuildShaft { .. }
+                            | GhostOp::BuildTunnel { .. }
+                    ) {
+                        return None;
+                    }
+                    let item = g.required_item(catalog)?;
+                    let reserve = operational_reserve(catalog, item);
+                    let has_crate_stock = world.machines.values().any(|m| {
+                        matches!(
+                            catalog.machine(m.kind).behavior,
+                            MachineBehavior::Storage { .. }
+                        ) && m.inputs.get(&item).copied().unwrap_or(0) > reserve
+                    });
+                    has_crate_stock.then_some((p, item))
+                })
+            && let Some((crate_uid, crate_pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    ) && m.inputs.get(&req_item).copied().unwrap_or(0)
+                        > operational_reserve(catalog, req_item)
+                })
+                .map(|m| (m.uid, m.pos))
+        {
+            world.reserved.insert(gpos, self.workers[wid].id);
+            let w = &mut self.workers[wid];
+            w.stack.push(Task::PlaceGhost(gpos));
+            w.stack.push(Task::MoveTo(gpos));
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(crate_uid),
+                item: req_item,
+                delta: -1,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(crate_pos));
+            return;
+        }
+
+        // Coal-Boy / Copycat-Crumb: haul coal from unreserved crate/output to hungry burner.
+        let leash: u16 = if tier == MojoTier::Dumb { 12 } else { u16::MAX };
+        let coal = catalog.coal_item;
+        if let Some((dst_uid, dst_pos)) = world
+            .machines
+            .values()
+            .find(|m| {
+                catalog.machine(m.kind).fuel_tag
+                    && m.fuel_qty < 2
+                    && m.pos.manhattan(isako_pos) <= leash
+            })
+            .map(|m| (m.uid, m.pos))
+            && let Some((src_uid, src_pos, avail)) = world.machines.values().find_map(|m| {
+                if m.uid == dst_uid {
+                    return None;
+                }
+                let q = m.outputs.get(&coal).copied().unwrap_or(0);
+                if q > 0 {
+                    return Some((m.uid, m.pos, q));
+                }
+                if matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Storage { .. }
+                ) {
+                    let sq = m.inputs.get(&coal).copied().unwrap_or(0);
+                    let reserve = operational_reserve(catalog, coal);
+                    if sq > reserve {
+                        return Some((m.uid, m.pos, sq - reserve));
+                    }
+                }
+                None
+            })
+        {
+            let take = avail.min(carry_cap) as i32;
+            let w = &mut self.workers[wid];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(dst_uid),
+                item: coal,
+                delta: take,
+                as_fuel: true,
+            });
+            w.stack.push(Task::MoveTo(dst_pos));
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(src_uid),
+                item: coal,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(src_pos));
+            return;
+        }
+
+        // Idle wander near threshold / Isako.
+        let rest = if mojo_pos.manhattan(isako_pos) > 8 {
+            isako_pos
+        } else {
+            world.zones.threshold
+        };
+        self.workers[wid].stack.push(Task::Rest {
+            pos: rest,
+            bark: None,
+            ticks_left: 10,
+        });
+        if mojo_pos != rest {
+            self.workers[wid].stack.push(Task::MoveTo(rest));
+        }
+    }
+
+    /// Advance the top task on `workers[wid].stack` by 1 tick with cheap `still_valid` guards.
+    fn step_worker(
+        &mut self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &mut World,
+        quarry: &mut ChatQuarry,
+        chat_rows: &[ChatScanRow],
+    ) {
+        let Some(top) = self.workers[wid].stack.last().cloned() else {
+            return;
+        };
+
+        match top {
+            Task::MoveTo(target) => {
+                // Day-1 Dumb Mojos waddle at 0.5x speed unless kirabug-boosted.
+                if self.workers[wid].kind == WorkerKind::Mojo
+                    && world.mojo_tier == MojoTier::Dumb
+                    && world.mojo_buff_ticks == 0
+                {
+                    self.workers[wid].move_accum = self.workers[wid].move_accum.wrapping_add(1);
+                    if self.workers[wid].move_accum % 2 == 1 {
+                        return;
+                    }
+                }
+                let cur = self.workers[wid].pos;
+                if cur == target {
+                    self.workers[wid].stack.pop();
+                    return;
+                }
+                let nx = if cur.x < target.x {
+                    cur.x + 1
+                } else if cur.x > target.x {
+                    cur.x - 1
+                } else {
+                    cur.x
+                };
+                let ny = if cur.y < target.y {
+                    cur.y + 1
+                } else if cur.y > target.y {
+                    cur.y - 1
+                } else {
+                    cur.y
+                };
+                self.workers[wid].pos = Pos::new(
+                    nx.min(world.width.saturating_sub(1)),
+                    ny.min(world.height.saturating_sub(1)),
+                );
+            }
+
+            Task::MineChat {
+                target_ore,
+                ores_needed,
+                ticks_budget,
+                cooldown,
+            } => {
+                self.recent_mine_ticks = self.recent_mine_ticks.saturating_add(1);
+                if ticks_budget <= 1 {
+                    self.workers[wid].stack.pop();
+                    return;
+                }
+                if let Some(Task::MineChat {
+                    ticks_budget: b, ..
+                }) = self.workers[wid].stack.last_mut()
+                {
+                    *b -= 1;
+                }
+                if cooldown > 0 {
+                    if let Some(Task::MineChat { cooldown: c, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *c -= 1;
+                    }
+                    return;
+                }
+                let tool = self.workers[wid]
+                    .equipped_tool
+                    .and_then(|it| catalog.tool_by_item(it));
+                let mine_ticks = tool.map_or(3, |t| t.mine_ticks);
+                let vein_mult = tool.map_or(1, |t| t.vein_mult);
+                // Match design doc T0 0.5 ore/s (128 Q8 per 3-tick strike = 0.5 ore/strike).
+                let deep_bore_q8 = tool.map_or(128, |t| t.deep_bore_q8.saturating_mul(4).max(128));
+
+                let mut got_target = 0u8;
+                if let Some(hit) =
+                    quarry.mine_strike(catalog, chat_rows, target_ore, vein_mult, deep_bore_q8)
+                {
+                    self.workers[wid].add_item(hit.item, hit.qty);
+                    *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
+                    let pos = self.workers[wid].pos;
+                    world.push_fx(
+                        pos,
+                        FxKind::Strike {
+                            chat_cell: hit.chat_cell,
+                        },
+                        2,
+                    );
+                    if target_ore.is_none() || target_ore == Some(hit.item) {
+                        got_target = hit.qty.min(u32::from(u8::MAX)) as u8;
+                    }
+                }
+                if ores_needed <= got_target {
+                    self.workers[wid].stack.pop();
+                } else if let Some(Task::MineChat {
+                    ores_needed: rem,
+                    cooldown: c,
+                    ..
+                }) = self.workers[wid].stack.last_mut()
+                {
+                    *rem = rem.saturating_sub(got_target);
+                    *c = mine_ticks.saturating_sub(1);
+                }
+            }
+
+            Task::HandCraft { recipe } => {
+                let r = catalog.recipe(recipe);
+                let Some(hand_ticks) = r.hand_ticks else {
+                    self.workers[wid].stack.pop();
+                    return;
+                };
+                if self.workers[wid].active_craft.is_none() {
+                    // Verify inputs and lock them inside ActiveCraft (100% conserved!).
+                    let has_all = r
+                        .inputs
+                        .iter()
+                        .all(|&(id, q)| self.workers[wid].count(id) >= q);
+                    if !has_all {
+                        self.workers[wid].stack.pop();
+                        return;
+                    }
+                    let mut held = Vec::with_capacity(r.inputs.len());
+                    for &(id, q) in &r.inputs {
+                        self.workers[wid].take_item(id, q);
+                        held.push((id, q));
+                    }
+                    self.workers[wid].active_craft = Some(ActiveCraft {
+                        recipe,
+                        held_inputs: held,
+                        remaining_q8: u32::from(hand_ticks) << 8,
+                    });
+                    *self.recent_hand_crafts.entry(recipe).or_insert(0) += 1;
+                    if hand_ticks >= 24 && self.bark_cooldown == 0 {
+                        let pos = self.workers[wid].pos;
+                        world.emit_bark(catalog, pos, BarkEvent::SlowHandCraft);
+                        self.bark_cooldown = 120;
+                    }
+                }
+                if let Some(ac) = self.workers[wid].active_craft.as_mut() {
+                    ac.remaining_q8 = ac.remaining_q8.saturating_sub(u32::from(world.focus_q8));
+                    if ac.remaining_q8 == 0
+                        && let Some(done) = self.workers[wid].active_craft.take()
+                    {
+                        for (id, q) in done.held_inputs {
+                            *world.ledger.recipe_in.entry(id).or_insert(0) += u64::from(q);
+                        }
+                        for &(oid, oq) in &r.outputs {
+                            self.workers[wid].add_item(oid, oq);
+                            *world.ledger.recipe_out.entry(oid).or_insert(0) += u64::from(oq);
+                        }
+                        self.workers[wid].stack.pop();
+                    }
+                }
+            }
+
+            Task::PlaceGhost(gpos) => {
+                let wid_id = self.workers[wid].id;
+                world.reserved.remove(&gpos);
+                // Pick the highest-priority pending ghost at `gpos` across both planes.
+                let use_kinetic = match (world.ghosts.get(&gpos), world.kinetic_ghosts.get(&gpos)) {
+                    (Some(sg), Some(kg)) => kg.build_priority(catalog) < sg.build_priority(catalog),
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                let ghost_opt = if use_kinetic {
+                    world.kinetic_ghosts.remove(&gpos)
+                } else {
+                    world.ghosts.remove(&gpos)
+                };
+                let Some(ghost) = ghost_opt else {
+                    self.workers[wid].stack.pop();
+                    return;
+                };
+                let Some(req_item) = ghost.required_item(catalog) else {
+                    self.workers[wid].stack.pop();
+                    return;
+                };
+                if self.workers[wid].count(req_item) < 1 {
+                    if use_kinetic {
+                        world.kinetic_ghosts.insert(gpos, ghost);
+                    } else {
+                        world.ghosts.insert(gpos, ghost);
+                    }
+                    self.workers[wid].stack.pop();
+                    return;
+                }
+                let placed = match ghost.clone() {
+                    GhostOp::BuildMachine {
+                        kind,
+                        recipe,
+                        target_ore,
+                    } => world
+                        .place_machine_raw(catalog, kind, gpos, recipe, target_ore)
+                        .is_some(),
+                    GhostOp::BuildBelt {
+                        dir,
+                        tier,
+                        backing_item,
+                    } => {
+                        if let Some(c) = world.cell_mut(gpos)
+                            && matches!(c.surface, SurfaceTile::Empty)
+                        {
+                            c.surface = SurfaceTile::Belt {
+                                dir,
+                                tier,
+                                backing_item,
+                                item: None,
+                            };
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    GhostOp::BuildShaft { horiz, vert } => {
+                        match world.cell_mut(gpos).map(|c| &mut c.kinetic) {
+                            Some(slot @ KineticTile::None) => {
+                                *slot = KineticTile::Shaft {
+                                    horiz,
+                                    vert,
+                                    backing_item: catalog.shaft_item,
+                                };
+                                true
+                            }
+                            Some(KineticTile::Shaft {
+                                horiz: eh,
+                                vert: ev,
+                                ..
+                            }) => {
+                                // Merge axis flags cleanly without consuming an extra shaft item!
+                                *eh |= horiz;
+                                *ev |= vert;
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
+                    GhostOp::BuildTunnel { dir, role, span } => {
+                        if let Some(c) = world.cell_mut(gpos)
+                            && matches!(c.surface, SurfaceTile::Empty)
+                        {
+                            c.surface = SurfaceTile::Tunnel {
+                                dir,
+                                role,
+                                span,
+                                backing_item: catalog.tunnel_item,
+                                item: None,
+                            };
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    GhostOp::BuildSplitter { dir, filter } => {
+                        if let Some(c) = world.cell_mut(gpos)
+                            && matches!(c.surface, SurfaceTile::Empty)
+                        {
+                            c.surface = SurfaceTile::Splitter {
+                                dir,
+                                filter,
+                                toggle: false,
+                                backing_item: catalog.splitter_item,
+                                item: None,
+                            };
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    GhostOp::DeconstructSurface => false,
+                };
+                if placed {
+                    self.workers[wid].take_item(req_item, 1);
+                    world.push_fx(gpos, FxKind::CompileFlash, 2);
+                    if !self.celebrated_first_belt
+                        && matches!(ghost, GhostOp::BuildBelt { .. })
+                        && world.belt_count() >= 4
+                    {
+                        self.celebrated_first_belt = true;
+                        world.emit_bark(catalog, gpos, BarkEvent::FirstBeltConnected);
+                    }
+                }
+                let _ = wid_id;
+                self.workers[wid].stack.pop();
+            }
+
+            Task::RemoveEntity(pos) => {
+                world.reserved.remove(&pos);
+                world.ghosts.remove(&pos);
+                let mut refund = Vec::new();
+                if let Some(SurfaceTile::MachinePart { machine_uid, .. }) =
+                    world.cell(pos).map(|c| c.surface)
+                {
+                    if let Some(items) = world.remove_machine_raw(catalog, machine_uid) {
+                        refund = items;
+                    }
+                } else {
+                    refund = world.remove_surface_tile_raw(pos);
+                }
+                for (id, qty) in refund {
+                    self.workers[wid].add_item(id, qty);
+                }
+                self.workers[wid].stack.pop();
+            }
+
+            Task::Transfer {
+                machine_uid,
+                item,
+                delta,
+                as_fuel,
+            } => {
+                if let Some(uid) = machine_uid {
+                    if delta > 0 {
+                        let want = delta as u32;
+                        let have = self.workers[wid].count(item).min(want);
+                        if have > 0
+                            && let Some(m) = world.machines.get_mut(&uid)
+                        {
+                            if as_fuel && m.accepts_fuel(catalog, item) {
+                                self.workers[wid].take_item(item, have);
+                                m.fuel_item = Some(item);
+                                m.fuel_qty += have;
+                            } else if !as_fuel && m.accepts_input(catalog, item) {
+                                self.workers[wid].take_item(item, have);
+                                *m.inputs.entry(item).or_insert(0) += have;
+                            }
+                            if wid == 0 {
+                                let trips = self.recent_gofer_trips.entry(uid).or_insert(0);
+                                *trips += 1;
+                                self.last_gofer_hint = Some((None, uid, item));
+                                if *trips >= 3 && self.bark_cooldown == 0 {
+                                    let pos = self.workers[0].pos;
+                                    world.emit_bark(catalog, pos, BarkEvent::HumanGofer);
+                                    self.bark_cooldown = 120;
+                                }
+                            }
+                        }
+                    } else if delta < 0 {
+                        let want = delta.unsigned_abs();
+                        if let Some(m) = world.machines.get_mut(&uid) {
+                            let mut taken = 0u32;
+                            if let Some(out) = m.outputs.get_mut(&item)
+                                && *out > 0
+                            {
+                                let t = (*out).min(want);
+                                *out -= t;
+                                taken += t;
+                            }
+                            if taken < want
+                                && matches!(
+                                    catalog.machine(m.kind).behavior,
+                                    MachineBehavior::Storage { .. }
+                                )
+                                && let Some(slot) = m.inputs.get_mut(&item)
+                            {
+                                let t = (*slot).min(want - taken);
+                                *slot -= t;
+                                taken += t;
+                            }
+                            self.workers[wid].add_item(item, taken);
+                        }
+                    }
+                } else if delta < 0 {
+                    // Partial incomplete belt dead-end pickup at worker's current pos.
+                    let pos = self.workers[wid].pos;
+                    if let Some(c) = world.cell_mut(pos) {
+                        let taken = match &mut c.surface {
+                            SurfaceTile::Belt {
+                                item: slot @ Some(_),
+                                ..
+                            }
+                            | SurfaceTile::Splitter {
+                                item: slot @ Some(_),
+                                ..
+                            }
+                            | SurfaceTile::Tunnel {
+                                item: slot @ Some(_),
+                                ..
+                            } if slot.is_some_and(|(it, _)| it == item) => {
+                                *slot = None;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if taken {
+                            self.workers[wid].add_item(item, 1);
+                        }
+                    }
+                }
+                self.workers[wid].stack.pop();
+            }
+
+            Task::SetRecipe {
+                machine_uid,
+                recipe,
+            } => {
+                if let Some(m) = world.machines.get_mut(&machine_uid) {
+                    m.recipe = Some(recipe);
+                }
+                self.workers[wid].stack.pop();
+            }
+
+            Task::Rest {
+                pos,
+                bark,
+                ticks_left,
+            } => {
+                if let Some(ev) = bark
+                    && self.bark_cooldown == 0
+                {
+                    world.emit_bark(catalog, pos, ev);
+                    self.bark_cooldown = 160;
+                }
+                if ticks_left <= 1 {
+                    self.workers[wid].stack.pop();
+                } else if let Some(Task::Rest {
+                    ticks_left: t,
+                    bark: b,
+                    ..
+                }) = self.workers[wid].stack.last_mut()
+                {
+                    *t -= 1;
+                    *b = None;
+                }
+            }
+        }
+    }
+}
+
+/// Small operational reserve kept free in Mall crates so multi-night `ProjectEscrow`
+/// never starves belt repairs, fuel, or bottleneck expansions.
+pub fn operational_reserve(catalog: &Catalog, item: ItemId) -> u32 {
+    let def = catalog.item(item);
+    if def.fuel_ticks > 0 {
+        return 16;
+    }
+    match def.placeable {
+        Some(PlaceableKind::Belt(_) | PlaceableKind::Shaft) => 16,
+        _ if def.tier <= 1 => 8,
+        _ => 4,
+    }
+}
+
+fn find_stalled_belt_item(world: &World, item: ItemId) -> Option<Pos> {
+    for y in 0..world.height {
+        for x in 0..world.width {
+            let pos = Pos::new(x, y);
+            let Some(c) = world.cell(pos) else { continue };
+            if let SurfaceTile::Belt {
+                dir,
+                item: Some((it, 0)),
+                ..
+            } = c.surface
+                && it == item
+            {
+                let dead_end = pos
+                    .step(dir, world.width, world.height)
+                    .and_then(|np| world.cell(np))
+                    .is_none_or(|nc| matches!(nc.surface, SurfaceTile::Empty));
+                if dead_end {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
+struct ProcessorNeed {
+    uid: u32,
+    pos: Pos,
+    recipe: RecipeId,
+    needs_fuel: bool,
+    fuel_item: ItemId,
+    missing_input: Option<(ItemId, u32)>,
+}
+
+fn find_processor_for_item(
+    catalog: &Catalog,
+    world: &World,
+    item: ItemId,
+) -> Option<ProcessorNeed> {
+    // Prefer a recipe whose processor is already placed on the grid.
+    for r in catalog.recipes_producing(item) {
+        let Some(m) = world.machines.values().find(|m| {
+            !m.disabled
+                && matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Processor { craft_tag, .. } if craft_tag == r.craft_tag
+                )
+                && (m.recipe == Some(r.id) || m.recipe.is_none())
+        }) else {
+            continue;
+        };
+        let def = catalog.machine(m.kind);
+        // Check kinetic power if required.
+        if def.power_draw_su > 0 {
+            let net = world
+                .networks
+                .get(usize::from(m.network_id))
+                .copied()
+                .unwrap_or_default();
+            if net.overstressed || net.rpm_tier == 0 || net.supply_su < def.power_draw_su {
+                continue;
+            }
+        }
+        let needs_fuel = def.fuel_tag && m.fuel_qty < 2 && m.fuel_ticks_left < 8;
+        let missing_input = r.inputs.iter().find_map(|&(in_id, iq)| {
+            let cur = m.inputs.get(&in_id).copied().unwrap_or(0);
+            if cur < iq {
+                Some((in_id, iq.saturating_mul(2).max(4)))
+            } else {
+                None
+            }
+        });
+        return Some(ProcessorNeed {
+            uid: m.uid,
+            pos: m.pos,
+            recipe: r.id,
+            needs_fuel,
+            fuel_item: catalog.coal_item,
+            missing_input,
+        });
+    }
+    None
+}
+
+fn next_affordable_living_prop(catalog: &Catalog, world: &World) -> Option<PropId> {
+    catalog
+        .living_props
+        .iter()
+        .find(|p| {
+            p.tier == 1
+                && p.room_tier_req <= world.room_tier
+                && p.upgrade_from.is_none()
+                && !world.living_props.contains_key(&p.slot)
+        })
+        .map(|p| p.id)
+}

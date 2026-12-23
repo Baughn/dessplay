@@ -1,0 +1,342 @@
+//! Pure headless Houseguest v2 ("Isako's Workshop") factory simulation kernel.
+//!
+//! Zero dependency on `ratatui`, `tokio`, or `crdts`: completely deterministic,
+//! integer-only (`u16` coords, `u32` local counts, `u64` ticks & conservation
+//! ledgers, Q8 fixed-point speeds), driven at `4 Hz` (`250 ms/tick`) with an
+//! explicit [`FactorySim::step`] facade for `ui/factory_view/` and `proptest`.
+
+pub mod brain;
+pub mod catalog;
+pub mod chat_mine;
+pub mod layout;
+pub mod persist;
+pub mod world;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+
+use crate::factory::brain::{Brain, DirectorMode, WorkerKind};
+use crate::factory::catalog::{Catalog, CatalogError, ItemId, LivingSlot, MojoTier, PropId};
+use crate::factory::chat_mine::{ChatQuarry, ChatScanRow};
+use crate::factory::layout::handle_resize;
+use crate::factory::persist::{
+    FACTORY_SAVE_VERSION, FactorySaveEnvelope, LocalDepotBridge, PersistError,
+};
+use crate::factory::world::{FxEvent, GhostOp, KineticNetworkInfo, Pos, Rect, World, ZoneRects};
+
+/// Fixed simulation tick duration in milliseconds (`4 Hz = 250 ms`).
+pub const SIM_TICK_MS: u64 = 250;
+
+/// Per-frame external input fed into [`FactorySim::step`].
+#[derive(Clone, Debug, Default)]
+pub struct SimInput {
+    /// Current right-half terminal viewport size `(cols, rows)`.
+    pub viewport: (u16, u16),
+    /// Monotonic timestamp in milliseconds (injected — zero wall-clock reads).
+    pub now_ms: u64,
+    /// Upper-third chat rows sampled from the rendered frame buffer.
+    pub chat_rows: Vec<ChatScanRow>,
+    /// Whether the workshop simulation should actively advance this frame.
+    pub active: bool,
+}
+
+/// Concise header & status telemetry for the workshop HUD / trace inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderTelemetry {
+    /// Current 4 Hz simulation tick.
+    pub tick: u64,
+    /// Active `Director` mode.
+    pub mode: DirectorMode,
+    /// Concise goal string (e.g. `"Bootstrap Smelter"`, `"Encoder Sanctum (42%)"`).
+    pub goal: String,
+    /// Active `ProjectEscrow` progress in basis points (`0..=10000`), if any.
+    pub escrow_bps: Option<u16>,
+    /// Total active kinetic SU supplied vs demanded across all networks.
+    pub total_supply_su: u32,
+    /// Total SU demanded across enabled machines.
+    pub total_demand_su: u32,
+    /// True if any kinetic network is currently overstressed.
+    pub any_overstressed: bool,
+    /// Active Living Space carve-out tier (`1..=3`).
+    pub room_tier: u8,
+    /// Active Mojo firmware tier.
+    pub mojo_tier: MojoTier,
+    /// Active focus multiplier in Q8 (`256 = 1.0×`).
+    pub focus_q8: u16,
+    /// Latest active micro-bark text (if any in `fx_ring`).
+    pub latest_bark: Option<String>,
+}
+
+/// Lightweight worker snapshot exposed to `ui/factory_view/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerView {
+    /// Worker index (`0` = Isako, `1..` = Mojos).
+    pub id: u8,
+    /// Isako vs Mojo.
+    pub kind: WorkerKind,
+    /// Grid position.
+    pub pos: Pos,
+    /// True iff currently inside `zones.living` (drives `easel` ↔ Unicode threshold switch!).
+    pub in_living: bool,
+    /// True iff actively executing a hand-craft or mining strike.
+    pub busy: bool,
+}
+
+/// Read-only output returned by [`FactorySim::step`] for `ui/factory_view/`.
+#[derive(Clone, Debug)]
+pub struct SimOutput {
+    /// True iff at least one simulation tick ran (dirty-flag for paint gating).
+    pub dirty: bool,
+    /// Workshop header telemetry.
+    pub telemetry: HeaderTelemetry,
+    /// Active worker render states (including `in_living` threshold flag).
+    pub workers: Vec<WorkerView>,
+    /// Dynamic macro-zone rects (including top-right `living` & `threshold`).
+    pub zones: ZoneRects,
+    /// Non-destructive depleted column bitmasks for upper-third chat rows.
+    pub depleted_chat_masks: Vec<u128>,
+    /// Active VFX / spark / bark events.
+    pub fx: Vec<FxEvent>,
+    /// Installed Living Space props by slot.
+    pub living_props: BTreeMap<LivingSlot, PropId>,
+}
+
+/// Complete headless Houseguest v2 simulation instance.
+#[derive(Debug)]
+pub struct FactorySim {
+    /// Validated declarative catalog.
+    pub catalog: Catalog,
+    /// Deterministic factory grid, machines, kinetics, ghosts, and ledger.
+    pub world: World,
+    /// Unified `WorkerPool` + Dual-Track Pain-ROI `Director`.
+    pub brain: Brain,
+    /// Upper-third chat quarry state.
+    pub quarry: ChatQuarry,
+    /// Phase 1 local off-screen Vault (swappable for Phase 2 CRDT bridge).
+    pub depot: LocalDepotBridge,
+    /// Seeded deterministic RNG.
+    rng: SmallRng,
+    /// Seed value kept for deterministic persistence.
+    rng_seed: u64,
+    /// Last injected `now_ms` seen (for fixed-timestep 4 Hz accumulator).
+    last_now_ms: Option<u64>,
+    /// Sub-tick millisecond accumulator.
+    accum_ms: u64,
+}
+
+impl FactorySim {
+    /// Create a fresh Day-1 workshop with the embedded production `catalog.ron`.
+    pub fn new(seed: u64, width: u16, height: u16) -> Result<Self, CatalogError> {
+        let catalog = Catalog::load_default()?;
+        Ok(Self::with_catalog(catalog, seed, width, height))
+    }
+
+    /// Create a fresh Day-1 workshop from a custom/scaled [`Catalog`].
+    pub fn with_catalog(catalog: Catalog, seed: u64, width: u16, height: u16) -> Self {
+        let world = World::new(&catalog, width, height);
+        let brain = Brain::new(&catalog, &world);
+        Self {
+            catalog,
+            world,
+            brain,
+            quarry: ChatQuarry::default(),
+            depot: LocalDepotBridge::default(),
+            rng: SmallRng::seed_from_u64(seed),
+            rng_seed: seed,
+            last_now_ms: None,
+            accum_ms: 0,
+        }
+    }
+
+    /// Advance the simulation according to `input.now_ms` (fixed `250 ms` ticks,
+    /// capped at 8 catch-up ticks per frame so pauses never cause CPU spikes).
+    pub fn step(&mut self, input: &SimInput) -> SimOutput {
+        handle_resize(
+            &self.catalog,
+            &mut self.world,
+            input.viewport.0,
+            input.viewport.1,
+        );
+        // Preserve quarry depletion masks when paused, modal-suppressed, or chat-focused
+        // (empty `chat_rows` must never wipe depleted masks and allow infinite re-mining!).
+        if input.active && !input.chat_rows.is_empty() {
+            self.quarry.sync_rows(&input.chat_rows);
+        }
+
+        let mut stepped = false;
+        if input.active {
+            let dt = match self.last_now_ms {
+                Some(prev) => input.now_ms.saturating_sub(prev).min(SIM_TICK_MS * 8),
+                None => SIM_TICK_MS,
+            };
+            self.last_now_ms = Some(input.now_ms);
+            self.accum_ms = self.accum_ms.saturating_add(dt);
+
+            while self.accum_ms >= SIM_TICK_MS {
+                self.accum_ms -= SIM_TICK_MS;
+                self.step_one_tick(&input.chat_rows);
+                stepped = true;
+            }
+        } else {
+            self.last_now_ms = Some(input.now_ms);
+        }
+
+        self.snapshot_output(stepped)
+    }
+
+    /// Advance exactly one deterministic `4 Hz` tick (used directly by tests and replay).
+    pub fn step_one_tick(&mut self, chat_rows: &[ChatScanRow]) {
+        self.world.tick_timers();
+        self.world.step_machines_and_belts(&self.catalog);
+        self.brain.step(
+            &self.catalog,
+            &mut self.world,
+            &mut self.quarry,
+            chat_rows,
+            &mut self.depot,
+            &mut self.rng,
+        );
+    }
+
+    /// Verify exact per-tick mass conservation across `World` + `WorkerPool` + `ProjectEscrow`.
+    pub fn assert_conservation(&self) -> Result<(), crate::factory::world::ConservationError> {
+        let extra = self.brain.conservation_counts();
+        self.world.assert_conservation(&self.catalog, &extra)
+    }
+
+    /// Serialize full state to a compact base64 postcard string (`< 15 KiB`).
+    pub fn save_base64(&self) -> Result<String, PersistError> {
+        let brain_blob = postcard::to_allocvec(&self.brain)
+            .map_err(|e| PersistError(format!("brain encode error: {e}")))?;
+        let env = FactorySaveEnvelope {
+            version: FACTORY_SAVE_VERSION,
+            catalog_hash: self.catalog.hash,
+            rng_state: self.rng_seed ^ self.world.tick,
+            world: self.world.clone(),
+            quarry: self.quarry.clone(),
+            depot: self.depot.clone(),
+            brain_blob,
+        };
+        env.encode_base64()
+    }
+
+    /// Restore full state from a base64 postcard string produced by [`Self::save_base64`].
+    pub fn restore_base64(encoded: &str, catalog: Catalog) -> Result<Self, PersistError> {
+        let env = FactorySaveEnvelope::decode_base64(encoded, catalog.hash)?;
+        let brain: Brain = postcard::from_bytes(&env.brain_blob)
+            .map_err(|e| PersistError(format!("brain decode error: {e}")))?;
+        Ok(Self {
+            catalog,
+            world: env.world,
+            brain,
+            quarry: env.quarry,
+            depot: env.depot,
+            rng: SmallRng::seed_from_u64(env.rng_state),
+            rng_seed: env.rng_state,
+            last_now_ms: None,
+            accum_ms: 0,
+        })
+    }
+
+    /// Read-only access to active surface world ghosts (for `ui/factory_view/` chalk overlay).
+    pub fn ghosts(&self) -> &BTreeMap<Pos, GhostOp> {
+        &self.world.ghosts
+    }
+
+    /// Read-only access to active underfloor kinetic shaft ghosts.
+    pub fn kinetic_ghosts(&self) -> &BTreeMap<Pos, GhostOp> {
+        &self.world.kinetic_ghosts
+    }
+
+    /// Read-only access to active kinetic network summaries.
+    pub fn networks(&self) -> &[KineticNetworkInfo] {
+        &self.world.networks
+    }
+
+    /// Check if `rect` intersects the top-right Living Space (for Kitty graphics suppression).
+    pub fn living_intersects(&self, rect: Rect) -> bool {
+        let l = self.world.zones.living;
+        l.x < rect.right() && rect.x < l.right() && l.y < rect.bottom() && rect.y < l.bottom()
+    }
+
+    /// Total count of `item` across Isako + crates + machines (convenience query).
+    pub fn total_in_world(&self, item: ItemId) -> u64 {
+        let mut counts = self.brain.conservation_counts();
+        for m in self.world.machines.values() {
+            *counts.entry(item).or_insert(0) +=
+                u64::from(m.inputs.get(&item).copied().unwrap_or(0))
+                    + u64::from(m.outputs.get(&item).copied().unwrap_or(0));
+        }
+        counts.get(&item).copied().unwrap_or(0)
+    }
+
+    fn snapshot_output(&self, dirty: bool) -> SimOutput {
+        let (total_supply_su, total_demand_su, any_overstressed) =
+            self.world
+                .networks
+                .iter()
+                .fold((0u32, 0u32, false), |(s, d, o), n| {
+                    (
+                        s.saturating_add(n.supply_su),
+                        d.saturating_add(n.demand_su),
+                        o || n.overstressed,
+                    )
+                });
+        let latest_bark = self
+            .world
+            .fx_ring
+            .iter()
+            .rev()
+            .find_map(|fx| match &fx.kind {
+                crate::factory::world::FxKind::Bark { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+        let telemetry = HeaderTelemetry {
+            tick: self.world.tick,
+            mode: self.brain.mode,
+            goal: self.brain.active_goal_label.clone(),
+            escrow_bps: self.world.macro_project.as_ref().map(|e| e.progress_bps()),
+            total_supply_su,
+            total_demand_su,
+            any_overstressed,
+            room_tier: self.world.room_tier,
+            mojo_tier: self.world.mojo_tier,
+            focus_q8: self.world.focus_q8,
+            latest_bark,
+        };
+        let workers = self
+            .brain
+            .workers
+            .iter()
+            .map(|w| WorkerView {
+                id: w.id,
+                kind: w.kind,
+                pos: w.pos,
+                in_living: self.world.zones.living.contains(w.pos),
+                busy: w.active_craft.is_some()
+                    || matches!(
+                        w.stack.last(),
+                        Some(
+                            crate::factory::brain::Task::MineChat { .. }
+                                | crate::factory::brain::Task::HandCraft { .. }
+                        )
+                    ),
+            })
+            .collect();
+
+        SimOutput {
+            dirty,
+            telemetry,
+            workers,
+            zones: self.world.zones,
+            depleted_chat_masks: self.quarry.depleted_masks(),
+            fx: self.world.fx_ring.clone(),
+            living_props: self.world.living_props.clone(),
+        }
+    }
+}

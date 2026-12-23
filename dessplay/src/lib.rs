@@ -22,6 +22,7 @@ pub mod commentary;
 pub mod config;
 pub mod download;
 pub mod dump;
+pub mod factory;
 pub mod import;
 pub mod instance_lock;
 pub mod logging;

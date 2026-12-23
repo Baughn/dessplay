@@ -139,6 +139,7 @@ fn log_action(action: &UserAction) {
         UserAction::SaveSettings(..) => tracing::debug!("user action: SaveSettings"),
         UserAction::SaveLayoutSettings(..) => tracing::debug!("user action: SaveLayoutSettings"),
         UserAction::SaveHouseguest(..) => tracing::trace!("user action: SaveHouseguest"),
+        UserAction::SaveFactory(..) => tracing::trace!("user action: SaveFactory"),
         UserAction::AniDbSearch { query } => {
             tracing::debug!(%query, "user action: AniDbSearch");
         }
@@ -394,6 +395,9 @@ pub struct Ui {
     /// The houseguest's record as loaded at startup (`Err` when the stored
     /// one couldn't be read); the shell takes it to build her.
     pub(crate) houseguest_ledger: Option<Result<super::houseguest::Ledger, ()>>,
+    /// The Houseguest v2 ("Isako's Workshop") saved blob loaded at startup
+    /// (`Err(())` when reading/decoding failed so we don't overwrite it).
+    pub(crate) factory_state: Option<Result<String, ()>>,
     /// "Osaka moved out" was confirmed; the shell resets her.
     pub(crate) houseguest_moved_out: bool,
     layout_source: String,
@@ -549,6 +553,7 @@ impl Ui {
             layout_settings: Default::default(),
             layout_settings_dirty: false,
             houseguest_ledger: None,
+            factory_state: None,
             houseguest_moved_out: false,
             layout_source: String::new(),
             layout_revision: String::new(),
@@ -599,6 +604,61 @@ impl Ui {
     /// seam for true-color rendering.
     pub fn set_color_depth(&mut self, color_depth: ColorDepth) {
         self.color_depth = color_depth;
+    }
+
+    /// The active houseguest overlay mode (frozen v1 Osaka vs v2 Isako vs Off).
+    pub fn houseguest_mode(&self) -> crate::config::HouseguestMode {
+        self.settings.houseguest_mode
+    }
+
+    /// Whether the v2 Isako workshop overlay is currently active (used by
+    /// `shell.rs` to gate `4 Hz` wake-ups to `0 Hz` when hidden or paused).
+    pub fn factory_active(&self) -> bool {
+        self.factory_view(&[]).is_active()
+    }
+
+    /// Read-only view of the client frame for Houseguest v2 ("Isako's
+    /// Workshop"), built after `draw_with_renderer` measures the pane rects.
+    pub fn factory_view(&self, images: &[Rect]) -> super::factory_view::FactoryView {
+        let view = &self.snapshot.view;
+        let playing = derive::playback_active(view, &self.snapshot.peers)
+            && self.held_now_playing().is_some();
+        let suppressed = !self.modals.is_empty()
+            || self.layout_tools
+            || !self.hashing.is_empty()
+            || !self.nyaa_imports.is_empty();
+        let canvas = super::factory_view::union_rects(&[
+            self.panes.series,
+            self.panes.users,
+            self.panes.playlist,
+        ]);
+        let focus_punch = match self.focus {
+            Focus::Series | Focus::Users | Focus::Playlist => {
+                let rect = self.panes.bounds(self.focus.name());
+                (!rect.is_empty()).then_some(rect)
+            }
+            Focus::Chat | Focus::Subtitles => None,
+        };
+        let chat_mining_paused = self.focus == Focus::Chat
+            || self.chat.selection_held()
+            || self.chat.scrollback().is_some()
+            || self.chat.is_searching();
+        let mut chat_skip_rects: Vec<Rect> = images
+            .iter()
+            .map(|&image| super::houseguest::grow(image, 1))
+            .collect();
+        chat_skip_rects.extend(self.chat.hidden_spoiler_rects());
+        super::factory_view::FactoryView {
+            mode: self.settings.houseguest_mode,
+            playing,
+            suppressed,
+            canvas,
+            focus_punch,
+            chat: self.panes.chat,
+            chat_mining_paused,
+            chat_skip_rects,
+            truecolor: self.color_depth == ColorDepth::TrueColor,
+        }
     }
 
     /// The now-playing file, if this client holds it ready to play
@@ -668,7 +728,12 @@ impl Ui {
         }
         protected.retain(|rect| !rect.is_empty());
         IdleView {
-            delay: self.settings.houseguest.delay(),
+            delay: self
+                .settings
+                .houseguest_mode
+                .is_classic()
+                .then(|| self.settings.houseguest.delay())
+                .flatten(),
             busy,
             resident,
             focus,

@@ -4163,3 +4163,43 @@ Not planned yet; each wants its own brief:
   posters, paintings and plant varieties; a greenhouse or solarium she
   builds (cloud-watching under its glass too). From 5a/5b: maybe a cat
   who ignores the clock.
+
+## Phase 39 — Houseguest v2 ("Isako's Workshop")
+
+**Design approved (2026-12-23):** [docs/proposals/2026-12-23-houseguest-v2.md](proposals/2026-12-23-houseguest-v2.md).
+
+v1 houseguest (Osaka, `dessplay/src/ui/houseguest/`, 121,809 LOC) is frozen
+untouched behind `Settings → Houseguest → Mode` (`HouseguestMode`: `Off`,
+`Classic`, `FactoryOnPlay`, `FactoryAlways`). Initial default stays Osaka
+(`Classic`) with a zero-migration `"houseguest_mode"` setting deriving from
+legacy `"houseguest"`; a one-time `"houseguest_isako_default_applied"` flip
+to `FactoryOnPlay` is staged for after v2 is battle-tested.
+
+- **Phase 1 (Core Vertical Slice, ~2,775 prod LOC, 0 protocol bump):**
+  Freeze v1 & add `HouseguestMode` config/settings/shell gating; lift
+  `dessplay/src/ui/cells.rs`; headless data-driven `dessplay/src/factory/`
+  (`catalog.ron`, zero-thin-air conservation kernel, 2-plane layout +
+  underfloor kinetic shafts, Dual-Track Pain-ROI `Director` + `ProjectEscrow`,
+  human-gofer bootstrap, Day-1 `MojoTier::Dumb` → `Hauler`, upper-third
+  non-destructive chat mining, local SQLite `DepotBridge`) +
+  `dessplay/src/ui/factory_view/` right-column overlay with focus
+  punch-through; 3-layer fast `proptest` suites + `perf.rs` CPU gate.
+- **Phase 2 (CRDT Slipstream + Arguing + Rendezvous Trace, ~850 prod LOC,
+  single `PROTOCOL_VERSION` 16 → 17 bump + `stable` advance):**
+  `CrdtState::factory_depot` (`LwwMap<UserId, FactoryDepotManifest>`),
+  deterministic 4-friend export-role negotiation & derived
+  `[ Slipstream Comms ]` arguing, non-CRDT `ServerControl::FactoryTraceBatch`
+  bounded in-memory ring on `dessplay-rendezvous`, pre-session
+  `dessplay --fetch-trace <user>`, and `factory_replay` deterministic
+  time-travel tool.
+- **Phase 3 (Visual `easel` Living Space + Full `catalog.ron`, ~820 prod LOC):**
+  `LivingZone` 3-stage carve-out (`Mezzanine Alcove` → `Workshop Studio` →
+  `Encoder Sanctum`), cheap makeshift → mid → factory-forged slot ladder
+  (`coal_oil_lamp` → `electric_strip_light`, `corner_provision_stack` →
+  `mini_fridge`, `pointless_bookshelf`, `retro_crt_tv`), single-canvas
+  pre-exported `easel` PNG compositor (`< 2 MiB` RAM, zero `resvg`), diegetic
+  `╠╤╣` threshold switch, and full `catalog.ron` 60–90h expansion
+  (`mojo_kira_kernel_v2`, Daikoku Relay I–IV & V+) with zero engine edits.
+- **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
+  `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
+  to visit with Yasako, hiking-trail benches).

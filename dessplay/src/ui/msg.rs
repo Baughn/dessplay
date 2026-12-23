@@ -419,6 +419,9 @@ pub enum UserAction {
     SaveLayoutSettings(super::layout::LayoutSettings),
     /// Persist the houseguest's record (local, never synced).
     SaveHouseguest(super::houseguest::Ledger),
+    /// Persist the Houseguest v2 ("Isako's Workshop") state blob (local,
+    /// base64-encoded postcard under SQLite KV `"factory_state"`).
+    SaveFactory(String),
     /// Ask the server for an AniDB name search (results come back as a
     /// UI input).
     AniDbSearch {

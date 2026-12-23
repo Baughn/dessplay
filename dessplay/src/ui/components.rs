@@ -840,6 +840,29 @@ impl ChatPane {
             .any(|s| matches!(s, SpoilerState::Animating { .. }))
     }
 
+    /// Whether the inline chat search bar is currently active.
+    pub(crate) fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Screen rectangles of still-hidden spoilers in the last rendered chat
+    /// frame (Houseguest v2 chat mining skips these cells completely).
+    pub(crate) fn hidden_spoiler_rects(&self) -> Vec<Rect> {
+        let mut rects = Vec::new();
+        for (body_row, row) in self.rendered.rows.iter().enumerate() {
+            let y = self.rendered.area.y.saturating_add(body_row as u16);
+            for hit in &row.hits {
+                if !matches!(self.spoilers.get(&hit.key), Some(SpoilerState::Revealed)) {
+                    let w = hit.cols.end.saturating_sub(hit.cols.start);
+                    if w > 0 {
+                        rects.push(Rect::new(hit.cols.start, y, w, 1));
+                    }
+                }
+            }
+        }
+        rects
+    }
+
     /// `/reveal`: reveal the newest still-hidden spoiler in the visible
     /// log (bottom = newest; hidden runs are exactly the ones that emit
     /// hit ranges). Returns whether anything was revealed.

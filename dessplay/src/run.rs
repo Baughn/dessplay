@@ -938,6 +938,14 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
             Some(Err(()))
         }
     };
+    ui.factory_state = match setup_storage.setting(crate::ui::factory_view::FACTORY_STATE_KEY) {
+        Ok(Some(encoded)) => Some(Ok(encoded)),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read houseguest v2 state; not saving over it");
+            Some(Err(()))
+        }
+    };
     ui.set_layout_options(args.layout_options.clone());
     let (input_tx, input_rx) = crate::ui::delivery::channel();
     let (action_tx, mut action_rx) = mpsc::channel::<UserAction>(64);
@@ -966,6 +974,13 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
                 Some(UserAction::SaveHouseguest(ledger)) => {
                     if let Err(error) = ledger.save(&setup_storage) {
                         tracing::error!(%error, "saving the houseguest");
+                    }
+                }
+                Some(UserAction::SaveFactory(blob)) => {
+                    if let Err(error) = setup_storage
+                        .set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, Some(&blob))
+                    {
+                        tracing::error!(%error, "saving houseguest v2 state");
                     }
                 }
                 Some(UserAction::SaveSettings(saved, roots)) => {
@@ -1229,6 +1244,12 @@ fn save_ui_exit(joined: std::thread::Result<crate::ui::shell::UiExit>, storage: 
         match ledger.save(storage) {
             Ok(()) => tracing::debug!("houseguest saved at exit"),
             Err(error) => tracing::error!(%error, "saving the houseguest at exit"),
+        }
+    }
+    if let Some(blob) = exit.factory {
+        match storage.set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, Some(&blob)) {
+            Ok(()) => tracing::debug!("houseguest v2 saved at exit"),
+            Err(error) => tracing::error!(%error, "saving houseguest v2 at exit"),
         }
     }
     if let Some(layout) = exit.layout {
@@ -1853,6 +1874,14 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                         Some(UserAction::SaveHouseguest(ledger)) => {
                             if let Err(error) = ledger.save(&self.storage) {
                                 tracing::error!(%error, "saving the houseguest");
+                            }
+                        }
+                        Some(UserAction::SaveFactory(blob)) => {
+                            if let Err(error) = self.storage.set_setting(
+                                crate::ui::factory_view::FACTORY_STATE_KEY,
+                                Some(&blob),
+                            ) {
+                                tracing::error!(%error, "saving houseguest v2 state");
                             }
                         }
                         Some(UserAction::SaveSettings(saved, roots)) => {
@@ -3521,12 +3550,19 @@ mod tests {
         save_ui_exit(
             Ok(UiExit {
                 houseguest: Some(Ledger::new(5)),
+                factory: Some("blob".into()),
                 layout: Some(layout.clone()),
                 houseguest_date: None,
             }),
             &storage,
         );
         assert_eq!(Ledger::load(&storage).unwrap(), Some(Ledger::new(5)));
+        assert_eq!(
+            storage
+                .setting(crate::ui::factory_view::FACTORY_STATE_KEY)
+                .unwrap(),
+            Some("blob".into())
+        );
         assert_eq!(LayoutSettings::load(&storage).unwrap(), layout);
 
         save_ui_exit(Ok(UiExit::default()), &storage);

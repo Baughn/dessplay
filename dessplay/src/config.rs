@@ -430,6 +430,85 @@ impl Houseguest {
     }
 }
 
+/// Which houseguest overlay is active (proposal 2026-12-23-houseguest-v2).
+///
+/// Initial default stays [`Self::Classic`] (Osaka). When the `"houseguest_mode"`
+/// SQLite setting is absent, loading derives it from the legacy `"houseguest"`
+/// setting (`Off => Off`, anything else `=> Classic`) so existing users are
+/// untouched.
+///
+/// Future one-time flip to Isako: when v2 is battle-tested, check an absent
+/// `"houseguest_isako_default_applied"` KV flag in `Settings::load`; if the
+/// effective mode is untouched `Classic`, flip once to `FactoryOnPlay` and
+/// write `"true"` (leaving `Off` untouched and never re-migrating users who
+/// explicitly return to `Classic`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HouseguestMode {
+    /// No houseguest overlay runs.
+    Off,
+    /// Frozen v1 Osaka overlay (idle visits / resident mode).
+    #[default]
+    Classic,
+    /// Houseguest v2 Isako workshop, visible while playback is active.
+    FactoryOnPlay,
+    /// Houseguest v2 Isako workshop, always visible (resident).
+    FactoryAlways,
+}
+
+impl HouseguestMode {
+    /// Stable storage key representation for SQLite settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Classic => "classic",
+            Self::FactoryOnPlay => "factory_on_play",
+            Self::FactoryAlways => "factory_always",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "classic" => Ok(Self::Classic),
+            "factory_on_play" => Ok(Self::FactoryOnPlay),
+            "factory_always" => Ok(Self::FactoryAlways),
+            _ => Err(StorageError::Corrupt(format!(
+                "bad houseguest_mode {value:?}"
+            ))),
+        }
+    }
+
+    /// Cycle through modes in the Settings modal.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Classic,
+            Self::Classic => Self::FactoryOnPlay,
+            Self::FactoryOnPlay => Self::FactoryAlways,
+            Self::FactoryAlways => Self::Off,
+        }
+    }
+
+    /// Human-readable label for the settings row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Classic => "Osaka (classic)",
+            Self::FactoryOnPlay => "Isako (while playing)",
+            Self::FactoryAlways => "Isako (always on)",
+        }
+    }
+
+    /// Whether the frozen v1 Osaka overlay should run.
+    pub fn is_classic(self) -> bool {
+        matches!(self, Self::Classic)
+    }
+
+    /// Whether the v2 Isako factory overlay should run.
+    pub fn is_factory(self) -> bool {
+        matches!(self, Self::FactoryOnPlay | Self::FactoryAlways)
+    }
+}
+
 /// How often the AI commentary engine speaks. `Off` disables it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommentaryInterval {
@@ -606,6 +685,9 @@ pub struct Settings {
     pub chat_images: bool,
     /// Local cosmetic injury presentation for the waiting-room expedition.
     pub roguelike_effects: RoguelikeEffects,
+    /// Which houseguest overlay is active (proposal
+    /// 2026-12-23-houseguest-v2). Default: `Classic` (Osaka).
+    pub houseguest_mode: HouseguestMode,
     /// Whether and when the idle houseguest visits (proposal
     /// 2026-09-28-houseguest). Default: after one idle minute.
     pub houseguest: Houseguest,
@@ -682,6 +764,7 @@ impl Default for Settings {
             marquee_mode: MarqueeMode::default(),
             chat_images: true,
             roguelike_effects: RoguelikeEffects::default(),
+            houseguest_mode: HouseguestMode::default(),
             houseguest: Houseguest::default(),
             houseguest_resident: true,
             series_sort: SeriesSort::default(),
@@ -880,6 +963,32 @@ impl Settings {
                         .ok()
                 })
                 .unwrap_or(defaults.houseguest),
+            // Derive from legacy `houseguest` when absent so existing users
+            // stay untouched (Osaka by default, Off stays Off).
+            // Future one-time Isako flip seam: check `"houseguest_isako_default_applied"`
+            // here; if absent and effective mode is untouched `Classic`, flip once to
+            // `FactoryOnPlay` and persist `"true"`.
+            houseguest_mode: {
+                let legacy_houseguest = storage
+                    .setting("houseguest")?
+                    .and_then(|value| Houseguest::parse(&value).ok())
+                    .unwrap_or(defaults.houseguest);
+                let derived = if legacy_houseguest == Houseguest::Off {
+                    HouseguestMode::Off
+                } else {
+                    HouseguestMode::Classic
+                };
+                storage
+                    .setting("houseguest_mode")?
+                    .and_then(|value| {
+                        HouseguestMode::parse(&value)
+                            .inspect_err(|error| {
+                                tracing::warn!(%error, "resetting the houseguest_mode setting");
+                            })
+                            .ok()
+                    })
+                    .unwrap_or(derived)
+            },
             houseguest_resident: storage
                 .setting("houseguest_resident")?
                 .map(|value| parse_bool("houseguest_resident", &value))
@@ -1002,6 +1111,7 @@ impl Settings {
             Some(self.subtitle_speaker_overflow.as_str()),
         )?;
         storage.set_setting("roguelike_effects", Some(self.roguelike_effects.as_str()))?;
+        storage.set_setting("houseguest_mode", Some(self.houseguest_mode.as_str()))?;
         storage.set_setting("houseguest", Some(&self.houseguest.as_string()))?;
         storage.set_setting(
             "houseguest_resident",
@@ -1096,6 +1206,7 @@ mod tests {
             marquee_mode: MarqueeMode::Chat,
             chat_images: false,
             roguelike_effects: RoguelikeEffects::Reduced,
+            houseguest_mode: HouseguestMode::FactoryOnPlay,
             houseguest: Houseguest::Off,
             houseguest_resident: false,
             series_sort: SeriesSort::Year,
@@ -1171,6 +1282,50 @@ mod tests {
             Houseguest::After(Duration::from_secs(60))
         );
         assert!(Houseguest::parse("soon").is_err());
+    }
+
+    #[test]
+    fn houseguest_mode_cycles_round_trips_and_derives_from_legacy() {
+        // Fresh database defaults to Osaka (Classic).
+        let fresh = Storage::open_in_memory().unwrap();
+        assert_eq!(
+            fresh.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Classic
+        );
+
+        // Legacy database with houseguest=off and no houseguest_mode derives Off.
+        let legacy_off = Storage::open_in_memory().unwrap();
+        legacy_off.set_setting("houseguest", Some("off")).unwrap();
+        assert_eq!(
+            legacy_off.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Off
+        );
+
+        // Legacy database with houseguest=300 and no houseguest_mode derives Classic.
+        let legacy_on = Storage::open_in_memory().unwrap();
+        legacy_on.set_setting("houseguest", Some("300")).unwrap();
+        assert_eq!(
+            legacy_on.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Classic
+        );
+
+        // All four modes cycle cleanly and round-trip through storage.
+        let storage = Storage::open_in_memory().unwrap();
+        let mut mode = HouseguestMode::Off;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            mode = mode.next();
+            seen.push(mode.label());
+            let settings = Settings {
+                houseguest_mode: mode,
+                ..Settings::default()
+            };
+            storage.save_settings(&settings).unwrap();
+            assert_eq!(storage.load_settings().unwrap().houseguest_mode, mode);
+        }
+        assert_eq!(mode, HouseguestMode::Off);
+        assert_eq!(seen.len(), 4);
+        assert!(HouseguestMode::parse("unknown").is_err());
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! Panic-free cell writes that keep wide glyphs whole and never touch
-//! protocol-image cells.
+//! protocol-image cells. Shared by frozen houseguest v1 and v2 overlays.
 
 use tuirealm::ratatui::buffer::{Buffer, Cell, CellDiffOption};
 use tuirealm::ratatui::style::{Color, Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// A glyph she paints: foreground and modifiers only. The background is
-/// always the underlying cell's, and underlying modifiers are cleared so
-/// a selection highlight or underline can't bleed into her.
+/// A glyph painted onto the terminal buffer: foreground and modifiers
+/// only. The background is always the underlying cell's, and underlying
+/// modifiers are cleared so a selection highlight or underline can't
+/// bleed into the overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Ink {
+pub(crate) struct Ink {
     pub fg: Color,
     pub modifier: Modifier,
 }
@@ -30,11 +31,11 @@ impl Ink {
 /// Cells carrying protocol-image escapes (or otherwise special to the
 /// diff) are never touched: text written there would corrupt the image.
 #[allow(deprecated)] // ratatui 0.30 keeps the old flag alongside the option
-pub(super) fn untouchable(cell: &Cell) -> bool {
+pub(crate) fn untouchable(cell: &Cell) -> bool {
     cell.diff_option != CellDiffOption::None || cell.skip
 }
 
-pub(super) fn width(cell: &Cell) -> usize {
+pub(crate) fn width(cell: &Cell) -> usize {
     cell.symbol().width()
 }
 
@@ -54,7 +55,7 @@ fn blank(buf: &mut Buffer, x: u16, y: u16) {
 /// (blanking what's there, and the rest of any wide glyph that starts
 /// there), and is refused where that cell is off the buffer or an image
 /// cell.
-pub(super) fn put(buf: &mut Buffer, x: i32, y: i32, glyph: char, ink: Ink) -> bool {
+pub(crate) fn put(buf: &mut Buffer, x: i32, y: i32, glyph: char, ink: Ink) -> bool {
     let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
         return false;
     };
@@ -104,7 +105,7 @@ pub(super) fn put(buf: &mut Buffer, x: i32, y: i32, glyph: char, ink: Ink) -> bo
 /// a wide glyph is always ratatui's reset blank (overlapping
 /// `set_string`s can break that; the real renderer never does).
 #[cfg(test)]
-pub(super) fn sanitize(buf: &mut Buffer) {
+pub(crate) fn sanitize(buf: &mut Buffer) {
     let area = buf.area;
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right().saturating_sub(1) {

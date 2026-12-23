@@ -346,6 +346,8 @@ pub struct UiExit {
     /// The houseguest's ledger
     /// ([`Guest::final_ledger`](super::houseguest::Guest::final_ledger)).
     pub houseguest: Option<super::houseguest::Ledger>,
+    /// Houseguest v2 ("Isako's Workshop") saved base64 state blob, when dirty.
+    pub factory: Option<String>,
     /// The pane sizes, when they differ from the ones loaded at startup.
     pub layout: Option<super::layout::LayoutSettings>,
     /// The real date the houseguest was last told (tests check the
@@ -488,50 +490,84 @@ where
     // so the query burns its full 2-second timeout. The alternate
     // screen is already blank and the first fullscreen draw paints
     // every cell.
-    // The idle houseguest: a post-render overlay that reads each frame
-    // and paints over it, never feeding back into `ui`.
-    let mut guest = match ui.houseguest_ledger.take() {
-        Some(Ok(ledger)) => super::houseguest::Guest::restore(ledger),
-        None => super::houseguest::Guest::new(rand::random()),
-        Some(Err(())) => {
-            let mut guest = super::houseguest::Guest::new(rand::random());
-            guest.keep_unsaved();
-            guest
-        }
-    };
-    // Her clock counts no more than this in one step: `Instant` may or
-    // may not count a suspend (std leaves it unspecified).
-    guest.cap_steps(Some(HOUSEGUEST_CLOCK_CAP_MS));
+    // The frozen v1 houseguest (Osaka): lazily created and only ticked,
+    // painted, or fed TV stills when `HouseguestMode::Classic` is active.
+    // v2 (`FactoryOnPlay | FactoryAlways`) lazily instantiates
+    // `FactoryOverlay` without ever touching v1.
+    let mut guest: Option<super::houseguest::Guest> = None;
     let mut ledger_unsent: Option<super::houseguest::Ledger> = None;
-    // Stills of the film for her TV (phase 5c D7).
+    let mut factory: Option<super::factory_view::FactoryOverlay> = None;
+    let mut factory_unsent: Option<String> = None;
+    // Stills of the film for Osaka's TV (phase 5c D7; Classic only).
     let mut tv = super::tv_feed::TvFeed::default();
     let layout_loaded = ui.layout_settings.clone();
-    if let Some(picker) = ui.image_picker() {
-        guest.set_picker(picker);
-    }
-    // The real date, told before every advance (and the first draw):
-    // the guest reads no clock of her own. Every advance goes through
-    // `advance_guest`, so none can miss it.
+    // The real date, told before every Classic advance (and the first draw):
+    // the guest reads no clock of her own.
     let date = || date.or_else(today);
-    let advance_guest = |guest: &mut super::houseguest::Guest, now: u64| {
-        guest.set_date(date());
-        guest.advance(now)
+    let advance_guest = |ui: &mut Ui,
+                         guest: &mut Option<super::houseguest::Guest>,
+                         factory: &mut Option<super::factory_view::FactoryOverlay>,
+                         now: u64| {
+        match ui.houseguest_mode() {
+            crate::config::HouseguestMode::Off => false,
+            crate::config::HouseguestMode::Classic => {
+                if let Some(guest) = ensure_classic_guest(ui, guest, date()) {
+                    guest.set_date(date());
+                    guest.advance(now)
+                } else {
+                    false
+                }
+            }
+            crate::config::HouseguestMode::FactoryOnPlay
+            | crate::config::HouseguestMode::FactoryAlways => {
+                let active = ui.factory_active();
+                if let Some(overlay) = ensure_factory_overlay(ui, factory) {
+                    overlay.advance(now, active)
+                } else {
+                    false
+                }
+            }
+        }
     };
-    guest.set_date(date());
-    let _ = draw(adapter, &mut ui, &mut renderer, &mut guest);
+    let _ = ensure_classic_guest(&mut ui, &mut guest, date());
+    let _ = ensure_factory_overlay(&mut ui, &mut factory);
+    let _ = draw(adapter, &mut ui, &mut renderer, &mut guest, &mut factory);
     // Every exit below is a `break 'ui`; inside `turns` even a `return`
     // only ends the turns, and the exit after them runs regardless.
     turns(|| {
         'ui: loop {
-            take_move_out(&mut ui, &mut guest);
-            if let Some(ledger) = guest.ledger_to_save() {
-                ledger_unsent = Some(ledger);
+            if let Some(classic) = ensure_classic_guest(&mut ui, &mut guest, date()) {
+                take_move_out(&mut ui, classic);
+                if let Some(ledger) = classic.ledger_to_save() {
+                    ledger_unsent = Some(ledger);
+                }
+            } else if let Some(classic) = guest.as_mut() {
+                // Honour a move-out confirmed before switching modes away from Classic.
+                take_move_out(&mut ui, classic);
+                if let Some(ledger) = classic.ledger_to_save() {
+                    ledger_unsent = Some(ledger);
+                }
             }
             if let Some(ledger) = ledger_unsent.take() {
                 match actions.try_send(UserAction::SaveHouseguest(ledger)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(UserAction::SaveHouseguest(ledger))) => {
                         ledger_unsent = Some(ledger);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
+                }
+            }
+            if let Some(overlay) = ensure_factory_overlay(&mut ui, &mut factory)
+                && let Some(blob) = overlay.state_to_save(now_millis())
+            {
+                factory_unsent = Some(blob);
+            }
+            if let Some(blob) = factory_unsent.take() {
+                match actions.try_send(UserAction::SaveFactory(blob)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(UserAction::SaveFactory(blob))) => {
+                        factory_unsent = Some(blob);
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => {}
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
@@ -548,26 +584,48 @@ where
             // lazy 1s otherwise. Idle cost is unchanged — the timeout arm
             // only repaints when advance_clock reports a visible change.
             let now = now_millis();
-            let timeout = [
-                guest.next_tick(now),
-                tv.wake_in(now, guest.tv_wants_picture()),
-            ]
-            .into_iter()
-            .flatten()
-            .fold(ui.next_tick_hint(), std::time::Duration::min);
+            let (overlay_tick, tv_tick) = match ui.houseguest_mode() {
+                crate::config::HouseguestMode::Off => (None, None),
+                crate::config::HouseguestMode::Classic => match guest.as_ref() {
+                    Some(classic) => (
+                        classic.next_tick(now),
+                        tv.wake_in(now, classic.tv_wants_picture()),
+                    ),
+                    None => (None, None),
+                },
+                crate::config::HouseguestMode::FactoryOnPlay
+                | crate::config::HouseguestMode::FactoryAlways => {
+                    let active = ui.factory_active();
+                    (
+                        factory
+                            .as_ref()
+                            .and_then(|overlay| overlay.next_tick(now, active)),
+                        None,
+                    )
+                }
+            };
+            let timeout = [overlay_tick, tv_tick]
+                .into_iter()
+                .flatten()
+                .fold(ui.next_tick_hint(), std::time::Duration::min);
             let input = match inputs.recv_timeout(timeout) {
                 Ok(input) => input,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let now = now_millis();
                     let mut redraw = ui.advance_clock(now);
-                    redraw |= advance_guest(&mut guest, now);
+                    redraw |= advance_guest(&mut ui, &mut guest, &mut factory, now);
                     redraw |= poll_layout(&mut ui, &mut renderer, watcher.as_ref(), custom_enabled);
                     redraw |= dispatch_due_recovery(&mut ui, &actions);
                     dispatch_image_fetches(&mut ui, &actions);
-                    if dispatch_tv_picture(&mut tv, &ui, &mut guest, &actions, now) {
+                    if ui.houseguest_mode().is_classic()
+                        && let Some(classic) = guest.as_mut()
+                        && dispatch_tv_picture(&mut tv, &ui, classic, &actions, now)
+                    {
                         break 'ui;
                     }
-                    if redraw && draw(adapter, &mut ui, &mut renderer, &mut guest).is_err() {
+                    if redraw
+                        && draw(adapter, &mut ui, &mut renderer, &mut guest, &mut factory).is_err()
+                    {
                         break 'ui;
                     }
                     continue;
@@ -583,7 +641,7 @@ where
             // by a draw below anyway.
             let now = now_millis();
             let _ = ui.advance_clock(now);
-            let _ = advance_guest(&mut guest, now);
+            let _ = advance_guest(&mut ui, &mut guest, &mut factory, now);
             match input {
                 UiInput::Roguelike(result) => ui.set_roguelike(result),
                 UiInput::Shutdown => break 'ui,
@@ -607,7 +665,11 @@ where
                 }
                 UiInput::TvPicture { ask, answer } => {
                     tracing::trace!(seq = ask.seq, "tv feed: answered");
-                    tv.deliver(&mut guest, ask, answer, now_millis());
+                    if ui.houseguest_mode().is_classic()
+                        && let Some(classic) = guest.as_mut()
+                    {
+                        tv.deliver(classic, ask, answer, now_millis());
+                    }
                 }
                 UiInput::Irc {
                     timestamp,
@@ -664,7 +726,7 @@ where
                         Some(std::time::Instant::now());
                 }
                 UiInput::Event(event) => {
-                    // Local input sends the houseguest away (a resident stays,
+                    // Local input sends the Classic houseguest away (a resident stays,
                     // putting back what she moved in the chat); a resize only
                     // re-anchors her, and focus changes (alt-tab) are not
                     // activity.
@@ -672,7 +734,18 @@ where
                         event,
                         Event::Keyboard(_) | Event::Mouse(_) | Event::Paste(_)
                     ) {
-                        guest.activity(now);
+                        match ui.houseguest_mode() {
+                            crate::config::HouseguestMode::Off => {}
+                            crate::config::HouseguestMode::Classic => {
+                                if let Some(classic) = guest.as_mut() {
+                                    classic.activity(now);
+                                }
+                            }
+                            crate::config::HouseguestMode::FactoryOnPlay
+                            | crate::config::HouseguestMode::FactoryAlways => {
+                                // Phase 1 v2 FactoryOverlay activity seam (if needed).
+                            }
+                        }
                     }
                     for action in ui.handle(event) {
                         let quit = action == UserAction::Quit;
@@ -685,7 +758,10 @@ where
             }
             dispatch_due_recovery(&mut ui, &actions);
             dispatch_image_fetches(&mut ui, &actions);
-            if dispatch_tv_picture(&mut tv, &ui, &mut guest, &actions, now_millis()) {
+            if ui.houseguest_mode().is_classic()
+                && let Some(classic) = ensure_classic_guest(&mut ui, &mut guest, date())
+                && dispatch_tv_picture(&mut tv, &ui, classic, &actions, now_millis())
+            {
                 break 'ui;
             }
             match ui.layout_request.take() {
@@ -703,7 +779,7 @@ where
                 _ => {}
             }
             poll_layout(&mut ui, &mut renderer, watcher.as_ref(), custom_enabled);
-            if draw(adapter, &mut ui, &mut renderer, &mut guest).is_err() {
+            if draw(adapter, &mut ui, &mut renderer, &mut guest, &mut factory).is_err() {
                 break 'ui;
             }
         }
@@ -711,15 +787,22 @@ where
     // The one exit: whatever ended the loop, what changed goes back to
     // the caller to save (a parked or dropped handout included, and a
     // move-out confirmed in the last turn).
-    take_move_out(&mut ui, &mut guest);
+    if let Some(classic) = guest.as_mut() {
+        take_move_out(&mut ui, classic);
+    }
     let exit = UiExit {
-        houseguest: guest.final_ledger(now_millis()),
+        houseguest: guest.as_mut().and_then(|g| g.final_ledger(now_millis())),
+        factory: factory
+            .as_mut()
+            .and_then(super::factory_view::FactoryOverlay::final_state)
+            .or(factory_unsent.take()),
         layout: (ui.layout_settings != layout_loaded).then(|| ui.layout_settings.clone()),
         #[cfg(test)]
-        houseguest_date: guest.date(),
+        houseguest_date: guest.as_ref().and_then(super::houseguest::Guest::date),
     };
     tracing::trace!(
         houseguest = exit.houseguest.is_some(),
+        factory = exit.factory.is_some(),
         parked = ledger_unsent.is_some(),
         layout = exit.layout.is_some(),
         "UI state handed back at exit"
@@ -748,6 +831,70 @@ fn turns(turns: impl FnOnce()) {
     turns();
 }
 
+/// Lazily instantiate the frozen v1 Osaka overlay only while
+/// `HouseguestMode::Classic` is active.
+fn ensure_classic_guest<'a>(
+    ui: &mut Ui,
+    guest: &'a mut Option<super::houseguest::Guest>,
+    date: Option<chrono::NaiveDate>,
+) -> Option<&'a mut super::houseguest::Guest> {
+    if !ui.houseguest_mode().is_classic() {
+        return None;
+    }
+    if guest.is_none() {
+        let mut g = match ui.houseguest_ledger.take() {
+            Some(Ok(ledger)) => super::houseguest::Guest::restore(ledger),
+            None => super::houseguest::Guest::new(rand::random()),
+            Some(Err(())) => {
+                let mut g = super::houseguest::Guest::new(rand::random());
+                g.keep_unsaved();
+                g
+            }
+        };
+        // Her clock counts no more than this in one step: `Instant` may or
+        // may not count a suspend (std leaves it unspecified).
+        g.cap_steps(Some(HOUSEGUEST_CLOCK_CAP_MS));
+        if let Some(picker) = ui.image_picker() {
+            g.set_picker(picker);
+        }
+        g.set_date(date);
+        *guest = Some(g);
+    }
+    guest.as_mut()
+}
+
+/// Lazily instantiate the Houseguest v2 ("Isako's Workshop") overlay only
+/// while a factory mode is active.
+fn ensure_factory_overlay<'a>(
+    ui: &mut Ui,
+    factory: &'a mut Option<super::factory_view::FactoryOverlay>,
+) -> Option<&'a mut super::factory_view::FactoryOverlay> {
+    if !ui.houseguest_mode().is_factory() {
+        return None;
+    }
+    if factory.is_none() {
+        let overlay = match ui.factory_state.take() {
+            Some(Ok(encoded)) => match super::factory_view::FactoryOverlay::restore(&encoded) {
+                Ok(restored) => Some(restored),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot restore houseguest v2; starting fresh unsaved");
+                    let mut fresh = super::factory_view::FactoryOverlay::new(rand::random())?;
+                    fresh.keep_unsaved();
+                    Some(fresh)
+                }
+            },
+            None => super::factory_view::FactoryOverlay::new(rand::random()),
+            Some(Err(())) => {
+                let mut fresh = super::factory_view::FactoryOverlay::new(rand::random())?;
+                fresh.keep_unsaved();
+                Some(fresh)
+            }
+        };
+        *factory = overlay;
+    }
+    factory.as_mut()
+}
+
 /// Apply a confirmed "Osaka moved out" (the settings screen sets the
 /// flag). The loop's top and its exit both look, so a move-out
 /// confirmed in the last turn isn't lost.
@@ -757,13 +904,15 @@ fn take_move_out(ui: &mut Ui, guest: &mut super::houseguest::Guest) {
     }
 }
 
-/// Draw one frame: the UI, then the houseguest over it. The idle view is
-/// built after the UI's draw, which measures the pane rectangles.
+/// Draw one frame: the UI, then the active houseguest overlay over it.
+/// The idle view is built after the UI's draw, which measures the pane
+/// rectangles.
 fn draw<A: TerminalAdapter>(
     adapter: &mut A,
     ui: &mut Ui,
     renderer: &mut super::layout::Renderer,
-    guest: &mut super::houseguest::Guest,
+    guest: &mut Option<super::houseguest::Guest>,
+    factory: &mut Option<super::factory_view::FactoryOverlay>,
 ) -> Result<(), <A::Backend as tuirealm::ratatui::backend::Backend>::Error>
 where
     A::Backend: FrameBackend,
@@ -771,8 +920,22 @@ where
     let now = now_millis();
     draw_frame(adapter.raw_mut(), |frame| {
         ui.draw_with_renderer(frame, renderer);
-        let view = ui.idle_view(renderer.image_regions());
-        guest.paint(frame.buffer_mut(), &view, now);
+        match ui.houseguest_mode() {
+            crate::config::HouseguestMode::Off => {}
+            crate::config::HouseguestMode::Classic => {
+                if let Some(classic) = guest.as_mut() {
+                    let view = ui.idle_view(renderer.image_regions());
+                    classic.paint(frame.buffer_mut(), &view, now);
+                }
+            }
+            crate::config::HouseguestMode::FactoryOnPlay
+            | crate::config::HouseguestMode::FactoryAlways => {
+                if let Some(overlay) = ensure_factory_overlay(ui, factory) {
+                    let view = ui.factory_view(renderer.image_regions());
+                    overlay.paint(frame.buffer_mut(), &view, now);
+                }
+            }
+        }
     })
 }
 
@@ -1639,6 +1802,37 @@ mod exit_save_tests {
                 layout_stored: false,
                 ..Case::new(record, Exit::ActionsClosed)
             });
+        }
+    }
+
+    #[test]
+    fn non_classic_modes_never_instantiate_v1_osaka() {
+        for mode in [
+            crate::config::HouseguestMode::Off,
+            crate::config::HouseguestMode::FactoryOnPlay,
+            crate::config::HouseguestMode::FactoryAlways,
+        ] {
+            let settings = Settings {
+                username: Some("kim".into()),
+                password: Some("test".into()),
+                houseguest_mode: mode,
+                ..Settings::default()
+            };
+            let mut ui = Ui::with_setup(UserId::new("kim"), settings, vec![], false);
+            ui.houseguest_ledger = Some(Ok(stored()));
+            let (input_tx, input_rx) = super::super::delivery::channel();
+            let (action_tx, mut action_rx) = mpsc::channel(64);
+            input_tx.send(UiInput::Shutdown).unwrap();
+            let mut adapter = FlakyAdapter::new(usize::MAX);
+            let exit = run_ui_loop(ui, input_rx, action_tx, &mut adapter, JUNE_17);
+            assert!(exit.houseguest.is_none(), "{mode:?}");
+            assert_eq!(exit.houseguest_date, None, "{mode:?}");
+            while let Ok(action) = action_rx.try_recv() {
+                assert!(
+                    !matches!(action, UserAction::SaveHouseguest(_)),
+                    "{mode:?} should not save v1 ledger"
+                );
+            }
         }
     }
 }

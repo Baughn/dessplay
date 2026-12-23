@@ -1,0 +1,1735 @@
+//! Pure deterministic 2-plane factory world state, backpressure belt/tunnel
+//! transport, union-find kinetic networks, `ProjectEscrow`, and strict `u64`
+//! per-tick mass conservation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::factory::catalog::{
+    BarkEvent, Catalog, Dir, ItemId, LivingSlot, MachineBehavior, MachineId, MilestoneId, MojoTier,
+    PlaceableKind, PortIo, PropId, RecipeId,
+};
+
+/// 2D grid coordinate (`u16` cell space).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Pos {
+    /// Column index (`0..width`).
+    pub x: u16,
+    /// Row index (`0..height`).
+    pub y: u16,
+}
+
+impl Pos {
+    /// Construct a new grid position.
+    pub const fn new(x: u16, y: u16) -> Self {
+        Self { x, y }
+    }
+
+    /// Manhattan distance between two grid positions.
+    pub const fn manhattan(self, other: Self) -> u16 {
+        self.x.abs_diff(other.x) + self.y.abs_diff(other.y)
+    }
+
+    /// Step one tile in `dir`, returning `None` if out of bounds `(w, h)`.
+    pub fn step(self, dir: Dir, w: u16, h: u16) -> Option<Self> {
+        let (dx, dy) = dir.delta();
+        let nx = i32::from(self.x) + i32::from(dx);
+        let ny = i32::from(self.y) + i32::from(dy);
+        if nx < 0 || ny < 0 || nx >= i32::from(w) || ny >= i32::from(h) {
+            return None;
+        }
+        Some(Self {
+            x: nx as u16,
+            y: ny as u16,
+        })
+    }
+}
+
+/// Axis-aligned grid rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rect {
+    /// Left column.
+    pub x: u16,
+    /// Top row.
+    pub y: u16,
+    /// Width in cells.
+    pub w: u16,
+    /// Height in cells.
+    pub h: u16,
+}
+
+impl Rect {
+    /// Construct a rectangle.
+    pub const fn new(x: u16, y: u16, w: u16, h: u16) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Whether `pos` lies inside this rectangle.
+    pub const fn contains(self, pos: Pos) -> bool {
+        pos.x >= self.x
+            && pos.x < self.x.saturating_add(self.w)
+            && pos.y >= self.y
+            && pos.y < self.y.saturating_add(self.h)
+    }
+
+    /// Rightmost exclusive column.
+    pub const fn right(self) -> u16 {
+        self.x.saturating_add(self.w)
+    }
+
+    /// Bottom exclusive row.
+    pub const fn bottom(self) -> u16 {
+        self.y.saturating_add(self.h)
+    }
+}
+
+/// Tunnel hood endpoint role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TunnelRole {
+    /// Submerges surface items underground along `dir`.
+    Entry,
+    /// Resurfaces items back onto surface belts along `dir`.
+    Exit,
+}
+
+/// Surface layer tile (machines, belts, splitters, tunnels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfaceTile {
+    /// Open walkable floor.
+    #[default]
+    Empty,
+    /// One cell of a multi-tile placed machine (`machine_id` key into `World::machines`).
+    MachinePart {
+        /// Key into `World::machines`.
+        machine_uid: u32,
+        /// Relative X inside machine footprint.
+        rel_x: u8,
+        /// Relative Y inside machine footprint.
+        rel_y: u8,
+    },
+    /// Directional conveyor belt segment (`1:1` backed by `belt_item`).
+    Belt {
+        /// Flow direction.
+        dir: Dir,
+        /// Belt tier (`1` Andesite, `3` Express).
+        tier: u8,
+        /// Backing item ID for exact 1:1 conservation.
+        backing_item: ItemId,
+        /// Optional carried item + ticks remaining before advancing.
+        item: Option<(ItemId, u8)>,
+    },
+    /// 1×1 splitter / optional item filter (`1:1` backed by `splitter_unit`).
+    Splitter {
+        /// Primary flow direction.
+        dir: Dir,
+        /// Optional item routed to right-hand side port.
+        filter: Option<ItemId>,
+        /// Round-robin toggle when `filter == None`.
+        toggle: bool,
+        /// Backing item ID.
+        backing_item: ItemId,
+        /// Carried item.
+        item: Option<(ItemId, u8)>,
+    },
+    /// Underground tunnel hood (`1:1` backed by `tunnel_hood`).
+    Tunnel {
+        /// Tunnel direction.
+        dir: Dir,
+        /// Entry or exit hood.
+        role: TunnelRole,
+        /// Paired span distance (`2..=6`).
+        span: u8,
+        /// Backing item ID.
+        backing_item: ItemId,
+        /// Carried item.
+        item: Option<(ItemId, u8)>,
+    },
+}
+
+/// Underfloor kinetic layer tile (zero surface belt conflict!).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KineticTile {
+    /// No shaft under this cell.
+    #[default]
+    None,
+    /// Underfloor kinetic shaft (`1:1` backed by `shaft_segment`).
+    Shaft {
+        /// Connects East-West.
+        horiz: bool,
+        /// Connects North-South.
+        vert: bool,
+        /// Backing item ID.
+        backing_item: ItemId,
+    },
+    /// Built-in drive coupling directly under a kinetic machine/generator footprint.
+    MachineDrive {
+        /// Machine UID coupled to this cell.
+        machine_uid: u32,
+    },
+}
+
+/// Combined two-plane cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cell {
+    /// Surface layer (machines, belts, tunnels, splitters).
+    pub surface: SurfaceTile,
+    /// Underfloor kinetic shaft layer.
+    pub kinetic: KineticTile,
+}
+
+/// In-progress recipe craft holding its consumed inputs until completion so
+/// dismantling mid-craft refunds 100% cleanly (`Δ = 0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCraft {
+    /// Recipe being crafted.
+    pub recipe: RecipeId,
+    /// Held inputs (counted in `MachineBuffers` / `WorkersInv` until completion).
+    pub held_inputs: Vec<(ItemId, u32)>,
+    /// Remaining ticks (in Q8 sub-ticks for smooth RPM/focus scaling).
+    pub remaining_q8: u32,
+}
+
+/// A live machine instance on the factory floor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInstance {
+    /// Stable monotonic UID.
+    pub uid: u32,
+    /// Interned machine archetype.
+    pub kind: MachineId,
+    /// Top-left grid coordinate.
+    pub pos: Pos,
+    /// Configured recipe (for `Processor`).
+    pub recipe: Option<RecipeId>,
+    /// Targeted ore (for `ChatMiner`).
+    pub target_ore: Option<ItemId>,
+    /// Typed input slots (or general crate contents for `Storage`/`DepotPort`).
+    pub inputs: BTreeMap<ItemId, u32>,
+    /// Output buffer awaiting belt push or worker pickup.
+    pub outputs: BTreeMap<ItemId, u32>,
+    /// Buffered unburned fuel quantity (conserved until burned).
+    pub fuel_item: Option<ItemId>,
+    /// Count of unburned fuel items held in the firebox.
+    pub fuel_qty: u32,
+    /// Remaining burn ticks from the currently lit fuel item.
+    pub fuel_ticks_left: u16,
+    /// Currently executing craft (inputs held inside until completion).
+    pub active_craft: Option<ActiveCraft>,
+    /// Whether temporarily disabled (0 SU draw during overstress recovery).
+    pub disabled: bool,
+    /// Connected kinetic network ID (recomputed every tick).
+    pub network_id: u16,
+    /// Chat miner tick phase.
+    pub miner_cooldown: u16,
+    /// Telemetry: consecutive ticks starved of inputs/fuel.
+    pub starved_ticks: u32,
+    /// Telemetry: consecutive ticks blocked on full outputs.
+    pub blocked_ticks: u32,
+}
+
+impl MachineInstance {
+    /// Check if this machine structurally accepts `item` as a recipe/storage input.
+    /// Wrong items are structurally rejected (slot contamination unrepresentable).
+    pub fn accepts_input(&self, catalog: &Catalog, item: ItemId) -> bool {
+        let def = catalog.machine(self.kind);
+        match def.behavior {
+            MachineBehavior::Processor { .. } => {
+                let Some(rid) = self.recipe else {
+                    return false;
+                };
+                let r = catalog.recipe(rid);
+                r.inputs.iter().any(|&(req, qty)| {
+                    req == item
+                        && self.inputs.get(&item).copied().unwrap_or(0)
+                            < qty.saturating_mul(4).max(8)
+                })
+            }
+            MachineBehavior::Storage { slots, stack_limit } => {
+                let cur = self.inputs.get(&item).copied().unwrap_or(0);
+                if cur > 0 {
+                    cur < stack_limit
+                } else {
+                    self.inputs.len() < usize::from(slots)
+                }
+            }
+            MachineBehavior::DepotPort { batch_size } => {
+                let cur = self.inputs.get(&item).copied().unwrap_or(0);
+                cur < u32::from(batch_size).saturating_mul(4)
+            }
+            MachineBehavior::Generator { .. }
+            | MachineBehavior::ChatMiner { .. }
+            | MachineBehavior::Utility { .. } => false,
+        }
+    }
+
+    /// Check if this machine structurally accepts `item` as burner fuel.
+    pub fn accepts_fuel(&self, catalog: &Catalog, item: ItemId) -> bool {
+        let def = catalog.machine(self.kind);
+        def.fuel_tag && catalog.item(item).fuel_ticks > 0 && self.fuel_qty < 16
+    }
+
+    /// World-space coordinates of every `(port_cell, outward_neighbor, io)` on this machine.
+    pub fn world_ports(
+        &self,
+        catalog: &Catalog,
+        w: u16,
+        h: u16,
+    ) -> Vec<(Pos, Option<Pos>, Dir, PortIo)> {
+        let def = catalog.machine(self.kind);
+        def.ports
+            .iter()
+            .map(|p| {
+                let cell = Pos::new(
+                    self.pos.x.saturating_add(u16::from(p.rel.0)),
+                    self.pos.y.saturating_add(u16::from(p.rel.1)),
+                );
+                let out = cell.step(p.dir, w, h);
+                (cell, out, p.dir, p.io)
+            })
+            .collect()
+    }
+}
+
+/// Summary of one connected kinetic shaft network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KineticNetworkInfo {
+    /// Total SU supplied by active generators on this network.
+    pub supply_su: u32,
+    /// Total SU demanded by enabled machines on this network.
+    pub demand_su: u32,
+    /// Active speed multiplier tier (`1..=3`, or `0` if unpowered/overstressed).
+    pub rpm_tier: u8,
+    /// True iff `demand_su > supply_su` (authentic Create overstress halt).
+    pub overstressed: bool,
+}
+
+/// World-owned blueprint ghost operation (intent lives in world state!).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GhostOp {
+    /// Place a machine (`1:1` consumes `item` from inventory).
+    BuildMachine {
+        /// Machine archetype to place.
+        kind: MachineId,
+        /// Optional recipe to pre-configure on placement.
+        recipe: Option<RecipeId>,
+        /// Optional target ore for `ChatMiner`.
+        target_ore: Option<ItemId>,
+    },
+    /// Place a surface conveyor belt (`1:1` consumes `backing_item`).
+    BuildBelt {
+        /// Belt flow direction.
+        dir: Dir,
+        /// Belt tier (`1` or `3`).
+        tier: u8,
+        /// Backing item (`belt_segment` or `express_belt_segment`).
+        backing_item: ItemId,
+    },
+    /// Place an underfloor kinetic shaft (`1:1` consumes `shaft_segment`).
+    BuildShaft {
+        /// Connects horizontally.
+        horiz: bool,
+        /// Connects vertically.
+        vert: bool,
+    },
+    /// Place a tunnel entrance or exit hood (`1:1` consumes `tunnel_hood`).
+    BuildTunnel {
+        /// Flow direction.
+        dir: Dir,
+        /// Entry or Exit.
+        role: TunnelRole,
+        /// Span to matching hood.
+        span: u8,
+    },
+    /// Place a surface splitter (`1:1` consumes `splitter_unit`).
+    BuildSplitter {
+        /// Primary direction.
+        dir: Dir,
+        /// Optional filter item.
+        filter: Option<ItemId>,
+    },
+    /// Dismantle an obsolete surface entity (`1:1` refunds into inventory).
+    DeconstructSurface,
+}
+
+impl GhostOp {
+    /// Priority tier for machine-first execution:
+    /// `0` = Deconstruct, `1` = Generators, `2` = Underfloor Shafts,
+    /// `3` = Processors/Storage/Miners, `4` = Surface Belts/Tunnels/Splitters.
+    /// Building Generators + Shafts before SU-drawing Machines prevents
+    /// construction-time overstress faults.
+    pub fn build_priority(&self, catalog: &Catalog) -> u8 {
+        match self {
+            Self::DeconstructSurface => 0,
+            Self::BuildMachine { kind, .. } => {
+                if matches!(
+                    catalog.machine(*kind).behavior,
+                    MachineBehavior::Generator { .. }
+                ) {
+                    1
+                } else {
+                    3
+                }
+            }
+            Self::BuildShaft { .. } => 2,
+            Self::BuildBelt { .. } | Self::BuildTunnel { .. } | Self::BuildSplitter { .. } => 4,
+        }
+    }
+
+    /// The exact `1:1` crafted item required to execute this build ghost (`None` for Deconstruct).
+    pub fn required_item(&self, catalog: &Catalog) -> Option<ItemId> {
+        match self {
+            Self::BuildMachine { kind, .. } => Some(catalog.machine(*kind).item),
+            Self::BuildBelt { backing_item, .. } => Some(*backing_item),
+            Self::BuildShaft { .. } => Some(catalog.shaft_item),
+            Self::BuildTunnel { .. } => Some(catalog.tunnel_item),
+            Self::BuildSplitter { .. } => Some(catalog.splitter_item),
+            Self::DeconstructSurface => None,
+        }
+    }
+}
+
+/// Multi-night incremental construction escrow (`100%` mass-conserved).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEscrow {
+    /// Milestone being funded.
+    pub milestone: MilestoneId,
+    /// Required bill of materials.
+    pub required: BTreeMap<ItemId, u32>,
+    /// Physically delivered items so far (persisted in SQLite, counted in ledger).
+    pub delivered: BTreeMap<ItemId, u32>,
+    /// Site coordinate for deliveries (Workbench / Slipstream Depot).
+    pub site_pos: Pos,
+}
+
+impl ProjectEscrow {
+    /// Remaining needed count for `item`.
+    pub fn remaining(&self, item: ItemId) -> u32 {
+        let req = self.required.get(&item).copied().unwrap_or(0);
+        let del = self.delivered.get(&item).copied().unwrap_or(0);
+        req.saturating_sub(del)
+    }
+
+    /// True when every required item has been delivered.
+    pub fn is_complete(&self) -> bool {
+        self.required
+            .iter()
+            .all(|(&id, &req)| self.delivered.get(&id).copied().unwrap_or(0) >= req)
+    }
+
+    /// Progress in basis points (`0..=10000`).
+    pub fn progress_bps(&self) -> u16 {
+        let total_req: u64 = self.required.values().map(|&v| u64::from(v)).sum();
+        if total_req == 0 {
+            return 10_000;
+        }
+        let total_del: u64 = self
+            .required
+            .iter()
+            .map(|(&id, &req)| u64::from(self.delivered.get(&id).copied().unwrap_or(0).min(req)))
+            .sum();
+        ((total_del.saturating_mul(10_000)) / total_req).min(10_000) as u16
+    }
+}
+
+/// Ephemeral visual feedback event (32-slot ring read by `ui/factory_view/`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FxKind {
+    /// 1-tick cyan chalk-compile flash when a ghost becomes a real entity.
+    CompileFlash,
+    /// Mining strike spark on chat cell or west border.
+    Strike {
+        /// Chat `(row, col)` if striking a visible chat cell.
+        chat_cell: Option<(u8, u8)>,
+    },
+    /// Day-1 dumb Mojo bonked a wrong item against a typed port (`?`).
+    MojoBonk,
+    /// Speech bubble / workshop log micro-bark.
+    Bark {
+        /// Bark category.
+        event: BarkEvent,
+        /// Rendered data-driven line.
+        text: String,
+    },
+    /// Slipstream cargo pod arrival.
+    PodLand {
+        /// Item delivered.
+        item: ItemId,
+        /// Quantity delivered.
+        qty: u32,
+    },
+}
+
+/// Timed VFX entry inside `World::fx_ring`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxEvent {
+    /// Grid position.
+    pub pos: Pos,
+    /// Event payload.
+    pub kind: FxKind,
+    /// Remaining ticks until expiry.
+    pub ttl: u8,
+}
+
+/// Cumulative `u64` conservation-of-mass ledger (verified every tick in tests).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConservationLedger {
+    /// Exact Day-1 starter kit items (`t = 0`, never mutated afterward).
+    pub starter_kit: BTreeMap<ItemId, u64>,
+    /// Cumulative raw ores mined from chat / west-seam overburden.
+    pub mined: BTreeMap<ItemId, u64>,
+    /// Cumulative outputs produced by completed hand/machine recipes.
+    pub recipe_out: BTreeMap<ItemId, u64>,
+    /// Cumulative inputs consumed by completed recipes + burned fuel.
+    pub recipe_in: BTreeMap<ItemId, u64>,
+    /// Cumulative provisions consumed for focus/Mojo buffs.
+    pub consumed_provisions: BTreeMap<ItemId, u64>,
+    /// Cumulative items exported to off-screen Vault / DepotBridge.
+    pub depot_exported: BTreeMap<ItemId, u64>,
+    /// Cumulative items imported from off-screen Vault / DepotBridge.
+    pub depot_imported: BTreeMap<ItemId, u64>,
+    /// Cumulative items permanently contributed to Daikoku Relay or Milestones.
+    pub relay_sent: BTreeMap<ItemId, u64>,
+}
+
+/// Conservation mismatch error reported by [`World::assert_conservation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConservationError {
+    /// Item that failed conservation.
+    pub item_slug: String,
+    /// Physical count observed in world + workers + escrow.
+    pub actual: u64,
+    /// Expected ledger balance.
+    pub expected: i128,
+}
+
+impl fmt::Display for ConservationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "mass conservation violated for '{}': actual={} expected={}",
+            self.item_slug, self.actual, self.expected
+        )
+    }
+}
+
+impl std::error::Error for ConservationError {}
+
+/// Unique worker ID inside `WorkerPool` (`0` = Isako, `1..` = Mojos).
+pub type WorkerId = u8;
+
+/// Dynamic zone layout rectangles computed by `layout.rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneRects {
+    /// Top-right carved-out Living Space (`Mezzanine Alcove` → `Encoder Sanctum`).
+    pub living: Rect,
+    /// Single-cell threshold doorway connecting `living` to the factory floor.
+    pub threshold: Pos,
+    /// Left border mining frontier adjacent to upper-third chat.
+    pub west_frontier: Rect,
+    /// Power/kinetic generator spine.
+    pub power_spine: Rect,
+    /// Right-edge Slipstream Depot & Mall dock.
+    pub east_dock: Rect,
+    /// Central stratified production floor.
+    pub production: Rect,
+}
+
+/// Complete serializable headless factory world state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct World {
+    /// Logical grid width in terminal cells.
+    pub width: u16,
+    /// Logical grid height in terminal cells.
+    pub height: u16,
+    /// Current settled viewport size (transient shrinks clip without tearing down).
+    pub viewport: (u16, u16),
+    /// Consecutive ticks the viewport has stayed significantly smaller than logical bounds.
+    pub shrink_ticks: u16,
+    /// Current 4 Hz simulation tick.
+    pub tick: u64,
+    /// Dense `width * height` two-plane grid.
+    pub cells: Vec<Cell>,
+    /// Dynamic macro-zone rects.
+    pub zones: ZoneRects,
+    /// Placed machines keyed by monotonic `uid`.
+    pub machines: BTreeMap<u32, MachineInstance>,
+    /// Next machine UID.
+    next_machine_uid: u32,
+    /// Kinetic networks recomputed each tick.
+    pub networks: Vec<KineticNetworkInfo>,
+    /// World-owned surface blueprint ghosts (`Pos -> GhostOp`).
+    pub ghosts: BTreeMap<Pos, GhostOp>,
+    /// World-owned underfloor kinetic shaft ghosts (`Pos -> GhostOp::BuildShaft`),
+    /// kept structurally disjoint from `ghosts` so crossing surface belts can
+    /// never drop an underfloor kinetic shaft!
+    pub kinetic_ghosts: BTreeMap<Pos, GhostOp>,
+    /// Chalk reveal sweep cursor (`0..=total_ghosts`).
+    pub chalk_revealed: u16,
+    /// World-owned tile reservations (`Pos -> WorkerId`) preventing Mojo/Isako races.
+    pub reserved: FxHashMap<Pos, WorkerId>,
+    /// Installed Living Space props by slot (`1:1` conserved).
+    pub living_props: BTreeMap<LivingSlot, PropId>,
+    /// Active Living Space carve-out room tier (`1..=3`).
+    pub room_tier: u8,
+    /// Unlocked machine archetypes beyond Night-1 T1 defaults.
+    pub unlocked_machines: BTreeSet<MachineId>,
+    /// Unlocked milestones (`MilestoneId`s completed).
+    pub completed_milestones: BTreeSet<MilestoneId>,
+    /// Current Mojo intelligence tier (`Dumb` → `Hauler` → `Builder`).
+    pub mojo_tier: MojoTier,
+    /// Active multi-night background project escrow.
+    pub macro_project: Option<ProjectEscrow>,
+    /// Current Isako focus speed multiplier in Q8 (`256 = 1.0×` baseline, never `< 256`).
+    pub focus_q8: u16,
+    /// Remaining ticks on active provision focus buff.
+    pub focus_buff_ticks: u16,
+    /// Remaining ticks on active Mojo kirabug treat speed buff.
+    pub mojo_buff_ticks: u16,
+    /// Ephemeral VFX / bark ring (bounded to 32 entries).
+    pub fx_ring: Vec<FxEvent>,
+    /// Exact per-tick conservation-of-mass ledger.
+    pub ledger: ConservationLedger,
+}
+
+impl World {
+    /// Initialize a clean Day-1 workshop with the exact starter kit:
+    /// `1× alcove_workbench`, `0` ores/belts/machines/props (tool & Mojos held by `WorkerPool`).
+    pub fn new(catalog: &Catalog, width: u16, height: u16) -> Self {
+        let w = width.max(32);
+        let h = height.max(16);
+        let mut world = Self {
+            width: w,
+            height: h,
+            viewport: (w, h),
+            shrink_ticks: 0,
+            tick: 0,
+            cells: vec![Cell::default(); usize::from(w) * usize::from(h)],
+            zones: compute_zones(catalog, w, h, 1),
+            machines: BTreeMap::new(),
+            next_machine_uid: 1,
+            networks: Vec::new(),
+            ghosts: BTreeMap::new(),
+            kinetic_ghosts: BTreeMap::new(),
+            chalk_revealed: 0,
+            reserved: FxHashMap::default(),
+            living_props: BTreeMap::new(),
+            room_tier: 1,
+            unlocked_machines: default_t1_machines(catalog),
+            completed_milestones: BTreeSet::new(),
+            mojo_tier: MojoTier::Dumb,
+            macro_project: None,
+            focus_q8: 256,
+            focus_buff_ticks: 0,
+            mojo_buff_ticks: 0,
+            fx_ring: Vec::new(),
+            ledger: ConservationLedger::default(),
+        };
+
+        // Place starter non-dismantleable alcove_workbench inside the Mezzanine Alcove.
+        let wb_id = catalog.starter_kit.workbench_machine;
+        let wb_item = catalog.machine(wb_id).item;
+        let wb_pos = Pos::new(
+            world.zones.living.x.saturating_add(1),
+            world.zones.living.y.saturating_add(1),
+        );
+        let _ = world.place_machine_raw(catalog, wb_id, wb_pos, None, None);
+        *world.ledger.starter_kit.entry(wb_item).or_insert(0) += 1;
+        *world
+            .ledger
+            .starter_kit
+            .entry(catalog.starter_kit.tool_item)
+            .or_insert(0) += 1;
+
+        world
+    }
+
+    /// Index into dense `cells` array.
+    pub fn idx(&self, pos: Pos) -> Option<usize> {
+        if pos.x < self.width && pos.y < self.height {
+            Some(usize::from(pos.y) * usize::from(self.width) + usize::from(pos.x))
+        } else {
+            None
+        }
+    }
+
+    /// Borrow cell at `pos`.
+    pub fn cell(&self, pos: Pos) -> Option<&Cell> {
+        self.idx(pos).and_then(|i| self.cells.get(i))
+    }
+
+    /// Mutably borrow cell at `pos`.
+    pub fn cell_mut(&mut self, pos: Pos) -> Option<&mut Cell> {
+        self.idx(pos).and_then(|i| self.cells.get_mut(i))
+    }
+
+    /// Push an ephemeral VFX or bark event (capped at 32 entries).
+    pub fn push_fx(&mut self, pos: Pos, kind: FxKind, ttl: u8) {
+        if self.fx_ring.len() >= 32 {
+            self.fx_ring.remove(0);
+        }
+        self.fx_ring.push(FxEvent { pos, kind, ttl });
+    }
+
+    /// Emit a data-driven micro-bark from `catalog.barks`.
+    pub fn emit_bark(&mut self, catalog: &Catalog, pos: Pos, event: BarkEvent) {
+        if let Some(text) = catalog.pick_bark(event, self.tick) {
+            self.push_fx(
+                pos,
+                FxKind::Bark {
+                    event,
+                    text: text.to_string(),
+                },
+                16,
+            );
+        }
+    }
+
+    /// Check if `pos` is a legal footprint placement for machine `kind` (surface free).
+    pub fn can_place_machine(&self, catalog: &Catalog, kind: MachineId, pos: Pos) -> bool {
+        let def = catalog.machine(kind);
+        let fw = u16::from(def.size.0);
+        let fh = u16::from(def.size.1);
+        if pos.x.saturating_add(fw) > self.width || pos.y.saturating_add(fh) > self.height {
+            return false;
+        }
+        for dy in 0..fh {
+            for dx in 0..fw {
+                let p = Pos::new(pos.x + dx, pos.y + dy);
+                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Place a machine onto the grid (caller handles 1:1 inventory deduction).
+    pub fn place_machine_raw(
+        &mut self,
+        catalog: &Catalog,
+        kind: MachineId,
+        pos: Pos,
+        recipe: Option<RecipeId>,
+        target_ore: Option<ItemId>,
+    ) -> Option<u32> {
+        if !self.can_place_machine(catalog, kind, pos) {
+            return None;
+        }
+        let def = catalog.machine(kind);
+        let uid = self.next_machine_uid;
+        self.next_machine_uid = self.next_machine_uid.saturating_add(1);
+        let is_kinetic =
+            def.power_draw_su > 0 || matches!(def.behavior, MachineBehavior::Generator { .. });
+
+        for dy in 0..def.size.1 {
+            for dx in 0..def.size.0 {
+                let p = Pos::new(pos.x + u16::from(dx), pos.y + u16::from(dy));
+                if let Some(c) = self.cell_mut(p) {
+                    c.surface = SurfaceTile::MachinePart {
+                        machine_uid: uid,
+                        rel_x: dx,
+                        rel_y: dy,
+                    };
+                    if is_kinetic && matches!(c.kinetic, KineticTile::None) {
+                        c.kinetic = KineticTile::MachineDrive { machine_uid: uid };
+                    }
+                }
+            }
+        }
+        self.machines.insert(
+            uid,
+            MachineInstance {
+                uid,
+                kind,
+                pos,
+                recipe,
+                target_ore,
+                inputs: BTreeMap::new(),
+                outputs: BTreeMap::new(),
+                fuel_item: None,
+                fuel_qty: 0,
+                fuel_ticks_left: 0,
+                active_craft: None,
+                disabled: false,
+                network_id: 0,
+                miner_cooldown: 0,
+                starved_ticks: 0,
+                blocked_ticks: 0,
+            },
+        );
+        Some(uid)
+    }
+
+    /// Remove a placed machine (refusing starter `alcove_workbench`) and return
+    /// all conserved items (`1× machine_item` + buffers + fuel + held craft inputs).
+    pub fn remove_machine_raw(
+        &mut self,
+        catalog: &Catalog,
+        uid: u32,
+    ) -> Option<Vec<(ItemId, u32)>> {
+        let m = self.machines.get(&uid)?;
+        if m.kind == catalog.starter_kit.workbench_machine {
+            return None;
+        }
+        let m = self.machines.remove(&uid)?;
+        let def = catalog.machine(m.kind);
+        for dy in 0..def.size.1 {
+            for dx in 0..def.size.0 {
+                let p = Pos::new(m.pos.x + u16::from(dx), m.pos.y + u16::from(dy));
+                if let Some(c) = self.cell_mut(p) {
+                    c.surface = SurfaceTile::Empty;
+                    if matches!(c.kinetic, KineticTile::MachineDrive { machine_uid } if machine_uid == uid)
+                    {
+                        c.kinetic = KineticTile::None;
+                    }
+                }
+            }
+        }
+        let mut refund = Vec::new();
+        refund.push((def.item, 1));
+        for (id, qty) in m.inputs {
+            if qty > 0 {
+                refund.push((id, qty));
+            }
+        }
+        for (id, qty) in m.outputs {
+            if qty > 0 {
+                refund.push((id, qty));
+            }
+        }
+        if let Some(fuel_id) = m.fuel_item
+            && m.fuel_qty > 0
+        {
+            refund.push((fuel_id, m.fuel_qty));
+        }
+        if let Some(craft) = m.active_craft {
+            for (id, qty) in craft.held_inputs {
+                if qty > 0 {
+                    refund.push((id, qty));
+                }
+            }
+        }
+        Some(refund)
+    }
+
+    /// Remove a surface logistics tile (Belt / Splitter / Tunnel) at `pos` and
+    /// return its backing item + any carried item (`1:1` conserved).
+    pub fn remove_surface_tile_raw(&mut self, pos: Pos) -> Vec<(ItemId, u32)> {
+        let Some(c) = self.cell_mut(pos) else {
+            return Vec::new();
+        };
+        let mut refund = Vec::new();
+        match c.surface {
+            SurfaceTile::Belt {
+                backing_item, item, ..
+            }
+            | SurfaceTile::Splitter {
+                backing_item, item, ..
+            }
+            | SurfaceTile::Tunnel {
+                backing_item, item, ..
+            } => {
+                refund.push((backing_item, 1));
+                if let Some((it, _)) = item {
+                    refund.push((it, 1));
+                }
+                c.surface = SurfaceTile::Empty;
+            }
+            SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+        }
+        refund
+    }
+
+    /// Check whether a machine's port at `(port_cell, dir, io)` is connected to
+    /// a live belt/tunnel/splitter/storage tile (automatic gofer-to-belt handoff!).
+    pub fn port_is_belted(&self, port_cell: Pos, dir: Dir, io: PortIo) -> bool {
+        let Some(adj) = port_cell.step(dir, self.width, self.height) else {
+            return false;
+        };
+        let Some(cell) = self.cell(adj) else {
+            return false;
+        };
+        match cell.surface {
+            SurfaceTile::Belt { dir: bdir, .. }
+            | SurfaceTile::Splitter { dir: bdir, .. }
+            | SurfaceTile::Tunnel { dir: bdir, .. } => match io {
+                PortIo::In => bdir == dir.opposite(),
+                PortIo::Out => bdir != dir.opposite(),
+                PortIo::Bidir => true,
+            },
+            SurfaceTile::MachinePart { .. } => true,
+            SurfaceTile::Empty => false,
+        }
+    }
+
+    /// Recompute connected kinetic networks via union-find over `KineticTile`s.
+    pub fn recompute_kinetics(&mut self, catalog: &Catalog) {
+        let n = self.cells.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+
+        let w = self.width;
+        let h = self.height;
+        for y in 0..h {
+            for x in 0..w {
+                let p = Pos::new(x, y);
+                let Some(idx) = self.idx(p) else { continue };
+                if matches!(self.cells[idx].kinetic, KineticTile::None) {
+                    continue;
+                }
+                for dir in [Dir::East, Dir::South] {
+                    if let Some(np) = p.step(dir, w, h)
+                        && let Some(nidx) = self.idx(np)
+                        && !matches!(self.cells[nidx].kinetic, KineticTile::None)
+                    {
+                        union(&mut parent, idx, nidx);
+                    }
+                }
+            }
+        }
+
+        // Map root -> compact network index.
+        let mut root_to_net: FxHashMap<usize, u16> = FxHashMap::default();
+        let mut nets: Vec<KineticNetworkInfo> = Vec::new();
+        let mut machine_roots: Vec<(u32, usize)> = Vec::new();
+
+        for (&uid, m) in &self.machines {
+            let def = catalog.machine(m.kind);
+            let is_kinetic =
+                def.power_draw_su > 0 || matches!(def.behavior, MachineBehavior::Generator { .. });
+            if !is_kinetic {
+                continue;
+            }
+            if let Some(idx) = self.idx(m.pos) {
+                let root = find(&mut parent, idx);
+                let net_id = *root_to_net.entry(root).or_insert_with(|| {
+                    let id = nets.len() as u16;
+                    nets.push(KineticNetworkInfo::default());
+                    id
+                });
+                machine_roots.push((uid, usize::from(net_id)));
+
+                let net = &mut nets[usize::from(net_id)];
+                if !m.disabled {
+                    net.demand_su = net.demand_su.saturating_add(def.power_draw_su);
+                    if let MachineBehavior::Generator {
+                        supply_su,
+                        rpm_tier,
+                        fueled,
+                    } = def.behavior
+                    {
+                        let running = !fueled || m.fuel_ticks_left > 0 || m.fuel_qty > 0;
+                        if running {
+                            net.supply_su = net.supply_su.saturating_add(supply_su);
+                            net.rpm_tier = net.rpm_tier.max(rpm_tier);
+                        }
+                    }
+                }
+            }
+        }
+
+        for net in &mut nets {
+            if net.demand_su > net.supply_su {
+                net.overstressed = true;
+                net.rpm_tier = 0;
+            }
+        }
+
+        for (uid, net_id) in machine_roots {
+            if let Some(m) = self.machines.get_mut(&uid) {
+                m.network_id = net_id as u16;
+            }
+        }
+        self.networks = nets;
+    }
+
+    /// Advance all machines (fuel burn, crafting, belt I/O) and backpressure belts.
+    pub fn step_machines_and_belts(&mut self, catalog: &Catalog) {
+        self.recompute_kinetics(catalog);
+
+        // 1. Step machines (fuel burn & recipe progress).
+        let uids: Vec<u32> = self.machines.keys().copied().collect();
+        for uid in uids {
+            let Some(kind) = self.machines.get(&uid).map(|m| m.kind) else {
+                continue;
+            };
+            let def = catalog.machine(kind);
+            let net = self
+                .machines
+                .get(&uid)
+                .and_then(|m| self.networks.get(usize::from(m.network_id)).copied())
+                .unwrap_or_default();
+
+            match def.behavior {
+                MachineBehavior::Generator { fueled: true, .. } => {
+                    if let Some(m) = self.machines.get_mut(&uid)
+                        && !m.disabled
+                        && net.demand_su > 0
+                    {
+                        if m.fuel_ticks_left > 0 {
+                            m.fuel_ticks_left -= 1;
+                        } else if m.fuel_qty > 0
+                            && let Some(fid) = m.fuel_item
+                        {
+                            m.fuel_qty -= 1;
+                            m.fuel_ticks_left = catalog.item(fid).fuel_ticks.saturating_sub(1);
+                            *self.ledger.recipe_in.entry(fid).or_insert(0) += 1;
+                        }
+                    }
+                }
+                MachineBehavior::Processor { speed_q8, .. } => {
+                    let powered = def.power_draw_su == 0
+                        || (!net.overstressed
+                            && net.rpm_tier > 0
+                            && net.supply_su >= def.power_draw_su);
+                    if !powered {
+                        continue;
+                    }
+                    let rpm_mult = if def.power_draw_su == 0 {
+                        1u32
+                    } else {
+                        u32::from(net.rpm_tier.max(1))
+                    };
+                    let step_q8 = u32::from(speed_q8).saturating_mul(rpm_mult);
+
+                    struct CompletedCraft {
+                        ins: Vec<(ItemId, u32)>,
+                        outs: Vec<(ItemId, u32)>,
+                    }
+                    let mut completed: Option<CompletedCraft> = None;
+                    let mut burned_fuel: Option<ItemId> = None;
+
+                    if let Some(m) = self.machines.get_mut(&uid) {
+                        if m.disabled {
+                            continue;
+                        }
+                        // Start a craft if idle and inputs + output headroom + fuel allow.
+                        if m.active_craft.is_none()
+                            && let Some(rid) = m.recipe
+                        {
+                            let r = catalog.recipe(rid);
+                            let out_room = r.outputs.iter().all(|&(oid, oq)| {
+                                m.outputs.get(&oid).copied().unwrap_or(0)
+                                    <= oq.saturating_mul(8).max(16)
+                            });
+                            let has_in = r
+                                .inputs
+                                .iter()
+                                .all(|&(iid, iq)| m.inputs.get(&iid).copied().unwrap_or(0) >= iq);
+                            let has_fuel = !def.fuel_tag || m.fuel_ticks_left > 0 || m.fuel_qty > 0;
+                            if !out_room {
+                                m.blocked_ticks = m.blocked_ticks.saturating_add(1);
+                            } else if !has_in || !has_fuel {
+                                m.starved_ticks = m.starved_ticks.saturating_add(1);
+                            } else {
+                                m.blocked_ticks = 0;
+                                m.starved_ticks = 0;
+                                let mut held = Vec::with_capacity(r.inputs.len());
+                                for &(iid, iq) in &r.inputs {
+                                    if let Some(slot) = m.inputs.get_mut(&iid) {
+                                        *slot = slot.saturating_sub(iq);
+                                    }
+                                    held.push((iid, iq));
+                                }
+                                m.active_craft = Some(ActiveCraft {
+                                    recipe: rid,
+                                    held_inputs: held,
+                                    remaining_q8: u32::from(r.machine_ticks) << 8,
+                                });
+                            }
+                        }
+
+                        // Advance active craft.
+                        if m.active_craft.is_some() {
+                            let fuel_ok = if def.fuel_tag {
+                                if m.fuel_ticks_left > 0 {
+                                    m.fuel_ticks_left -= 1;
+                                    true
+                                } else if m.fuel_qty > 0
+                                    && let Some(fid) = m.fuel_item
+                                {
+                                    m.fuel_qty -= 1;
+                                    m.fuel_ticks_left =
+                                        catalog.item(fid).fuel_ticks.saturating_sub(1);
+                                    burned_fuel = Some(fid);
+                                    true
+                                } else {
+                                    m.starved_ticks = m.starved_ticks.saturating_add(1);
+                                    false
+                                }
+                            } else {
+                                true
+                            };
+                            if fuel_ok && let Some(ac) = m.active_craft.as_mut() {
+                                ac.remaining_q8 = ac.remaining_q8.saturating_sub(step_q8);
+                                if ac.remaining_q8 == 0
+                                    && let Some(done) = m.active_craft.take()
+                                {
+                                    let r = catalog.recipe(done.recipe);
+                                    for &(oid, oq) in &r.outputs {
+                                        *m.outputs.entry(oid).or_insert(0) += oq;
+                                    }
+                                    completed = Some(CompletedCraft {
+                                        ins: done.held_inputs,
+                                        outs: r.outputs.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(fid) = burned_fuel {
+                        *self.ledger.recipe_in.entry(fid).or_insert(0) += 1;
+                    }
+                    if let Some(done) = completed {
+                        for (id, qty) in done.ins {
+                            *self.ledger.recipe_in.entry(id).or_insert(0) += u64::from(qty);
+                        }
+                        for (id, qty) in done.outs {
+                            *self.ledger.recipe_out.entry(id).or_insert(0) += u64::from(qty);
+                        }
+                    }
+                }
+                MachineBehavior::Generator { fueled: false, .. }
+                | MachineBehavior::Storage { .. }
+                | MachineBehavior::DepotPort { .. }
+                | MachineBehavior::ChatMiner { .. }
+                | MachineBehavior::Utility { .. } => {}
+            }
+        }
+
+        // 2. Machine port I/O with adjacent belts/tunnels/splitters.
+        self.step_machine_belt_io(catalog);
+
+        // 3. Backpressure belt/splitter/tunnel advancement.
+        self.step_belts();
+    }
+
+    fn step_machine_belt_io(&mut self, catalog: &Catalog) {
+        let uids: Vec<u32> = self.machines.keys().copied().collect();
+        let w = self.width;
+        let h = self.height;
+
+        for uid in uids {
+            let Some(ports) = self
+                .machines
+                .get(&uid)
+                .map(|m| m.world_ports(catalog, w, h))
+            else {
+                continue;
+            };
+            for (_cell, adj_opt, dir, io) in ports {
+                let Some(adj) = adj_opt else { continue };
+                let Some(adj_idx) = self.idx(adj) else {
+                    continue;
+                };
+
+                // Pull from incoming belt into machine input/fuel buffer.
+                if matches!(io, PortIo::In | PortIo::Bidir) {
+                    let incoming_item = match self.cells[adj_idx].surface {
+                        SurfaceTile::Belt {
+                            dir: bdir,
+                            item: Some((it, 0)),
+                            ..
+                        }
+                        | SurfaceTile::Splitter {
+                            dir: bdir,
+                            item: Some((it, 0)),
+                            ..
+                        }
+                        | SurfaceTile::Tunnel {
+                            dir: bdir,
+                            role: TunnelRole::Exit,
+                            item: Some((it, 0)),
+                            ..
+                        } if bdir == dir.opposite() => Some(it),
+                        _ => None,
+                    };
+                    if let Some(it) = incoming_item
+                        && let Some(m) = self.machines.get_mut(&uid)
+                    {
+                        let accepted = if m.accepts_fuel(catalog, it) {
+                            m.fuel_item = Some(it);
+                            m.fuel_qty += 1;
+                            true
+                        } else if m.accepts_input(catalog, it) {
+                            *m.inputs.entry(it).or_insert(0) += 1;
+                            true
+                        } else {
+                            false
+                        };
+                        if accepted {
+                            clear_tile_item(&mut self.cells[adj_idx].surface);
+                        }
+                    }
+                }
+
+                // Push from machine output buffer onto empty outgoing belt.
+                if matches!(io, PortIo::Out | PortIo::Bidir) {
+                    let can_receive = match self.cells[adj_idx].surface {
+                        SurfaceTile::Belt {
+                            dir: bdir,
+                            item: None,
+                            tier,
+                            ..
+                        } if bdir != dir.opposite() => Some(if tier >= 3 { 0u8 } else { 1u8 }),
+                        SurfaceTile::Splitter {
+                            dir: bdir,
+                            item: None,
+                            ..
+                        }
+                        | SurfaceTile::Tunnel {
+                            dir: bdir,
+                            role: TunnelRole::Entry,
+                            item: None,
+                            ..
+                        } if bdir != dir.opposite() => Some(1u8),
+                        _ => None,
+                    };
+                    if let Some(delay) = can_receive
+                        && let Some(m) = self.machines.get_mut(&uid)
+                    {
+                        let pop_item = m.outputs.iter().find(|&(_, &q)| q > 0).map(|(&id, _)| id);
+                        if let Some(it) = pop_item {
+                            if let Some(q) = m.outputs.get_mut(&it) {
+                                *q -= 1;
+                            }
+                            set_tile_item(&mut self.cells[adj_idx].surface, (it, delay));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_belts(&mut self) {
+        let n = self.cells.len();
+        let w = self.width;
+        let h = self.height;
+        let mut moved = vec![false; n];
+
+        // Decrement item transit timers first.
+        for c in &mut self.cells {
+            match &mut c.surface {
+                SurfaceTile::Belt {
+                    item: Some((_, t)), ..
+                }
+                | SurfaceTile::Splitter {
+                    item: Some((_, t)), ..
+                }
+                | SurfaceTile::Tunnel {
+                    item: Some((_, t)), ..
+                } => {
+                    *t = t.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+
+        // Two-pass reverse sweep (east-to-west, south-to-north) handles
+        // backpressure cleanly without allocating.
+        for y in (0..h).rev() {
+            for x in (0..w).rev() {
+                let pos = Pos::new(x, y);
+                let Some(idx) = self.idx(pos) else { continue };
+                if moved[idx] {
+                    continue;
+                }
+                let surface = self.cells[idx].surface;
+                match surface {
+                    SurfaceTile::Belt {
+                        dir,
+                        item: Some((it, 0)),
+                        ..
+                    } => {
+                        if let Some(np) = pos.step(dir, w, h)
+                            && let Some(nidx) = self.idx(np)
+                            && try_move_item(&mut self.cells, idx, nidx, it)
+                        {
+                            moved[nidx] = true;
+                        }
+                    }
+                    SurfaceTile::Splitter {
+                        dir,
+                        filter,
+                        toggle,
+                        item: Some((it, 0)),
+                        ..
+                    } => {
+                        let side_dir = rotate_cw(dir);
+                        let try_dirs = if let Some(want) = filter {
+                            if it == want {
+                                [side_dir, dir]
+                            } else {
+                                [dir, side_dir]
+                            }
+                        } else if toggle {
+                            [side_dir, dir]
+                        } else {
+                            [dir, side_dir]
+                        };
+                        for d in try_dirs {
+                            if let Some(np) = pos.step(d, w, h)
+                                && let Some(nidx) = self.idx(np)
+                                && try_move_item(&mut self.cells, idx, nidx, it)
+                            {
+                                if let SurfaceTile::Splitter { toggle: t, .. } =
+                                    &mut self.cells[idx].surface
+                                {
+                                    *t = !*t;
+                                }
+                                moved[nidx] = true;
+                                break;
+                            }
+                        }
+                    }
+                    SurfaceTile::Tunnel {
+                        dir,
+                        role: TunnelRole::Entry,
+                        span,
+                        item: Some((it, 0)),
+                        ..
+                    } => {
+                        // Hop to matching Exit within `1..=span`.
+                        let mut cur = pos;
+                        for _ in 0..span.max(1) {
+                            let Some(np) = cur.step(dir, w, h) else { break };
+                            cur = np;
+                            let Some(nidx) = self.idx(cur) else { break };
+                            if matches!(
+                                self.cells[nidx].surface,
+                                SurfaceTile::Tunnel {
+                                    dir: ed,
+                                    role: TunnelRole::Exit,
+                                    item: None,
+                                    ..
+                                } if ed == dir
+                            ) && try_move_item(&mut self.cells, idx, nidx, it)
+                            {
+                                moved[nidx] = true;
+                                break;
+                            }
+                        }
+                    }
+                    SurfaceTile::Tunnel {
+                        dir,
+                        role: TunnelRole::Exit,
+                        item: Some((it, 0)),
+                        ..
+                    } => {
+                        if let Some(np) = pos.step(dir, w, h)
+                            && let Some(nidx) = self.idx(np)
+                            && try_move_item(&mut self.cells, idx, nidx, it)
+                        {
+                            moved[nidx] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Strict per-tick conservation-of-mass verification across every `ItemId`.
+    pub fn assert_conservation(
+        &self,
+        catalog: &Catalog,
+        extra_counts: &BTreeMap<ItemId, u64>,
+    ) -> Result<(), ConservationError> {
+        let mut actual: BTreeMap<ItemId, u64> = extra_counts.clone();
+
+        // 1. Placed machines + buffers + fuel + held craft inputs.
+        for m in self.machines.values() {
+            *actual.entry(catalog.machine(m.kind).item).or_insert(0) += 1;
+            for (&id, &qty) in &m.inputs {
+                *actual.entry(id).or_insert(0) += u64::from(qty);
+            }
+            for (&id, &qty) in &m.outputs {
+                *actual.entry(id).or_insert(0) += u64::from(qty);
+            }
+            if let Some(fid) = m.fuel_item {
+                *actual.entry(fid).or_insert(0) += u64::from(m.fuel_qty);
+            }
+            if let Some(ac) = &m.active_craft {
+                for &(id, qty) in &ac.held_inputs {
+                    *actual.entry(id).or_insert(0) += u64::from(qty);
+                }
+            }
+        }
+
+        // 2. Surface logistics items + carried items + underfloor shafts.
+        for c in &self.cells {
+            match c.surface {
+                SurfaceTile::Belt {
+                    backing_item, item, ..
+                }
+                | SurfaceTile::Splitter {
+                    backing_item, item, ..
+                }
+                | SurfaceTile::Tunnel {
+                    backing_item, item, ..
+                } => {
+                    *actual.entry(backing_item).or_insert(0) += 1;
+                    if let Some((it, _)) = item {
+                        *actual.entry(it).or_insert(0) += 1;
+                    }
+                }
+                SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+            }
+            if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
+                *actual.entry(backing_item).or_insert(0) += 1;
+            }
+        }
+
+        // 3. Installed Living Space props.
+        for &prop_id in self.living_props.values() {
+            *actual.entry(catalog.prop(prop_id).item).or_insert(0) += 1;
+        }
+
+        // 4. Multi-night ProjectEscrow delivered items.
+        if let Some(escrow) = &self.macro_project {
+            for (&id, &qty) in &escrow.delivered {
+                *actual.entry(id).or_insert(0) += u64::from(qty);
+            }
+        }
+
+        // Compare every item against exact ledger balance.
+        for def in &catalog.items {
+            let id = def.id;
+            let got = actual.get(&id).copied().unwrap_or(0);
+            let expected: i128 = i128::from(self.ledger.starter_kit.get(&id).copied().unwrap_or(0))
+                + i128::from(self.ledger.mined.get(&id).copied().unwrap_or(0))
+                + i128::from(self.ledger.recipe_out.get(&id).copied().unwrap_or(0))
+                + i128::from(self.ledger.depot_imported.get(&id).copied().unwrap_or(0))
+                - i128::from(self.ledger.recipe_in.get(&id).copied().unwrap_or(0))
+                - i128::from(
+                    self.ledger
+                        .consumed_provisions
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                - i128::from(self.ledger.depot_exported.get(&id).copied().unwrap_or(0))
+                - i128::from(self.ledger.relay_sent.get(&id).copied().unwrap_or(0));
+
+            if i128::from(got) != expected {
+                return Err(ConservationError {
+                    item_slug: def.slug.clone(),
+                    actual: got,
+                    expected,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Decay VFX TTLs and provision buffs by 1 tick.
+    pub fn tick_timers(&mut self) {
+        self.tick = self.tick.saturating_add(1);
+        self.fx_ring.retain_mut(|fx| {
+            fx.ttl = fx.ttl.saturating_sub(1);
+            fx.ttl > 0
+        });
+        if self.focus_buff_ticks > 0 {
+            self.focus_buff_ticks -= 1;
+            if self.focus_buff_ticks == 0 {
+                self.focus_q8 = 256;
+            }
+        }
+        if self.mojo_buff_ticks > 0 {
+            self.mojo_buff_ticks -= 1;
+        }
+    }
+
+    /// Total pending ghosts across both surface and underfloor kinetic planes.
+    pub fn total_ghosts(&self) -> usize {
+        self.ghosts.len() + self.kinetic_ghosts.len()
+    }
+
+    /// Relocate the starter `alcove_workbench` inside `zones.living` whenever the
+    /// Living Space shifts (terminal grow or `RoomCarveOut`), conserving 100% of items.
+    pub fn relocate_workbench_into_living(&mut self, catalog: &Catalog) {
+        let wb_kind = catalog.starter_kit.workbench_machine;
+        let Some((wb_uid, old_pos)) = self
+            .machines
+            .values()
+            .find(|m| m.kind == wb_kind)
+            .map(|m| (m.uid, m.pos))
+        else {
+            return;
+        };
+        let sz = catalog.machine(wb_kind).size;
+        let fw = u16::from(sz.0);
+        let fh = u16::from(sz.1);
+        let l = self.zones.living;
+        let max_x = l.right().saturating_sub(fw + 1).max(l.x);
+        let max_y = l.bottom().saturating_sub(fh + 1).max(l.y);
+        let new_pos = Pos::new((l.x + 1).min(max_x), (l.y + 1).min(max_y));
+        if old_pos == new_pos || new_pos.x + fw > self.width || new_pos.y + fh > self.height {
+            return;
+        }
+
+        // Clear old workbench footprint cells.
+        for dy in 0..fh {
+            for dx in 0..fw {
+                let p = Pos::new(old_pos.x + dx, old_pos.y + dy);
+                if let Some(c) = self.cell_mut(p)
+                    && matches!(
+                        c.surface,
+                        SurfaceTile::MachinePart { machine_uid, .. } if machine_uid == wb_uid
+                    )
+                {
+                    c.surface = SurfaceTile::Empty;
+                }
+            }
+        }
+
+        // Evacuate any surface entity overlapping the new alcove footprint with 100% refund.
+        let mut refunds: Vec<(ItemId, u32)> = Vec::new();
+        for dy in 0..fh {
+            for dx in 0..fw {
+                let p = Pos::new(new_pos.x + dx, new_pos.y + dy);
+                match self.cell(p).map(|c| c.surface) {
+                    Some(SurfaceTile::MachinePart { machine_uid, .. }) if machine_uid != wb_uid => {
+                        if let Some(r) = self.remove_machine_raw(catalog, machine_uid) {
+                            refunds.extend(r);
+                        }
+                    }
+                    Some(
+                        SurfaceTile::Belt { .. }
+                        | SurfaceTile::Splitter { .. }
+                        | SurfaceTile::Tunnel { .. },
+                    ) => {
+                        refunds.extend(self.remove_surface_tile_raw(p));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Re-stamp workbench at `new_pos` and stash any refunds cleanly in `wb.outputs`.
+        for dy in 0..sz.1 {
+            for dx in 0..sz.0 {
+                let p = Pos::new(new_pos.x + u16::from(dx), new_pos.y + u16::from(dy));
+                if let Some(c) = self.cell_mut(p) {
+                    c.surface = SurfaceTile::MachinePart {
+                        machine_uid: wb_uid,
+                        rel_x: dx,
+                        rel_y: dy,
+                    };
+                }
+            }
+        }
+        if let Some(wb) = self.machines.get_mut(&wb_uid) {
+            wb.pos = new_pos;
+            for (id, qty) in refunds {
+                *wb.outputs.entry(id).or_insert(0) += qty;
+            }
+        }
+    }
+
+    /// Compute the exact set of items producible given `world.unlocked_machines`
+    /// and raw chat ores (fixed-point closure matching `Catalog::verify_reachability`).
+    pub fn producible_items(&self, catalog: &Catalog) -> BTreeSet<ItemId> {
+        let mut items: BTreeSet<ItemId> = catalog.ores.iter().map(|o| o.item).collect();
+        let mut tags: BTreeSet<_> = BTreeSet::new();
+        tags.insert(catalog.bench_tag);
+        let mut depot_ok = false;
+
+        for &mid in &self.unlocked_machines {
+            match catalog.machine(mid).behavior {
+                MachineBehavior::Processor { craft_tag, .. } => {
+                    tags.insert(craft_tag);
+                }
+                MachineBehavior::DepotPort { .. } => {
+                    depot_ok = true;
+                    tags.insert(catalog.depot_order_tag);
+                }
+                _ => {}
+            }
+        }
+        if depot_ok {
+            items.insert(catalog.credit_item);
+        }
+
+        loop {
+            let mut changed = false;
+            for r in &catalog.recipes {
+                let can = r.hand_ticks.is_some() || tags.contains(&r.craft_tag);
+                if !can {
+                    continue;
+                }
+                if r.inputs.iter().all(|(id, _)| items.contains(id)) {
+                    for &(out_id, _) in &r.outputs {
+                        if items.insert(out_id) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        items
+    }
+
+    /// Helper: find the starter workbench's grid coordinate.
+    pub fn workbench_pos(&self, catalog: &Catalog) -> Pos {
+        self.machines
+            .values()
+            .find(|m| m.kind == catalog.starter_kit.workbench_machine)
+            .map(|m| m.pos)
+            .unwrap_or(self.zones.threshold)
+    }
+
+    /// Count all placed machines of archetype `kind`.
+    pub fn machine_count(&self, kind: MachineId) -> usize {
+        self.machines.values().filter(|m| m.kind == kind).count()
+    }
+
+    /// Count total installed belt segments on the surface layer.
+    pub fn belt_count(&self) -> usize {
+        self.cells
+            .iter()
+            .filter(|c| matches!(c.surface, SurfaceTile::Belt { .. }))
+            .count()
+    }
+}
+
+/// Compute proportional dynamic macro-zones for any `(width, height)` canvas
+/// (`45×24` up to `100×50`+) and `room_tier ∈ 1..=3`.
+pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRects {
+    let rt = catalog
+        .room_tiers
+        .iter()
+        .find(|r| r.tier == room_tier)
+        .or_else(|| catalog.room_tiers.first());
+    let (lw, lh) = match rt {
+        Some(r) if w >= 64 && h >= 28 => r.large_size,
+        Some(r) => r.compact_size,
+        None => (14, 5),
+    };
+    let lw = lw.min(w / 2).max(8);
+    let lh = lh.min(h / 2).max(5);
+    let living = Rect::new(w.saturating_sub(lw), 0, lw, lh);
+    let threshold = Pos::new(
+        living.x.saturating_add(lw / 2),
+        living.bottom().min(h.saturating_sub(1)),
+    );
+
+    let west_w = 5u16.min(w / 6).max(3);
+    let west_frontier = Rect::new(0, 0, west_w, h);
+    let power_h = 3u16;
+    // Place Power Spine along the top band to the left of LivingZone so shafts
+    // feeding the top production lanes stay short (2-5 tiles) at ANY terminal height!
+    let power_spine = Rect::new(west_w, 0, living.x.saturating_sub(west_w).max(4), power_h);
+    let east_w = 5u16.min(w / 6).max(4);
+    let east_y = living.bottom().saturating_add(1).min(h.saturating_sub(3));
+    let east_dock = Rect::new(
+        w.saturating_sub(east_w),
+        east_y,
+        east_w,
+        h.saturating_sub(east_y),
+    );
+    let prod_x = west_w.saturating_add(1);
+    let prod_y = power_h.saturating_add(1);
+    let prod_w = east_dock.x.saturating_sub(prod_x);
+    let prod_h = h.saturating_sub(prod_y);
+    let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
+
+    ZoneRects {
+        living,
+        threshold,
+        west_frontier,
+        power_spine,
+        east_dock,
+        production,
+    }
+}
+
+fn default_t1_machines(catalog: &Catalog) -> BTreeSet<MachineId> {
+    let mut set = BTreeSet::new();
+    for slug in [
+        "alcove_workbench",
+        "burner_smelter",
+        "storage_crate",
+        "windmill",
+        "mechanical_press",
+        "deployer_assembler",
+    ] {
+        if let Some(id) = catalog.machine_id(slug) {
+            set.insert(id);
+        }
+    }
+    set
+}
+
+fn clear_tile_item(surface: &mut SurfaceTile) {
+    match surface {
+        SurfaceTile::Belt { item, .. }
+        | SurfaceTile::Splitter { item, .. }
+        | SurfaceTile::Tunnel { item, .. } => *item = None,
+        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+    }
+}
+
+fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
+    match surface {
+        SurfaceTile::Belt { item, .. }
+        | SurfaceTile::Splitter { item, .. }
+        | SurfaceTile::Tunnel { item, .. } => *item = Some(val),
+        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+    }
+}
+
+fn try_move_item(cells: &mut [Cell], from: usize, to: usize, item: ItemId) -> bool {
+    let delay = match cells[to].surface {
+        SurfaceTile::Belt {
+            item: None, tier, ..
+        } => {
+            if tier >= 3 {
+                0
+            } else {
+                1
+            }
+        }
+        SurfaceTile::Splitter { item: None, .. } | SurfaceTile::Tunnel { item: None, .. } => 1,
+        _ => return false,
+    };
+    clear_tile_item(&mut cells[from].surface);
+    set_tile_item(&mut cells[to].surface, (item, delay));
+    true
+}
+
+const fn rotate_cw(dir: Dir) -> Dir {
+    match dir {
+        Dir::North => Dir::East,
+        Dir::East => Dir::South,
+        Dir::South => Dir::West,
+        Dir::West => Dir::North,
+    }
+}
+
+/// Helper: check if `PlaceableKind` matches a living prop.
+pub const fn is_living_prop(kind: PlaceableKind) -> bool {
+    matches!(kind, PlaceableKind::LivingProp(_))
+}

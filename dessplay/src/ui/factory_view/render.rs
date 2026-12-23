@@ -1,0 +1,1086 @@
+//! Strict single-width Unicode renderer for Houseguest v2 ("Isako's Workshop")
+//! over the right-column terminal canvas, with clean per-pane focus punch-through.
+
+use tuirealm::ratatui::buffer::Buffer;
+use tuirealm::ratatui::layout::{Position, Rect};
+use tuirealm::ratatui::style::{Color, Modifier};
+
+use crate::factory::brain::WorkerKind;
+use crate::factory::catalog::{Dir, LivingSlot, MachineBehavior};
+use crate::factory::world::{FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole};
+use crate::factory::{FactorySim, SimOutput};
+use crate::ui::cells::{Ink, put, untouchable};
+
+/// Semantic color palette for workshop rendering (`TrueColor` vs `Limited`).
+#[derive(Clone, Copy)]
+struct Palette {
+    truecolor: bool,
+    floor_bg: Color,
+    living_bg: Color,
+    belt_bg: Color,
+    header_bg: Color,
+    frame_t1: Color,
+    frame_t2: Color,
+    frame_t3: Color,
+    shaft_idle: Color,
+    shaft_live: Color,
+    belt_t1: Color,
+    belt_t3: Color,
+    chalk: Color,
+    compile_flash: Color,
+    hair: Color,
+    visor: Color,
+    mojo: Color,
+    fault: Color,
+    text: Color,
+    dim: Color,
+}
+
+impl Palette {
+    fn new(truecolor: bool) -> Self {
+        if truecolor {
+            Self {
+                truecolor: true,
+                floor_bg: Color::Rgb(19, 23, 31),
+                living_bg: Color::Rgb(30, 33, 39),
+                belt_bg: Color::Rgb(33, 38, 45),
+                header_bg: Color::Rgb(24, 30, 40),
+                frame_t1: Color::Rgb(110, 118, 129),
+                frame_t2: Color::Rgb(209, 134, 22),
+                frame_t3: Color::Rgb(227, 179, 65),
+                shaft_idle: Color::Rgb(72, 79, 88),
+                shaft_live: Color::Rgb(176, 136, 62),
+                belt_t1: Color::Rgb(92, 104, 120),
+                belt_t3: Color::Rgb(210, 170, 75),
+                chalk: Color::Rgb(88, 166, 255),
+                compile_flash: Color::Rgb(121, 192, 255),
+                hair: Color::Rgb(95, 86, 112),
+                visor: Color::Rgb(255, 68, 85),
+                mojo: Color::Rgb(163, 190, 140),
+                fault: Color::Rgb(248, 81, 73),
+                text: Color::Rgb(201, 209, 217),
+                dim: Color::Rgb(110, 118, 129),
+            }
+        } else {
+            Self {
+                truecolor: false,
+                floor_bg: Color::Black,
+                living_bg: Color::Black,
+                belt_bg: Color::Black,
+                header_bg: Color::Black,
+                frame_t1: Color::Gray,
+                frame_t2: Color::Yellow,
+                frame_t3: Color::LightYellow,
+                shaft_idle: Color::DarkGray,
+                shaft_live: Color::Yellow,
+                belt_t1: Color::DarkGray,
+                belt_t3: Color::Yellow,
+                chalk: Color::Cyan,
+                compile_flash: Color::LightCyan,
+                hair: Color::White,
+                visor: Color::LightRed,
+                mojo: Color::LightGreen,
+                fault: Color::LightRed,
+                text: Color::White,
+                dim: Color::DarkGray,
+            }
+        }
+    }
+
+    fn item_color(&self, key: &str) -> Color {
+        if self.truecolor {
+            match key {
+                "slate" => Color::Rgb(139, 148, 158),
+                "warm_slate" => Color::Rgb(156, 163, 175),
+                "rust" => Color::Rgb(210, 153, 34),
+                "gold_rust" => Color::Rgb(227, 179, 65),
+                "ember" => Color::Rgb(255, 166, 87),
+                "copper" => Color::Rgb(240, 136, 62),
+                "bright_copper" => Color::Rgb(255, 166, 87),
+                "mint" => Color::Rgb(126, 231, 135),
+                "kira" => Color::Rgb(210, 168, 255),
+                "silver" => Color::Rgb(240, 246, 252),
+                "steel" => Color::Rgb(177, 186, 196),
+                "ochre" => Color::Rgb(210, 153, 34),
+                "teal" => Color::Rgb(63, 185, 80),
+                "brass" => Color::Rgb(227, 179, 65),
+                "bright_gold" => Color::Rgb(255, 211, 61),
+                "cyan" => Color::Rgb(88, 166, 255),
+                "prism" => Color::Rgb(188, 140, 255),
+                _ => self.text,
+            }
+        } else {
+            match key {
+                "slate" | "warm_slate" => Color::Gray,
+                "rust" | "ochre" | "brass" => Color::Yellow,
+                "gold_rust" | "bright_gold" => Color::LightYellow,
+                "ember" | "copper" | "bright_copper" => Color::LightRed,
+                "mint" | "teal" => Color::LightGreen,
+                "kira" | "prism" => Color::LightMagenta,
+                "silver" | "steel" => Color::White,
+                "cyan" => Color::LightCyan,
+                _ => self.text,
+            }
+        }
+    }
+}
+
+/// Safe clipped cell paint: skips cells inside `clip_out` (focus punch-through)
+/// and protocol-image cells (`untouchable`), keeping wide glyphs intact.
+#[allow(clippy::too_many_arguments)]
+fn paint_cell(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    ch: char,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier,
+    clip_out: Option<Rect>,
+) {
+    if let Some(clip) = clip_out
+        && clip.contains(Position::new(x, y))
+    {
+        return;
+    }
+    if put(buf, i32::from(x), i32::from(y), ch, Ink::new(fg, modifier))
+        && let Some(cell) = buf.cell_mut((x, y))
+        && !untouchable(cell)
+    {
+        cell.set_bg(bg);
+    }
+}
+
+/// Write a single-line ASCII/single-width label clipped to `max_x` and `clip_out`.
+#[allow(clippy::too_many_arguments)]
+fn paint_str(
+    buf: &mut Buffer,
+    start_x: u16,
+    y: u16,
+    max_x: u16,
+    text: &str,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier,
+    clip_out: Option<Rect>,
+) {
+    let mut x = start_x;
+    for ch in text.chars() {
+        if x >= max_x {
+            break;
+        }
+        paint_cell(buf, x, y, ch, fg, bg, modifier, clip_out);
+        x = x.saturating_add(1);
+    }
+}
+
+/// Render the entire factory workshop onto `canvas`, cleanly leaving every cell
+/// inside `focus_punch` byte-identical to the underlying focused pane.
+pub(crate) fn paint_workshop(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    out: &SimOutput,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    truecolor: bool,
+) {
+    if canvas.width < 12 || canvas.height < 6 {
+        return;
+    }
+    let pal = Palette::new(truecolor);
+    let tick_phase = (sim.world.tick & 1) == 1;
+    let any_rpm = out.telemetry.total_supply_su > 0 && !out.telemetry.any_overstressed;
+
+    // 1. Opaque backdrop fill (workshop slate vs slightly warmer Living Space).
+    let living = out.zones.living;
+    for row in 0..canvas.height {
+        let sy = canvas.top().saturating_add(row);
+        for col in 0..canvas.width {
+            let sx = canvas.left().saturating_add(col);
+            let bg = if row == 0 {
+                pal.header_bg
+            } else if living.contains(Pos::new(col, row)) {
+                pal.living_bg
+            } else {
+                pal.floor_bg
+            };
+            paint_cell(
+                buf,
+                sx,
+                sy,
+                ' ',
+                pal.dim,
+                bg,
+                Modifier::empty(),
+                focus_punch,
+            );
+        }
+    }
+
+    // 2. Underfloor kinetic shafts (visible on empty floor cells; belts draw over).
+    paint_shafts(buf, sim, canvas, focus_punch, &pal, tick_phase, any_rpm);
+
+    // 3. Living Space enclosure, threshold hatch, and owned slot props.
+    paint_living_space(buf, sim, out, canvas, focus_punch, &pal);
+
+    // 4. Surface logistics (belts, splitters, tunnels + moving items).
+    paint_logistics(buf, sim, canvas, focus_punch, &pal, tick_phase);
+
+    // 5. Chalk blueprint ghosts (revealed progressively by chalk_revealed cursor).
+    paint_ghosts(buf, sim, canvas, focus_punch, &pal);
+
+    // 6. Placed machines (2-frame 4 Hz animation, fault badges).
+    paint_machines(buf, sim, canvas, focus_punch, &pal, tick_phase);
+
+    // 7. Workers: Isako (2×2 constant scale) + Mojos (1×1).
+    paint_workers(buf, out, canvas, focus_punch, &pal, tick_phase);
+
+    // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks).
+    paint_fx(buf, out, canvas, focus_punch, &pal);
+
+    // 9. Compact top header + optional bottom micro-bark bar.
+    paint_header(buf, out, canvas, focus_punch, &pal);
+    if let Some(bark) = &out.telemetry.latest_bark {
+        paint_bark(buf, bark, canvas, focus_punch, &pal);
+    }
+}
+
+fn paint_shafts(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+    tick_phase: bool,
+    any_rpm: bool,
+) {
+    let fg = if any_rpm {
+        pal.shaft_live
+    } else {
+        pal.shaft_idle
+    };
+    let max_y = canvas.height.min(sim.world.height);
+    let max_x = canvas.width.min(sim.world.width);
+    for y in 1..max_y {
+        for x in 0..max_x {
+            let Some(cell) = sim.world.cell(Pos::new(x, y)) else {
+                continue;
+            };
+            if let KineticTile::Shaft { horiz, vert, .. } = cell.kinetic {
+                let ch = match (horiz, vert) {
+                    (true, true) => {
+                        if any_rpm && tick_phase {
+                            'x'
+                        } else {
+                            '+'
+                        }
+                    }
+                    (true, false) => '╌',
+                    (false, true) => '╎',
+                    (false, false) => '·',
+                };
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(x),
+                    canvas.top().saturating_add(y),
+                    ch,
+                    fg,
+                    pal.floor_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+        }
+    }
+}
+
+fn paint_living_space(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    out: &SimOutput,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    let l = out.zones.living;
+    if l.w < 6 || l.h < 4 {
+        return;
+    }
+    let rx = l.right().saturating_sub(1);
+    let by = l.bottom().saturating_sub(1);
+    let border_fg = match out.telemetry.room_tier {
+        3 => pal.frame_t3,
+        2 => pal.frame_t2,
+        _ => pal.frame_t1,
+    };
+
+    for y in l.y..l.bottom() {
+        if y == 0 || y >= canvas.height {
+            continue;
+        }
+        for x in l.x..l.right() {
+            if x >= canvas.width {
+                continue;
+            }
+            let ch = if x == l.x && y == l.y {
+                Some('┌')
+            } else if x == rx && y == l.y {
+                Some('┐')
+            } else if x == l.x && y == by {
+                Some('└')
+            } else if x == rx && y == by {
+                Some('┘')
+            } else if y == l.y || y == by {
+                Some('─')
+            } else if x == l.x || x == rx {
+                Some('│')
+            } else {
+                None
+            };
+            if let Some(c) = ch {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(x),
+                    canvas.top().saturating_add(y),
+                    c,
+                    border_fg,
+                    pal.living_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+        }
+    }
+
+    // Room label on top border (or bottom border when row 0 is the header),
+    // keeping space on the bottom border for the embedded `╤` threshold hatch.
+    let label = match out.telemetry.room_tier {
+        3 => " Sanctum ",
+        2 => " Studio ",
+        _ => " Alcove ",
+    };
+    let label_y = if l.y > 0 { l.y } else { by };
+    let mut hatch_x = out.zones.threshold.x.clamp(l.x + 1, rx.saturating_sub(1));
+    if label_y == by && l.w > label.len() as u16 + 3 {
+        let min_hatch = l.x.saturating_add(1).saturating_add(label.len() as u16);
+        if hatch_x < min_hatch {
+            hatch_x = min_hatch.min(rx.saturating_sub(1));
+        }
+    }
+    if label_y > 0 && label_y < canvas.height && l.w > label.len() as u16 + 2 {
+        let max_label_x = if label_y == by {
+            hatch_x
+        } else {
+            rx.min(canvas.width)
+        };
+        paint_str(
+            buf,
+            canvas.left().saturating_add(l.x + 1),
+            canvas.top().saturating_add(label_y),
+            canvas.left().saturating_add(max_label_x.min(canvas.width)),
+            label,
+            border_fg,
+            pal.living_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+    }
+
+    // Diegetic airlock threshold (`╤`) embedded directly in the Living Space
+    // bottom border (`by`) so it connects seamlessly to the factory floor.
+    if hatch_x < canvas.width && by > 0 && by < canvas.height {
+        paint_cell(
+            buf,
+            canvas.left().saturating_add(hatch_x),
+            canvas.top().saturating_add(by),
+            '╤',
+            pal.chalk,
+            pal.living_bg,
+            Modifier::BOLD,
+            focus_punch,
+        );
+    }
+
+    // Draw owned Living Space props in deterministic non-overlapping interior
+    // slots, skipping any cells occupied by a machine (e.g. `alcove_workbench`).
+    let inner_x = l.x.saturating_add(1);
+    let inner_y = l.y.saturating_add(1);
+    let inner_w = l.w.saturating_sub(2);
+    let inner_h = l.h.saturating_sub(2);
+    if inner_w < 3 || inner_h < 2 {
+        return;
+    }
+
+    let slot_order = [
+        LivingSlot::Light,
+        LivingSlot::Wall,
+        LivingSlot::Bed,
+        LivingSlot::Pantry,
+        LivingSlot::Media,
+        LivingSlot::Pet,
+        LivingSlot::Desk,
+    ];
+    let mut occupied = vec![false; usize::from(inner_w) * usize::from(inner_h)];
+    for dy in 0..inner_h {
+        for dx in 0..inner_w {
+            let gx = inner_x.saturating_add(dx);
+            let gy = inner_y.saturating_add(dy);
+            if let Some(cell) = sim.world.cell(Pos::new(gx, gy))
+                && matches!(cell.surface, SurfaceTile::MachinePart { .. })
+            {
+                occupied[usize::from(dy) * usize::from(inner_w) + usize::from(dx)] = true;
+            }
+        }
+    }
+
+    for slot in slot_order {
+        let Some(&prop_id) = out.living_props.get(&slot) else {
+            continue;
+        };
+        let prop = sim.catalog.prop(prop_id);
+        let prop_w = 3u16;
+        let prop_h = 2u16;
+        let mut chosen: Option<(u16, u16)> = None;
+        'search: for cy in (0..=inner_h.saturating_sub(prop_h)).step_by(2) {
+            for cx in 0..=inner_w.saturating_sub(prop_w) {
+                let mut free = true;
+                for dy in 0..prop_h {
+                    for dx in 0..prop_w {
+                        if occupied
+                            [usize::from(cy + dy) * usize::from(inner_w) + usize::from(cx + dx)]
+                        {
+                            free = false;
+                            break;
+                        }
+                    }
+                    if !free {
+                        break;
+                    }
+                }
+                if free {
+                    chosen = Some((cx, cy));
+                    break 'search;
+                }
+            }
+        }
+        let Some((cx, cy)) = chosen else {
+            break;
+        };
+        // Mark prop footprint plus a 1-col horizontal spacer as occupied.
+        for dy in 0..prop_h {
+            for dx in 0..(prop_w + 1).min(inner_w - cx) {
+                occupied[usize::from(cy + dy) * usize::from(inner_w) + usize::from(cx + dx)] = true;
+            }
+        }
+        let item_def = sim.catalog.item(prop.item);
+        let fg = pal.item_color(&item_def.color);
+        for (dy, line) in prop.glyph.iter().enumerate() {
+            let py = inner_y.saturating_add(cy).saturating_add(dy as u16);
+            if py >= canvas.height {
+                continue;
+            }
+            for (dx, ch) in line.chars().enumerate() {
+                let px = inner_x.saturating_add(cx).saturating_add(dx as u16);
+                if px >= canvas.width {
+                    continue;
+                }
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(px),
+                    canvas.top().saturating_add(py),
+                    ch,
+                    fg,
+                    pal.living_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+        }
+    }
+}
+
+fn paint_logistics(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+    tick_phase: bool,
+) {
+    let max_y = canvas.height.min(sim.world.height);
+    let max_x = canvas.width.min(sim.world.width);
+    for y in 1..max_y {
+        for x in 0..max_x {
+            let Some(cell) = sim.world.cell(Pos::new(x, y)) else {
+                continue;
+            };
+            let sx = canvas.left().saturating_add(x);
+            let sy = canvas.top().saturating_add(y);
+            match cell.surface {
+                SurfaceTile::Belt {
+                    dir, tier, item, ..
+                } => {
+                    if let Some((item_id, _)) = item {
+                        let def = sim.catalog.item(item_id);
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            def.glyph,
+                            pal.item_color(&def.color),
+                            pal.belt_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    } else {
+                        let ch = belt_glyph(dir, tier, tick_phase, x, y);
+                        let fg = if tier >= 3 { pal.belt_t3 } else { pal.belt_t1 };
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            ch,
+                            fg,
+                            pal.belt_bg,
+                            Modifier::empty(),
+                            focus_punch,
+                        );
+                    }
+                }
+                SurfaceTile::Tunnel { role, item, .. } => {
+                    if let Some((item_id, _)) = item {
+                        let def = sim.catalog.item(item_id);
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            def.glyph,
+                            pal.item_color(&def.color),
+                            pal.belt_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    } else {
+                        let ch = match role {
+                            TunnelRole::Entry => '[',
+                            TunnelRole::Exit => ']',
+                        };
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            ch,
+                            pal.frame_t2,
+                            pal.belt_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    }
+                }
+                SurfaceTile::Splitter { filter, item, .. } => {
+                    if let Some((item_id, _)) = item {
+                        let def = sim.catalog.item(item_id);
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            def.glyph,
+                            pal.item_color(&def.color),
+                            pal.belt_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    } else {
+                        let fg = if filter.is_some() {
+                            pal.frame_t3
+                        } else {
+                            pal.frame_t1
+                        };
+                        paint_cell(
+                            buf,
+                            sx,
+                            sy,
+                            '┼',
+                            fg,
+                            pal.belt_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    }
+                }
+                SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+            }
+        }
+    }
+}
+
+fn belt_glyph(dir: Dir, tier: u8, tick_phase: bool, x: u16, y: u16) -> char {
+    let show_arrow = ((x.wrapping_add(y)) & 1 == 0) == tick_phase;
+    if show_arrow {
+        match dir {
+            Dir::East => '▸',
+            Dir::West => '◂',
+            Dir::North => '▴',
+            Dir::South => '▾',
+        }
+    } else if tier >= 3 {
+        match dir {
+            Dir::East | Dir::West => '━',
+            Dir::North | Dir::South => '┃',
+        }
+    } else {
+        match dir {
+            Dir::East | Dir::West => '─',
+            Dir::North | Dir::South => '│',
+        }
+    }
+}
+
+fn paint_ghosts(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    let total = sim.world.total_ghosts();
+    let limit = usize::from(sim.world.chalk_revealed).min(total);
+    // Draw underfloor kinetic ghosts first, then surface ghosts on top so
+    // crossing belt + shaft ghosts stay crisp.
+    for (&pos, ghost) in sim
+        .kinetic_ghosts()
+        .iter()
+        .chain(sim.ghosts().iter())
+        .take(limit)
+    {
+        if pos.y == 0 || pos.y >= canvas.height || pos.x >= canvas.width {
+            continue;
+        }
+        match ghost {
+            GhostOp::BuildMachine { kind, .. } => {
+                let def = sim.catalog.machine(*kind);
+                for dy in 0..u16::from(def.size.1) {
+                    let gy = pos.y.saturating_add(dy);
+                    if gy >= canvas.height {
+                        continue;
+                    }
+                    for dx in 0..u16::from(def.size.0) {
+                        let gx = pos.x.saturating_add(dx);
+                        if gx >= canvas.width {
+                            continue;
+                        }
+                        let ch = if dy == 0 && dx == 0 {
+                            '┌'
+                        } else if dy == 0 && dx + 1 == u16::from(def.size.0) {
+                            '┐'
+                        } else if dy + 1 == u16::from(def.size.1) && dx == 0 {
+                            '└'
+                        } else if dy + 1 == u16::from(def.size.1) && dx + 1 == u16::from(def.size.0)
+                        {
+                            '┘'
+                        } else {
+                            '░'
+                        };
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(gx),
+                            canvas.top().saturating_add(gy),
+                            ch,
+                            pal.chalk,
+                            pal.floor_bg,
+                            Modifier::empty(),
+                            focus_punch,
+                        );
+                    }
+                }
+            }
+            GhostOp::BuildBelt { dir, .. } => {
+                let ch = match dir {
+                    Dir::East => '▸',
+                    Dir::West => '◂',
+                    Dir::North => '▴',
+                    Dir::South => '▾',
+                };
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    ch,
+                    pal.chalk,
+                    pal.floor_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+            GhostOp::BuildShaft { .. } => {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    '·',
+                    pal.chalk,
+                    pal.floor_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+            GhostOp::BuildTunnel { .. } | GhostOp::BuildSplitter { .. } => {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    '░',
+                    pal.chalk,
+                    pal.floor_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+            GhostOp::DeconstructSurface => {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    'x',
+                    pal.fault,
+                    pal.floor_bg,
+                    Modifier::empty(),
+                    focus_punch,
+                );
+            }
+        }
+    }
+}
+
+fn paint_machines(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+    tick_phase: bool,
+) {
+    let living = sim.world.zones.living;
+    for m in sim.world.machines.values() {
+        let def = sim.catalog.machine(m.kind);
+        let item_def = sim.catalog.item(def.item);
+        let running = m.active_craft.is_some()
+            || matches!(
+                def.behavior,
+                MachineBehavior::Generator { fueled: false, .. }
+            )
+            || m.fuel_ticks_left > 0;
+        let net_overstressed = sim
+            .world
+            .networks
+            .get(usize::from(m.network_id))
+            .is_some_and(|n| n.overstressed);
+        let art_rows = if running && tick_phase {
+            &def.art.active
+        } else {
+            &def.art.idle
+        };
+        let fg = match item_def.tier {
+            3.. => pal.frame_t3,
+            2 => pal.frame_t2,
+            _ => pal.frame_t1,
+        };
+
+        for (dy, row_str) in art_rows.iter().enumerate() {
+            let gy = m.pos.y.saturating_add(dy as u16);
+            if gy == 0 || gy >= canvas.height {
+                continue;
+            }
+            for (dx, mut ch) in row_str.chars().enumerate() {
+                let gx = m.pos.x.saturating_add(dx as u16);
+                if gx >= canvas.width {
+                    continue;
+                }
+                let cell_bg = if living.contains(Pos::new(gx, gy)) {
+                    pal.living_bg
+                } else {
+                    pal.floor_bg
+                };
+                let mut cell_fg = fg;
+                let mut mods = Modifier::empty();
+                if (m.disabled || net_overstressed) && dy == 0 && dx == 1 {
+                    ch = '!';
+                    cell_fg = pal.fault;
+                    mods = Modifier::BOLD;
+                } else if running && dy == 0 && dx == 1 {
+                    cell_fg = pal.item_color(&item_def.color);
+                    mods = Modifier::BOLD;
+                }
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(gx),
+                    canvas.top().saturating_add(gy),
+                    ch,
+                    cell_fg,
+                    cell_bg,
+                    mods,
+                    focus_punch,
+                );
+            }
+        }
+    }
+}
+
+fn paint_workers(
+    buf: &mut Buffer,
+    out: &SimOutput,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+    tick_phase: bool,
+) {
+    for w in &out.workers {
+        let bg = if w.in_living {
+            pal.living_bg
+        } else {
+            pal.floor_bg
+        };
+        match w.kind {
+            WorkerKind::Isako => {
+                // Strict 2×2 token (constant scale in every pose).
+                let x = w.pos.x;
+                let y = w.pos.y;
+                if y > 0 && y < canvas.height {
+                    if x < canvas.width {
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(x),
+                            canvas.top().saturating_add(y),
+                            '╭',
+                            pal.hair,
+                            bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    }
+                    if x + 1 < canvas.width {
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(x + 1),
+                            canvas.top().saturating_add(y),
+                            '═',
+                            pal.visor,
+                            bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    }
+                }
+                let foot_y = y.saturating_add(1);
+                if foot_y > 0 && foot_y < canvas.height {
+                    if x < canvas.width {
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(x),
+                            canvas.top().saturating_add(foot_y),
+                            '▐',
+                            pal.text,
+                            bg,
+                            Modifier::empty(),
+                            focus_punch,
+                        );
+                    }
+                    if x + 1 < canvas.width {
+                        let tool = if w.in_living {
+                            '┘'
+                        } else if w.busy {
+                            if tick_phase { '/' } else { '\\' }
+                        } else {
+                            '.'
+                        };
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(x + 1),
+                            canvas.top().saturating_add(foot_y),
+                            tool,
+                            if w.busy { pal.chalk } else { pal.text },
+                            bg,
+                            Modifier::empty(),
+                            focus_punch,
+                        );
+                    }
+                }
+            }
+            WorkerKind::Mojo => {
+                if w.pos.y > 0 && w.pos.y < canvas.height && w.pos.x < canvas.width {
+                    let ch = if w.busy && tick_phase { 'O' } else { 'o' };
+                    paint_cell(
+                        buf,
+                        canvas.left().saturating_add(w.pos.x),
+                        canvas.top().saturating_add(w.pos.y),
+                        ch,
+                        pal.mojo,
+                        bg,
+                        Modifier::BOLD,
+                        focus_punch,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn paint_fx(
+    buf: &mut Buffer,
+    out: &SimOutput,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    for ev in &out.fx {
+        if ev.pos.y == 0 || ev.pos.y >= canvas.height || ev.pos.x >= canvas.width {
+            continue;
+        }
+        let sx = canvas.left().saturating_add(ev.pos.x);
+        let sy = canvas.top().saturating_add(ev.pos.y);
+        match ev.kind {
+            FxKind::CompileFlash => {
+                paint_cell(
+                    buf,
+                    sx,
+                    sy,
+                    '▒',
+                    pal.compile_flash,
+                    pal.floor_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
+            }
+            FxKind::Strike { .. } => {
+                paint_cell(
+                    buf,
+                    sx,
+                    sy,
+                    '*',
+                    pal.frame_t3,
+                    pal.floor_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
+            }
+            FxKind::MojoBonk => {
+                paint_cell(
+                    buf,
+                    sx,
+                    sy,
+                    '?',
+                    pal.fault,
+                    pal.floor_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
+            }
+            FxKind::PodLand { .. } => {
+                paint_cell(
+                    buf,
+                    sx,
+                    sy,
+                    '+',
+                    pal.chalk,
+                    pal.floor_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
+            }
+            FxKind::Bark { .. } => {}
+        }
+    }
+}
+
+fn paint_header(
+    buf: &mut Buffer,
+    out: &SimOutput,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    let t = &out.telemetry;
+    let status = if t.any_overstressed {
+        format!(
+            " Isako's Workshop | T{} | ! OVERSTRESS {}/{} SU | {} ",
+            t.room_tier, t.total_demand_su, t.total_supply_su, t.goal
+        )
+    } else if let Some(bps) = t.escrow_bps
+        && !t.goal.contains('%')
+    {
+        format!(
+            " Isako's Workshop | T{} | SU {}/{} | {} {}% ",
+            t.room_tier,
+            t.total_demand_su,
+            t.total_supply_su,
+            t.goal,
+            bps / 100
+        )
+    } else {
+        format!(
+            " Isako's Workshop | T{} | SU {}/{} | {} ",
+            t.room_tier, t.total_demand_su, t.total_supply_su, t.goal
+        )
+    };
+    let max_chars = usize::from(canvas.width);
+    let display = if status.chars().count() > max_chars && max_chars >= 2 {
+        let mut clipped: String = status.chars().take(max_chars - 1).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        status
+    };
+    let fg = if t.any_overstressed {
+        pal.fault
+    } else {
+        pal.text
+    };
+    paint_str(
+        buf,
+        canvas.left(),
+        canvas.top(),
+        canvas.right(),
+        &display,
+        fg,
+        pal.header_bg,
+        Modifier::BOLD,
+        focus_punch,
+    );
+}
+
+fn paint_bark(
+    buf: &mut Buffer,
+    bark: &str,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    if canvas.height < 4 {
+        return;
+    }
+    let y = canvas.bottom().saturating_sub(1);
+    let line = format!(" > isako: {bark} ");
+    for x in canvas.left()..canvas.right() {
+        paint_cell(
+            buf,
+            x,
+            y,
+            ' ',
+            pal.dim,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+    }
+    paint_str(
+        buf,
+        canvas.left(),
+        y,
+        canvas.right(),
+        &line,
+        pal.chalk,
+        pal.header_bg,
+        Modifier::empty(),
+        focus_punch,
+    );
+}

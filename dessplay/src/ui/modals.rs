@@ -1084,6 +1084,7 @@ enum SettingId {
     MarqueeMode,
     ChatImages,
     RoguelikeEffects,
+    HouseguestMode,
     Houseguest,
     HouseguestResident,
     HouseguestMovedOut,
@@ -1364,24 +1365,42 @@ impl SettingsForm {
     }
 
     fn houseguest_rows(&self) -> Vec<FormRow<SettingId>> {
+        let classic = self.settings.houseguest_mode.is_classic();
+        let visits = FormRow::choice(
+            SettingId::Houseguest,
+            "Visits",
+            self.settings.houseguest.label(),
+        );
         let resident = FormRow::toggle(
             SettingId::HouseguestResident,
             "Resident",
             self.settings.houseguest_resident,
         )
         .annotated("stays through playback and typing", theme::dim());
+        let moved_out = FormRow::action(SettingId::HouseguestMovedOut, "Osaka moved out");
         vec![
             FormRow::choice(
-                SettingId::Houseguest,
-                "Visits",
-                self.settings.houseguest.label(),
+                SettingId::HouseguestMode,
+                "Mode",
+                self.settings.houseguest_mode.label(),
             ),
-            if self.settings.houseguest == crate::config::Houseguest::Off {
-                resident.styled(theme::dim())
+            if classic {
+                visits
             } else {
-                resident
+                visits
+                    .styled(theme::dim())
+                    .annotated("Osaka only", theme::dim())
             },
-            FormRow::action(SettingId::HouseguestMovedOut, "Osaka moved out"),
+            if classic && self.settings.houseguest != crate::config::Houseguest::Off {
+                resident
+            } else {
+                resident.styled(theme::dim())
+            },
+            if classic {
+                moved_out
+            } else {
+                moved_out.styled(theme::dim())
+            },
         ]
     }
 
@@ -1581,6 +1600,9 @@ impl FormModel for SettingsForm {
             }
             (SettingId::RoguelikeEffects, FormEdit::Cycle) => {
                 self.settings.roguelike_effects = self.settings.roguelike_effects.next();
+            }
+            (SettingId::HouseguestMode, FormEdit::Cycle) => {
+                self.settings.houseguest_mode = self.settings.houseguest_mode.next();
             }
             (SettingId::Houseguest, FormEdit::Cycle) => {
                 self.settings.houseguest = self.settings.houseguest.next();
@@ -5542,10 +5564,27 @@ mod tests {
         assert_eq!(
             ids,
             [
+                SettingId::HouseguestMode,
                 SettingId::Houseguest,
                 SettingId::HouseguestResident,
                 SettingId::HouseguestMovedOut
             ]
+        );
+        assert_eq!(
+            modal.form.model.settings.houseguest_mode,
+            crate::config::HouseguestMode::Classic,
+            "initial default stays Osaka"
+        );
+        assert!(
+            modal
+                .form
+                .model
+                .apply(&SettingId::HouseguestMode, FormEdit::Cycle)
+                .is_ok()
+        );
+        assert_eq!(
+            modal.form.model.settings.houseguest_mode,
+            crate::config::HouseguestMode::FactoryOnPlay
         );
         assert!(
             modal.form.model.settings.houseguest_resident,

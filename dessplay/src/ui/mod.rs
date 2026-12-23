@@ -2,9 +2,11 @@
 //! mapping. See docs/ui-architecture.md.
 
 pub mod app;
+pub(crate) mod cells;
 pub mod commands;
 pub mod components;
 pub mod delivery;
+pub mod factory_view;
 pub mod houseguest;
 pub mod layout;
 pub mod modals;

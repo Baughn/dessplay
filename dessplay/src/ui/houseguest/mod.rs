@@ -122,7 +122,6 @@ macro_rules! line {
 mod art;
 mod brain;
 mod calendar;
-mod cells;
 mod dissolve;
 mod door;
 pub mod film;
@@ -152,7 +151,7 @@ use tuirealm::ratatui::buffer::Buffer;
 use tuirealm::ratatui::layout::Rect;
 use tuirealm::ratatui::style::{Color, Modifier};
 
-use cells::{Ink, put};
+use crate::ui::cells::{self, Ink, put};
 use dissolve::{Dissolve, Frozen};
 pub use film::TvPicture;
 use graphics::{Graphics, Look};
