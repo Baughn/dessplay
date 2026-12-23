@@ -1514,6 +1514,243 @@ fn trace_replayer_skips_legacy_incompatible_chunks_and_exposes_item_codes_and_ca
 }
 
 #[test]
+fn backed_up_smelter_is_not_fed_while_downstream_press_is_blocked() -> Result<(), String> {
+    use crate::factory::catalog::Dir;
+    use crate::factory::world::{KineticTile, Pos, SurfaceTile};
+
+    let mut sim = FactorySim::new(206, 78, 34).map_err(|e| e.0)?;
+    let smelter_id = sim
+        .catalog
+        .machine_id("burner_smelter")
+        .ok_or("missing smelter")?;
+    let press_id = sim
+        .catalog
+        .machine_id("mechanical_press")
+        .ok_or("missing press")?;
+    let wind_id = sim
+        .catalog
+        .machine_id("windmill")
+        .ok_or("missing windmill")?;
+    let crate_id = sim
+        .catalog
+        .machine_id("storage_crate")
+        .ok_or("missing crate")?;
+    let ingot = sim.catalog.item_id("iron_ingot").ok_or("missing ingot")?;
+    let sheet = sim.catalog.item_id("iron_sheet").ok_or("missing sheet")?;
+    let iron_ore = sim.catalog.item_id("iron_ore").ok_or("missing iron_ore")?;
+    let coal = sim.catalog.coal_item;
+    let belt_item = sim.catalog.belt_t1_item;
+    let shaft_item = sim.catalog.shaft_item;
+    let smelt_r = sim.catalog.recipes_producing(ingot).next().map(|r| r.id);
+    let press_r = sim.catalog.recipes_producing(sheet).next().map(|r| r.id);
+
+    // Place Windmill at (15, 1) -> shaft down (17, 4..=5) -> Press at (15, 6),
+    // Smelter at (7, 6) -> 3-tile belt (12, 7)..=(14, 7) feeding Press West In port (15, 7),
+    // and StorageCrate at (26, 6). Account every placed item in ledger.
+    let wind_uid = sim
+        .world
+        .place_machine_raw(&sim.catalog, wind_id, Pos::new(15, 1), None, None)
+        .ok_or("place windmill")?;
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(wind_id).item)
+        .or_insert(0) += 1;
+    let _ = wind_uid;
+
+    for y in 4u16..=5 {
+        if let Some(c) = sim.world.cell_mut(Pos::new(17, y)) {
+            c.kinetic = KineticTile::Shaft {
+                horiz: false,
+                vert: true,
+                backing_item: shaft_item,
+            };
+        }
+        *sim.world.ledger.recipe_out.entry(shaft_item).or_insert(0) += 1;
+    }
+
+    let smelter_uid = sim
+        .world
+        .place_machine_raw(&sim.catalog, smelter_id, Pos::new(7, 6), smelt_r, None)
+        .ok_or("place smelter")?;
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(smelter_id).item)
+        .or_insert(0) += 1;
+
+    let press_uid = sim
+        .world
+        .place_machine_raw(&sim.catalog, press_id, Pos::new(15, 6), press_r, None)
+        .ok_or("place press")?;
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(press_id).item)
+        .or_insert(0) += 1;
+
+    let _crate_uid = sim
+        .world
+        .place_machine_raw(&sim.catalog, crate_id, Pos::new(26, 6), None, None)
+        .ok_or("place crate")?;
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(crate_id).item)
+        .or_insert(0) += 1;
+
+    // Fill the 3-tile Smelter -> Press belt with backed-up iron_ingots!
+    for x in 12u16..=14 {
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, 7)) {
+            c.surface = SurfaceTile::Belt {
+                dir: Dir::East,
+                tier: 1,
+                backing_item: belt_item,
+                item: Some((ingot, 0)),
+            };
+        }
+        *sim.world.ledger.recipe_out.entry(belt_item).or_insert(0) += 1;
+        *sim.world.ledger.recipe_out.entry(ingot).or_insert(0) += 1;
+    }
+
+    // Saturate Press input & block Press output with 17 iron_sheets!
+    if let Some(p) = sim.world.machines.get_mut(&press_uid) {
+        p.inputs.insert(ingot, 8);
+        p.outputs.insert(sheet, 17);
+        p.blocked_ticks = 20;
+    }
+    *sim.world.ledger.recipe_out.entry(ingot).or_insert(0) += 8;
+    *sim.world.ledger.recipe_out.entry(sheet).or_insert(0) += 17;
+
+    // Stock Isako right beside the Smelter with coal + iron_ore so an unfixed gofer
+    // would immediately feed the backed-up Smelter!
+    sim.brain.workers[0].pos = Pos::new(8, 9);
+    sim.brain.workers[0].add_item(coal, 8);
+    sim.brain.workers[0].add_item(iron_ore, 8);
+    *sim.world.ledger.mined.entry(coal).or_insert(0) += 8;
+    *sim.world.ledger.mined.entry(iron_ore).or_insert(0) += 8;
+    sim.brain.workers[0].stack.clear();
+    // Prevent director from spawning new blueprints so we test pure gofer/relief behavior.
+    sim.world.unlocked_machines.clear();
+
+    let mut press_drained = false;
+    for _ in 0..45 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let press_out = sim
+            .world
+            .machines
+            .get(&press_uid)
+            .and_then(|m| m.outputs.get(&sheet).copied())
+            .unwrap_or(0);
+        if press_out < 17 {
+            press_drained = true;
+            break;
+        }
+        let smelter = sim
+            .world
+            .machines
+            .get(&smelter_uid)
+            .ok_or("smelter vanished")?;
+        assert!(
+            smelter.fuel_qty == 0 && smelter.inputs.is_empty(),
+            "Isako fed backed-up Smelter (fuel={}, inputs={:?}) while downstream Press was blocked with {press_out} sheets!",
+            smelter.fuel_qty,
+            smelter.inputs
+        );
+    }
+
+    assert!(
+        press_drained,
+        "expected Isako to relieve/drain blocked downstream Press outputs"
+    );
+    Ok(())
+}
+
+#[test]
+fn isako_scoops_from_live_belt_and_barks_never_claim_missing_owned_machines() -> Result<(), String>
+{
+    use crate::factory::catalog::{BarkEvent, Dir};
+    use crate::factory::world::{Pos, SurfaceTile};
+
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+
+    // 1. State-grounded barks: SlowHandCraft, FloorStash, ManualMining, MissingOre
+    //    must never falsely claim Isako lacks a Press, Crate, or Gantry she may already own!
+    for (ev, forbidden) in [
+        (BarkEvent::SlowHandCraft, &["press", "plate"][..]),
+        (
+            BarkEvent::FloorStash,
+            &["no crates yet", "still no storage crate"][..],
+        ),
+        (BarkEvent::ManualMining, &["gantry"][..]),
+        (BarkEvent::MissingOre, &["no iron"][..]),
+    ] {
+        let lines = cat.barks.get(&ev).ok_or("missing bark pool")?;
+        for line in lines {
+            let lower = line.to_ascii_lowercase();
+            for bad in forbidden {
+                assert!(
+                    !lower.contains(bad),
+                    "bark {ev:?} line {line:?} contains state-inaccurate claim {bad:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Factorio-style direct pickup off a live (non-dead-end) belt carrying a needed item!
+    let mut sim = FactorySim::new(207, 78, 34).map_err(|e| e.0)?;
+    let ingot = sim.catalog.item_id("iron_ingot").ok_or("missing ingot")?;
+    let belt_item = sim.catalog.belt_t1_item;
+    // Place a 4-tile live belt loop/segment with an iron_ingot moving on (12, 10) (NOT a dead end!).
+    for x in 12u16..=15 {
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, 10)) {
+            c.surface = SurfaceTile::Belt {
+                dir: Dir::East,
+                tier: 1,
+                backing_item: belt_item,
+                item: if x == 12 { Some((ingot, 1)) } else { None },
+            };
+        }
+        *sim.world.ledger.recipe_out.entry(belt_item).or_insert(0) += 1;
+    }
+    *sim.world.ledger.recipe_out.entry(ingot).or_insert(0) += 1;
+
+    // Place a Press ghost requiring iron_ingot indirectly? Even cleaner: put a macro_project
+    // needing 1 iron_ingot so push_resolve_need runs Step B directly!
+    sim.world.unlocked_machines.clear();
+    sim.world.macro_project = Some(crate::factory::world::ProjectEscrow {
+        milestone: sim.catalog.milestones[0].id,
+        required: [(ingot, 1)].into_iter().collect(),
+        delivered: std::collections::BTreeMap::new(),
+        site_pos: sim.world.workbench_pos(&sim.catalog),
+    });
+    sim.brain.workers[0].pos = Pos::new(13, 11);
+    sim.brain.workers[0].stack.clear();
+
+    let mut scooped = false;
+    for _ in 0..20 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.brain.workers[0].count(ingot) > 0
+            || sim
+                .world
+                .macro_project
+                .as_ref()
+                .is_none_or(|e| e.delivered.get(&ingot).copied().unwrap_or(0) >= 1)
+        {
+            scooped = true;
+            break;
+        }
+    }
+    assert!(
+        scooped,
+        "expected Isako to scoop iron_ingot directly off a live moving belt!"
+    );
+    Ok(())
+}
+
+#[test]
 fn four_friend_simultaneous_clash_and_cold_join_converge_in_one_round() -> Result<(), String> {
     use crate::factory::depot::{RemoteSyncSnapshot, RoleClaim, SlipstreamState};
     use crate::factory::persist::LocalDepotBridge;

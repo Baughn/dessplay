@@ -927,8 +927,10 @@ impl Brain {
             .values()
             .chain(world.kinetic_ghosts.values())
             .any(|g| g.build_priority(catalog) <= 3);
+        let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
         if has_press
             && !has_urgent_ghost
+            && !has_blocked_machine
             && world.living_props.len() < 3
             && let Some(prop_id) = next_affordable_living_prop(catalog, world)
         {
@@ -1179,9 +1181,9 @@ impl Brain {
             return true;
         }
 
-        // B. Pull from partial incomplete belt dead-end tail if item sits stalled on a belt.
-        if let Some(bpos) = find_stalled_belt_item(world, item) {
-            // Pull 1 unit directly into worker on arrival via MoveTo + transfer.
+        // B. Scoop `item` directly off ANY belt carrying it (preferring backed-up /
+        //    stalled belts first, then nearest live belt tile — Factorio `F`-pickup!).
+        if let Some(bpos) = find_belt_item_to_scoop(world, item, self.workers[0].pos) {
             let w = &mut self.workers[0];
             w.stack.push(Task::Transfer {
                 machine_uid: None,
@@ -1311,8 +1313,86 @@ impl Brain {
     }
 
     fn push_gofer_hungry_machine(&mut self, catalog: &Catalog, world: &mut World) -> bool {
-        let uids: Vec<u32> = world.machines.keys().copied().collect();
+        // Order downstream-first (higher recipe tier first, then higher UID) so
+        // downstream consumers like the Metal Press are always relieved/tended
+        // before upstream producers like the Smelter.
+        let mut uids: Vec<u32> = world.machines.keys().copied().collect();
+        uids.sort_by_key(|&uid| {
+            let tier = world
+                .machines
+                .get(&uid)
+                .and_then(|m| m.recipe)
+                .map_or(0, |rid| catalog.recipe(rid).tier);
+            (std::cmp::Reverse(tier), std::cmp::Reverse(uid))
+        });
+
+        // Pass 1: Relieve output-blocked downstream machines FIRST (draining full
+        // outputs into a StorageCrate/DepotPort if available, or into pocket so
+        // backed-up upstream belts immediately start moving again!).
+        for &uid in &uids {
+            let Some((pos, out_item, out_qty)) = world.machines.get(&uid).and_then(|m| {
+                let is_producer = matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Processor { .. } | MachineBehavior::ChatMiner { .. }
+                );
+                if !is_producer {
+                    return None;
+                }
+                let total_out: u32 = m.outputs.values().copied().sum();
+                if m.blocked_ticks == 0 && total_out < 8 {
+                    return None;
+                }
+                let (&item, &qty) = m.outputs.iter().max_by_key(|&(_, &q)| q)?;
+                (qty > 0).then_some((m.pos, item, qty))
+            }) else {
+                continue;
+            };
+            let take = out_qty.min(16) as i32;
+            if let Some((crate_uid, crate_pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. } | MachineBehavior::DepotPort { .. }
+                    ) && m.accepts_input(catalog, out_item)
+                })
+                .map(|m| (m.uid, m.pos))
+            {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Transfer {
+                    machine_uid: Some(crate_uid),
+                    item: out_item,
+                    delta: take,
+                    as_fuel: false,
+                });
+                w.stack.push(Task::MoveTo(crate_pos));
+                w.stack.push(Task::Transfer {
+                    machine_uid: Some(uid),
+                    item: out_item,
+                    delta: -take,
+                    as_fuel: false,
+                });
+                w.stack.push(Task::MoveTo(pos));
+                return true;
+            }
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(uid),
+                item: out_item,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(pos));
+            return true;
+        }
+
+        // Pass 2: Gofer fuel or unbelted inputs ONLY into machines that are NOT
+        // backed up (output buffer / outgoing belt clear!).
         for uid in uids {
+            if machine_is_backed_up(catalog, world, uid) {
+                continue;
+            }
             let Some((kind, pos, recipe, fuel_qty, fuel_left)) = world
                 .machines
                 .get(&uid)
@@ -1538,7 +1618,8 @@ impl Brain {
             return;
         }
 
-        // Coal-Boy / Copycat-Crumb: haul coal from unreserved crate/output to hungry burner.
+        // Coal-Boy / Copycat-Crumb: haul coal from unreserved crate/output to hungry
+        // non-backed-up burner.
         let leash: u16 = if tier == MojoTier::Dumb { 12 } else { u16::MAX };
         let coal = catalog.coal_item;
         if let Some((dst_uid, dst_pos)) = world
@@ -1548,6 +1629,7 @@ impl Brain {
                 catalog.machine(m.kind).fuel_tag
                     && m.fuel_qty < 2
                     && m.pos.manhattan(isako_pos) <= leash
+                    && !machine_is_backed_up(catalog, world, m.uid)
             })
             .map(|m| (m.uid, m.pos))
             && let Some((src_uid, src_pos, avail)) = world.machines.values().find_map(|m| {
@@ -2191,34 +2273,15 @@ impl Brain {
                         }
                     }
                 } else if delta < 0 {
-                    // Pull from FloorPile first, otherwise partial incomplete belt dead-end pickup.
+                    // Pull from FloorPile first, otherwise scoop `item` directly off a belt
+                    // at `pos` (or 1-tile neighbor if the belt slid forward while walking!).
                     let pos = self.workers[wid].pos;
                     let want = delta.unsigned_abs();
                     let from_pile = world.take_floor_pile(pos, item, want);
                     if from_pile > 0 {
                         self.workers[wid].add_item(item, from_pile);
-                    } else if let Some(c) = world.cell_mut(pos) {
-                        let taken = match &mut c.surface {
-                            SurfaceTile::Belt {
-                                item: slot @ Some(_),
-                                ..
-                            }
-                            | SurfaceTile::Splitter {
-                                item: slot @ Some(_),
-                                ..
-                            }
-                            | SurfaceTile::Tunnel {
-                                item: slot @ Some(_),
-                                ..
-                            } if slot.is_some_and(|(it, _)| it == item) => {
-                                *slot = None;
-                                true
-                            }
-                            _ => false,
-                        };
-                        if taken {
-                            self.workers[wid].add_item(item, 1);
-                        }
+                    } else if scoop_belt_item_near(world, pos, item) {
+                        self.workers[wid].add_item(item, 1);
                     }
                 }
                 self.workers[wid].stack.pop();
@@ -2302,29 +2365,161 @@ pub fn operational_reserve(catalog: &Catalog, item: ItemId) -> u32 {
     }
 }
 
-fn find_stalled_belt_item(world: &World, item: ItemId) -> Option<Pos> {
+/// True iff a machine's own output buffer is backed up (`blocked_ticks > 0` or
+/// `>= 4` queued outputs) OR its outgoing belt chain is backed up (`>= 2` stalled
+/// items starting right at its `Out` port). Used across all gofer/Mojo/resolver
+/// paths so workers never waste trips feeding an already-backed-up upstream unit.
+fn machine_is_backed_up(catalog: &Catalog, world: &World, uid: u32) -> bool {
+    let Some(m) = world.machines.get(&uid) else {
+        return false;
+    };
+    if m.blocked_ticks > 0 {
+        return true;
+    }
+    let out_total: u32 = m.outputs.values().copied().sum();
+    if out_total >= 4 {
+        return true;
+    }
+    // Trace outgoing belt chains from every `Out` port: if the very first belt
+    // tile holds an item AND >= 2 tiles along the chain hold items, the downstream
+    // line is backed up ahead of the consumer.
+    for (_port_cell, adj_opt, _dir, io) in
+        m.world_ports(catalog, world.scale, world.width, world.height)
+    {
+        if io != PortIo::Out {
+            continue;
+        }
+        let Some(start) = adj_opt else { continue };
+        let first_occupied = matches!(
+            world.cell(start).map(|c| c.surface),
+            Some(
+                SurfaceTile::Belt { item: Some(_), .. }
+                    | SurfaceTile::Splitter { item: Some(_), .. }
+                    | SurfaceTile::Tunnel { item: Some(_), .. }
+            )
+        );
+        if !first_occupied {
+            continue;
+        }
+        let mut cur = start;
+        let mut occupied = 0u16;
+        for _ in 0..32 {
+            let Some(c) = world.cell(cur) else { break };
+            let next_step = match c.surface {
+                SurfaceTile::Belt { dir, item, .. }
+                | SurfaceTile::Splitter { dir, item, .. }
+                | SurfaceTile::Tunnel { dir, item, .. } => {
+                    if item.is_some() {
+                        occupied += 1;
+                    }
+                    cur.step(dir, world.width, world.height)
+                }
+                _ => break,
+            };
+            if occupied >= 2 {
+                return true;
+            }
+            let Some(np) = next_step else { break };
+            cur = np;
+        }
+    }
+    false
+}
+
+/// Find any belt/splitter/tunnel carrying `item` to scoop directly (Factorio `F`
+/// pickup), preferring backed-up / stalled belts first and breaking ties by nearest
+/// Manhattan distance to `near`.
+fn find_belt_item_to_scoop(world: &World, item: ItemId, near: Pos) -> Option<Pos> {
+    let mut best: Option<(bool, u16, Pos)> = None;
     for y in 0..world.height {
         for x in 0..world.width {
             let pos = Pos::new(x, y);
             let Some(c) = world.cell(pos) else { continue };
-            if let SurfaceTile::Belt {
-                dir,
-                item: Some((it, 0)),
-                ..
-            } = c.surface
-                && it == item
-            {
-                let dead_end = pos
+            let dir_and_timer = match c.surface {
+                SurfaceTile::Belt {
+                    dir,
+                    item: Some((it, t)),
+                    ..
+                }
+                | SurfaceTile::Splitter {
+                    dir,
+                    item: Some((it, t)),
+                    ..
+                }
+                | SurfaceTile::Tunnel {
+                    dir,
+                    item: Some((it, t)),
+                    ..
+                } if it == item => Some((dir, t)),
+                _ => None,
+            };
+            let Some((dir, timer)) = dir_and_timer else {
+                continue;
+            };
+            let stalled = timer == 0
+                && pos
                     .step(dir, world.width, world.height)
                     .and_then(|np| world.cell(np))
-                    .is_none_or(|nc| matches!(nc.surface, SurfaceTile::Empty));
-                if dead_end {
-                    return Some(pos);
-                }
+                    .is_none_or(|nc| {
+                        matches!(
+                            nc.surface,
+                            SurfaceTile::Empty
+                                | SurfaceTile::Belt {
+                                    item: Some((_, 0)),
+                                    ..
+                                }
+                                | SurfaceTile::Splitter {
+                                    item: Some((_, 0)),
+                                    ..
+                                }
+                                | SurfaceTile::Tunnel {
+                                    item: Some((_, 0)),
+                                    ..
+                                }
+                        )
+                    });
+            let key = (!stalled, pos.manhattan(near), pos);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
             }
         }
     }
-    None
+    best.map(|(_, _, p)| p)
+}
+
+/// Scoop 1 unit of `item` from a belt/splitter/tunnel at `pos` or an immediately
+/// adjacent cell (handles items that slid 1 tile along a live belt during walk).
+fn scoop_belt_item_near(world: &mut World, pos: Pos, item: ItemId) -> bool {
+    let mut candidates = [Some(pos), None, None, None, None];
+    for (i, &d) in crate::factory::catalog::Dir::ALL.iter().enumerate() {
+        candidates[i + 1] = pos.step(d, world.width, world.height);
+    }
+    for cand in candidates.into_iter().flatten() {
+        if let Some(c) = world.cell_mut(cand) {
+            let taken = match &mut c.surface {
+                SurfaceTile::Belt {
+                    item: slot @ Some(_),
+                    ..
+                }
+                | SurfaceTile::Splitter {
+                    item: slot @ Some(_),
+                    ..
+                }
+                | SurfaceTile::Tunnel {
+                    item: slot @ Some(_),
+                    ..
+                } if slot.is_some_and(|(it, _)| it == item) => {
+                    *slot = None;
+                    true
+                }
+                _ => false,
+            };
+            if taken {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct ProcessorNeed {
@@ -2353,6 +2548,9 @@ fn find_processor_for_item(
         }) else {
             continue;
         };
+        if machine_is_backed_up(catalog, world, m.uid) {
+            continue;
+        }
         let def = catalog.machine(m.kind);
         // Check kinetic power if required.
         if def.power_draw_su > 0 {

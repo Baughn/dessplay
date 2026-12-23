@@ -260,41 +260,29 @@ pub(crate) fn paint_workshop(
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
     // 9. Compact top header, bottom-right `Recent` constructions pane,
-    // `[ Slipstream Comms ]` footer, and in-world speech bubble / grumble bar.
+    // consistent bottom grumble bar (` > isako: ... `), and `[ Slipstream Comms ]` footer.
     paint_header(buf, out, canvas, focus_punch, &pal);
     let comms = sim.slipstream_comms();
-    let show_bottom_bark = out.telemetry.latest_bark.is_some()
-        && canvas.height >= 4
-        && (isako_in_chat || comms.is_empty());
     let comms_h: u16 = if !comms.is_empty() && canvas.height >= 10 {
         let max_body = if canvas.height >= 28 { 2 } else { 1 };
         (comms.len().min(max_body) + 1) as u16
     } else {
         0
     };
-    let footer_h: u16 = if comms_h > 0 {
-        comms_h + u16::from(show_bottom_bark && isako_in_chat)
-    } else if show_bottom_bark {
-        1
-    } else {
-        0
-    };
+    let show_bark = out.telemetry.latest_bark.is_some() && canvas.height >= 4;
+    let footer_h: u16 = comms_h + u16::from(show_bark);
     paint_build_log(buf, sim, footer_h, canvas, focus_punch, &pal);
     if comms_h > 0 {
         paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
     }
-    if let Some(bark) = &out.telemetry.latest_bark {
-        if !isako_in_chat {
-            if let Some(isako) = out.workers.iter().find(|w| w.kind == WorkerKind::Isako) {
-                paint_speech_bubble(buf, isako.pos, bark, footer_h, canvas, focus_punch, &pal);
-            }
-        } else {
-            let bark_y = canvas
-                .bottom()
-                .saturating_sub(comms_h.saturating_add(1))
-                .max(canvas.top().saturating_add(1));
-            paint_bark_at(buf, bark, bark_y, canvas, focus_punch, &pal);
-        }
+    if let Some(bark) = &out.telemetry.latest_bark
+        && show_bark
+    {
+        let bark_y = canvas
+            .bottom()
+            .saturating_sub(comms_h.saturating_add(1))
+            .max(canvas.top().saturating_add(1));
+        paint_bark_at(buf, bark, bark_y, canvas, focus_punch, &pal);
     }
 }
 
@@ -1325,60 +1313,6 @@ fn paint_bark_at(
         y,
         canvas.right(),
         &line,
-        pal.chalk,
-        pal.header_bg,
-        Modifier::BOLD,
-        focus_punch,
-    );
-}
-
-/// Paint a crisp 1-line speech bubble near Isako inside the workshop canvas
-/// (`‹ {bark} ›`), clamped within non-header/non-footer bounds and clipped by
-/// `focus_punch`.
-fn paint_speech_bubble(
-    buf: &mut Buffer,
-    isako_pos: Pos,
-    bark: &str,
-    footer_h: u16,
-    canvas: Rect,
-    focus_punch: Option<Rect>,
-    pal: &Palette,
-) {
-    let min_y = canvas.top().saturating_add(1);
-    let max_y = canvas.bottom().saturating_sub(footer_h.max(1));
-    if min_y >= max_y || canvas.width < 10 {
-        return;
-    }
-    let desired_y = if isako_pos.y >= 2 {
-        canvas.top().saturating_add(isako_pos.y.saturating_sub(1))
-    } else {
-        canvas.top().saturating_add(isako_pos.y.saturating_add(2))
-    };
-    let y = desired_y.clamp(min_y, max_y.saturating_sub(1));
-
-    let max_chars = usize::from(canvas.width.saturating_sub(2));
-    let raw = format!("‹ {bark} ›");
-    let display = if raw.chars().count() > max_chars && max_chars >= 4 {
-        let mut clipped: String = raw.chars().take(max_chars - 2).collect();
-        clipped.push('…');
-        clipped.push('›');
-        clipped
-    } else {
-        raw
-    };
-    let len = display.chars().count() as u16;
-    let ideal_x = canvas
-        .left()
-        .saturating_add(isako_pos.x)
-        .saturating_sub(len / 3);
-    let max_x = canvas.right().saturating_sub(len);
-    let start_x = ideal_x.clamp(canvas.left().saturating_add(1), max_x.max(canvas.left()));
-    paint_str(
-        buf,
-        start_x,
-        y,
-        canvas.right(),
-        &display,
         pal.chalk,
         pal.header_bg,
         Modifier::BOLD,

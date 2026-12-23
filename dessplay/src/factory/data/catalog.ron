@@ -690,36 +690,37 @@
         (slug: "relay_stage_4", name: "Daikoku Relay IV", tier: 4, kind: RelayStage(4), bom: [("dennou_core", 115)], relay_scalable: true),
     ],
 
-    // Data-driven micro-barks (triggered strictly by real sim events).
+    // Data-driven micro-barks (triggered strictly by real sim events;
+    // every line stays accurate regardless of which machines are already built).
     barks: [
         (event: ManualMining, lines: [
             "Pickaxing chat logs... I should be at my terminal.",
-            "Chipping raw letters by hand. Need a gantry rig.",
+            "Chipping raw letters by hand. Dusty work.",
             "Chalk dust in my glasses. Manual mining is beneath me.",
         ]),
         (event: MissingOre, lines: [
-            "No iron in the upper log. Just vowels and junk.",
-            "Wrong letters in chat. Sifting through filler.",
-            "Dry vein up here. Someone type some consonants.",
+            "Wrong letters in the upper log. Just filler.",
+            "Target ore's buried. Digging through filler.",
+            "Dry vein up here. Chipping whatever's exposed.",
         ]),
         (event: FloorStash, lines: [
-            "No crates yet. Dumping excess ore on the floor.",
+            "No free crate space. Dumping excess ore on the floor.",
             "Pockets full. Leaving a neat pile on the floor.",
-            "Still no storage crate. Floor stash it is.",
+            "Storage overflow. Floor stash it is.",
         ]),
         (event: SlowHandCraft, lines: [
-            "Ten seconds to hammer ONE plate. Caveman engineering.",
-            "My wrists aren't hydraulic. Building a press next.",
-            "Filing gear teeth by hand... embarrassing.",
-            "Riveting belt links one by one. Never again.",
+            "Hand-crafting at the bench... slow and tedious.",
+            "Bench work again. My wrists aren't hydraulic.",
+            "Manual assembly takes forever. Need more throughput.",
+            "Doing precision work by hand... embarrassing.",
         ]),
         (event: HumanGofer, lines: [
             "I'm an Angoya, not a forklift.",
-            "Third trip hauling ingots by hand. Need belts on this port.",
-            "Carrying coal in my pockets. Unacceptable.",
+            "Another manual haul trip. This port needs a belt.",
+            "Hauling feedstock in my pockets. Unacceptable.",
         ]),
         (event: FirstBeltConnected, lines: [
-            "...Finally. Walk yourselves, ingots.",
+            "...Finally. Walk yourselves, parts.",
             "Belt online. Hands reclaimed.",
         ]),
         (event: MojoWrongItem, lines: [
