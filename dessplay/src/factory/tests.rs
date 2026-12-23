@@ -352,104 +352,179 @@ fn pause_and_empty_chat_preserve_quarry_depletion_masks() -> Result<(), String> 
 
 #[test]
 fn port_alignment_invariants_for_shafts_and_belts() -> Result<(), String> {
-    let mut sim = FactorySim::new(42, 62, 28).map_err(|e| e.to_string())?;
-    let chat = scan_lines(SAMPLE_WATCH_CHAT);
-    sim.quarry.sync_rows(&chat);
-    for _ in 0..14_400u64 {
-        sim.step_one_tick(&chat);
-    }
+    use crate::factory::catalog::GridScale;
 
-    // 1. Every kinetic machine (Generator or power_draw_su > 0) must attach its shaft
-    //    strictly to its declared `kinetic_port` external cell, never off-by-one at a corner!
-    for m in sim.world.machines.values() {
-        let def = sim.catalog.machine(m.kind);
-        let Some(kp) = def.kinetic_port else {
-            continue;
-        };
-        let pcell = Pos::new(m.pos.x + u16::from(kp.rel.0), m.pos.y + u16::from(kp.rel.1));
-        let Some(ext) = pcell.step(kp.dir, sim.world.width, sim.world.height) else {
-            continue;
-        };
-        let ext_kinetic = sim.world.cell(ext).map(|c| c.kinetic);
+    for (w, h, expected_scale) in [
+        (78u16, 34u16, GridScale::Spacious),
+        (48u16, 24u16, GridScale::Compact),
+    ] {
+        let mut sim = FactorySim::new(42, w, h).map_err(|e| e.to_string())?;
+        assert_eq!(sim.grid_scale(), expected_scale);
+        let chat = scan_lines(SAMPLE_WATCH_CHAT);
+        sim.quarry.sync_rows(&chat);
+        for _ in 0..14_400u64 {
+            sim.step_one_tick(&chat);
+        }
+
+        let scale = sim.grid_scale();
+        // 0a. HUD header row 0 must remain 100% clear of zones, machines, belts, and shafts!
         assert!(
-            matches!(
-                ext_kinetic,
-                Some(crate::factory::world::KineticTile::Shaft { .. })
-            ),
-            "machine '{}' at {:?} must attach kinetic shaft at declared kinetic_port {:?} -> {:?}, got {:?}",
-            def.slug,
-            m.pos,
-            kp,
-            ext,
-            ext_kinetic
+            sim.world.zones.living.y >= 1,
+            "({w}x{h}) living must not clip header row 0"
         );
-        if matches!(
-            def.behavior,
-            crate::factory::catalog::MachineBehavior::Generator { .. }
-        ) {
-            let below_y = m.pos.y + u16::from(def.size.1);
-            for corner_x in [m.pos.x, m.pos.x + u16::from(def.size.0) - 1] {
-                if corner_x == ext.x {
-                    continue;
-                }
-                let corner_cell = sim
-                    .world
-                    .cell(Pos::new(corner_x, below_y))
-                    .map(|c| c.kinetic);
+        assert!(
+            sim.world.zones.power_spine.y >= 1,
+            "({w}x{h}) power_spine must not clip header row 0"
+        );
+        assert!(
+            sim.world.zones.west_frontier.y >= 1,
+            "({w}x{h}) west_frontier must not clip header row 0"
+        );
+        assert!(
+            sim.world.zones.production.y >= 1,
+            "({w}x{h}) production must not clip header row 0"
+        );
+        for m in sim.world.machines.values() {
+            assert!(
+                m.pos.y >= 1,
+                "({w}x{h}) machine '{}' placed on HUD header row 0 at {:?}",
+                sim.catalog.machine(m.kind).slug,
+                m.pos
+            );
+        }
+        for x in 0..sim.world.width {
+            let c = sim.world.cell(Pos::new(x, 0)).copied().unwrap_or_default();
+            assert!(
+                matches!(c.surface, SurfaceTile::Empty)
+                    && matches!(c.kinetic, crate::factory::world::KineticTile::None),
+                "({w}x{h}) HUD header row 0 col {x} must stay empty, got {c:?}"
+            );
+        }
+
+        // 0b. Every placed machine must stay strictly outside the reserved `zones.build_log` rect!
+        if let Some(bl) = sim.world.zones.build_log {
+            for m in sim.world.machines.values() {
+                let sz = sim.catalog.machine(m.kind).effective_size(scale);
+                let mr = crate::factory::world::Rect::new(
+                    m.pos.x,
+                    m.pos.y,
+                    u16::from(sz.0),
+                    u16::from(sz.1),
+                );
+                let overlaps = mr.x < bl.right()
+                    && bl.x < mr.right()
+                    && mr.y < bl.bottom()
+                    && bl.y < mr.bottom();
                 assert!(
-                    !matches!(
-                        corner_cell,
-                        Some(crate::factory::world::KineticTile::Shaft { vert: true, .. })
-                    ),
-                    "generator '{}' at {:?} has off-by-one vertical shaft at corner ({}, {}) instead of kinetic_port col {}",
-                    def.slug,
-                    m.pos,
-                    corner_x,
-                    below_y,
-                    ext.x
+                    !overlaps,
+                    "({w}x{h}) machine '{}' {:?} overlaps reserved build_log {:?}",
+                    sim.catalog.machine(m.kind).slug,
+                    mr,
+                    bl
                 );
             }
         }
-    }
 
-    // 2. Every belt tile landing directly on a machine's In port must point INTO the port
-    //    (not sideways/away!), and every belt at an Out port must not point back into it.
-    for m in sim.world.machines.values() {
-        let def = sim.catalog.machine(m.kind);
-        for (port_cell, adj_opt, dir, io) in
-            m.world_ports(&sim.catalog, sim.world.width, sim.world.height)
-        {
-            let Some(adj) = adj_opt else { continue };
-            let Some(SurfaceTile::Belt {
-                dir: bdir, item, ..
-            }) = sim.world.cell(adj).map(|c| c.surface)
-            else {
+        // 1. Every kinetic machine (Generator or power_draw_su > 0) must attach its shaft
+        //    strictly to its declared `effective_kinetic_port` external cell, never off-by-one!
+        for m in sim.world.machines.values() {
+            let def = sim.catalog.machine(m.kind);
+            let sz = def.effective_size(scale);
+            let Some(kp) = def.effective_kinetic_port(scale) else {
                 continue;
             };
-            if io == crate::factory::catalog::PortIo::In && item.is_some() {
-                assert_eq!(
-                    bdir,
-                    dir.opposite(),
-                    "belt at {:?} feeding '{}' In port {:?} ({:?}) points {:?} instead of {:?}",
-                    adj,
-                    def.slug,
-                    port_cell,
-                    dir,
-                    bdir,
-                    dir.opposite()
-                );
-            }
-            if io == crate::factory::catalog::PortIo::Out {
-                assert_ne!(
-                    bdir,
-                    dir.opposite(),
-                    "belt at {:?} leaving '{}' Out port {:?} points back into machine",
-                    adj,
-                    def.slug,
-                    port_cell
-                );
+            let pcell = Pos::new(m.pos.x + u16::from(kp.rel.0), m.pos.y + u16::from(kp.rel.1));
+            let Some(ext) = pcell.step(kp.dir, sim.world.width, sim.world.height) else {
+                continue;
+            };
+            let ext_kinetic = sim.world.cell(ext).map(|c| c.kinetic);
+            assert!(
+                matches!(
+                    ext_kinetic,
+                    Some(crate::factory::world::KineticTile::Shaft { .. })
+                ),
+                "({w}x{h}) machine '{}' at {:?} must attach kinetic shaft at declared kinetic_port {:?} -> {:?}, got {:?}",
+                def.slug,
+                m.pos,
+                kp,
+                ext,
+                ext_kinetic
+            );
+            if matches!(
+                def.behavior,
+                crate::factory::catalog::MachineBehavior::Generator { .. }
+            ) {
+                let below_y = m.pos.y + u16::from(sz.1);
+                for corner_x in [m.pos.x, m.pos.x + u16::from(sz.0) - 1] {
+                    if corner_x == ext.x {
+                        continue;
+                    }
+                    let corner_cell = sim
+                        .world
+                        .cell(Pos::new(corner_x, below_y))
+                        .map(|c| c.kinetic);
+                    assert!(
+                        !matches!(
+                            corner_cell,
+                            Some(crate::factory::world::KineticTile::Shaft { vert: true, .. })
+                        ),
+                        "({w}x{h}) generator '{}' at {:?} has off-by-one vertical shaft at corner ({}, {}) instead of kinetic_port col {}",
+                        def.slug,
+                        m.pos,
+                        corner_x,
+                        below_y,
+                        ext.x
+                    );
+                }
             }
         }
+
+        // 2. Every belt tile landing directly on a machine's In port must point INTO the port
+        //    (not sideways/away!), and every belt at an Out port must not point back into it.
+        for m in sim.world.machines.values() {
+            let def = sim.catalog.machine(m.kind);
+            for (port_cell, adj_opt, dir, io) in
+                m.world_ports(&sim.catalog, scale, sim.world.width, sim.world.height)
+            {
+                let Some(adj) = adj_opt else { continue };
+                let Some(SurfaceTile::Belt {
+                    dir: bdir, item, ..
+                }) = sim.world.cell(adj).map(|c| c.surface)
+                else {
+                    continue;
+                };
+                if io == crate::factory::catalog::PortIo::In && item.is_some() {
+                    assert_eq!(
+                        bdir,
+                        dir.opposite(),
+                        "({w}x{h}) belt at {:?} feeding '{}' In port {:?} ({:?}) points {:?} instead of {:?}",
+                        adj,
+                        def.slug,
+                        port_cell,
+                        dir,
+                        bdir,
+                        dir.opposite()
+                    );
+                }
+                if io == crate::factory::catalog::PortIo::Out {
+                    assert_ne!(
+                        bdir,
+                        dir.opposite(),
+                        "({w}x{h}) belt at {:?} leaving '{}' Out port {:?} points back into machine",
+                        adj,
+                        def.slug,
+                        port_cell
+                    );
+                }
+            }
+        }
+
+        // 3. Recent constructions log populated, bounded <= 8, and coalesces consecutive tiles.
+        assert!(
+            !sim.recent_builds().is_empty() && sim.recent_builds().len() <= 8,
+            "({w}x{h}) recent_builds must be populated and bounded <= 8, got {:?}",
+            sim.recent_builds()
+        );
     }
     Ok(())
 }
@@ -836,6 +911,151 @@ fn trace_seek_after_keyframe_with_steady_chat_matches_live_ledger_and_quarry() -
 }
 
 #[test]
+fn kinetic_shafts_and_belts_are_built_tile_by_tile() -> Result<(), String> {
+    use crate::factory::catalog::Dir;
+    use crate::factory::world::{GhostOp, KineticTile, Pos, SurfaceTile};
+
+    let mut sim = FactorySim::new(0x711E_B11D, 78, 34).map_err(|e| e.0)?;
+    let shaft_item = sim.catalog.shaft_item;
+    let belt_item = sim.catalog.belt_t1_item;
+    sim.brain.workers[0].add_item(shaft_item, 16);
+    *sim.world.ledger.recipe_out.entry(shaft_item).or_insert(0) += 16;
+    sim.brain.workers[0].add_item(belt_item, 16);
+    *sim.world.ledger.recipe_out.entry(belt_item).or_insert(0) += 16;
+
+    // Position Isako right next to the start of a 6-tile shaft line + 4-tile belt line.
+    sim.brain.workers[0].pos = Pos::new(9, 6);
+    let shaft_tiles: Vec<Pos> = (10u16..16).map(|x| Pos::new(x, 6)).collect();
+    let belt_tiles: Vec<Pos> = (10u16..14).map(|x| Pos::new(x, 8)).collect();
+    for &p in &shaft_tiles {
+        sim.world.kinetic_ghosts.insert(
+            p,
+            GhostOp::BuildShaft {
+                horiz: true,
+                vert: false,
+            },
+        );
+    }
+    for &p in &belt_tiles {
+        sim.world.ghosts.insert(
+            p,
+            GhostOp::BuildBelt {
+                dir: Dir::East,
+                tier: 1,
+                backing_item: belt_item,
+            },
+        );
+    }
+
+    let mut seen_shafts: std::collections::BTreeSet<Pos> = std::collections::BTreeSet::new();
+    let mut seen_belts: std::collections::BTreeSet<Pos> = std::collections::BTreeSet::new();
+    let mut events: Vec<(u64, Pos, Pos)> = Vec::new();
+    let mut busy_build_ticks = 0u32;
+
+    for _ in 0..200 {
+        let was_busy = sim.brain.workers[0]
+            .stack
+            .last()
+            .is_some_and(|t| matches!(t, crate::factory::brain::Task::PlaceGhost { .. }));
+        if was_busy {
+            busy_build_ticks += 1;
+        }
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let isako = sim.brain.workers[0].pos;
+        let mut built_this_tick = 0usize;
+        for &p in &shaft_tiles {
+            if !seen_shafts.contains(&p)
+                && matches!(
+                    sim.world.cell(p).map(|c| c.kinetic),
+                    Some(KineticTile::Shaft { .. })
+                )
+            {
+                seen_shafts.insert(p);
+                events.push((sim.world.tick, p, isako));
+                built_this_tick += 1;
+            }
+        }
+        for &p in &belt_tiles {
+            if !seen_belts.contains(&p)
+                && matches!(
+                    sim.world.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Belt { .. })
+                )
+            {
+                seen_belts.insert(p);
+                events.push((sim.world.tick, p, isako));
+                built_this_tick += 1;
+            }
+        }
+        assert!(
+            built_this_tick <= 1,
+            "tick {} built {} tiles instantaneously (must be <= 1 tile/tick)!",
+            sim.world.tick,
+            built_this_tick
+        );
+        if seen_shafts.len() == shaft_tiles.len() && seen_belts.len() == belt_tiles.len() {
+            break;
+        }
+    }
+
+    assert_eq!(
+        seen_shafts.len(),
+        shaft_tiles.len(),
+        "all 6 shafts must be built"
+    );
+    assert_eq!(
+        seen_belts.len(),
+        belt_tiles.len(),
+        "all 4 belts must be built"
+    );
+    assert_eq!(events.len(), 10);
+    // 10 logistics tiles × >= 3 visible build ticks each => at least 30 ticks spent in PlaceGhost!
+    assert!(
+        busy_build_ticks >= 30,
+        "expected >= 30 ticks visibly building 10 tiles (>= 3 ticks/tile), got {busy_build_ticks}"
+    );
+
+    // Every tile must be built while Isako is physically adjacent (`manhattan <= 1`),
+    // strictly tile-by-tile (`gap >= 4` ticks between consecutive placements).
+    for (idx, &(tick, pos, isako)) in events.iter().enumerate() {
+        assert!(
+            isako.manhattan(pos) <= 1,
+            "tile {:?} built at tick {} while Isako was at {:?} (distance > 1)",
+            pos,
+            tick,
+            isako
+        );
+        if idx > 0 {
+            let gap = tick.saturating_sub(events[idx - 1].0);
+            assert!(
+                gap >= 4,
+                "tiles {:?} (t={}) and {:?} (t={}) built too rapidly (gap={} < 4 ticks)",
+                events[idx - 1].1,
+                events[idx - 1].0,
+                pos,
+                tick,
+                gap
+            );
+        }
+    }
+
+    // Also verify Recent Constructions log coalesced all 6 consecutive shafts and 4 consecutive belts!
+    let log: Vec<(&str, u32)> = sim
+        .recent_builds()
+        .iter()
+        .map(|e| (e.name.as_str(), e.count))
+        .collect();
+    assert_eq!(
+        log,
+        vec![("Shaft", 6), ("Belt", 4)],
+        "expected coalesced recent_builds [(Shaft, 6), (Belt, 4)], got {log:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn four_friend_simultaneous_clash_and_cold_join_converge_in_one_round() -> Result<(), String> {
     use crate::factory::depot::{RemoteSyncSnapshot, RoleClaim, SlipstreamState};
     use crate::factory::persist::LocalDepotBridge;
@@ -1147,7 +1367,7 @@ proptest! {
 
             // Verify every placed machine is strictly in-bounds and non-overlapping.
             for m in sim.world.machines.values() {
-                let sz = sim.catalog.machine(m.kind).size;
+                let sz = sim.catalog.machine(m.kind).effective_size(sim.grid_scale());
                 prop_assert!(m.pos.x + u16::from(sz.0) <= sim.world.width);
                 prop_assert!(m.pos.y + u16::from(sz.1) <= sim.world.height);
                 for dy in 0..sz.1 {

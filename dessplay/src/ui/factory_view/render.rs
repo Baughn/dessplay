@@ -42,10 +42,10 @@ impl Palette {
         if truecolor {
             Self {
                 truecolor: true,
-                floor_bg: Color::Rgb(19, 23, 31),
-                living_bg: Color::Rgb(30, 33, 39),
-                belt_bg: Color::Rgb(33, 38, 45),
-                header_bg: Color::Rgb(24, 30, 40),
+                floor_bg: crate::ui::theme::TRUECOLOR_BACKGROUND,
+                living_bg: Color::Rgb(22, 27, 34),
+                belt_bg: Color::Rgb(22, 27, 34),
+                header_bg: Color::Rgb(20, 25, 33),
                 frame_t1: Color::Rgb(110, 118, 129),
                 frame_t2: Color::Rgb(209, 134, 22),
                 frame_t3: Color::Rgb(227, 179, 65),
@@ -65,10 +65,10 @@ impl Palette {
         } else {
             Self {
                 truecolor: false,
-                floor_bg: Color::Black,
-                living_bg: Color::Black,
-                belt_bg: Color::Black,
-                header_bg: Color::Black,
+                floor_bg: Color::Reset,
+                living_bg: Color::Reset,
+                belt_bg: Color::Reset,
+                header_bg: Color::Reset,
                 frame_t1: Color::Gray,
                 frame_t2: Color::Yellow,
                 frame_t3: Color::LightYellow,
@@ -239,9 +239,21 @@ pub(crate) fn paint_workshop(
     // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks).
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
-    // 9. Compact top header + `[ Slipstream Comms ]` footer (or micro-bark bar).
+    // 9. Compact top header, bottom-right `Recent` constructions pane, and
+    // `[ Slipstream Comms ]` footer (or micro-bark bar).
     paint_header(buf, out, canvas, focus_punch, &pal);
     let comms = sim.slipstream_comms();
+    let footer_h: u16 = if !comms.is_empty() && canvas.height >= 10 {
+        let max_body = if canvas.height >= 28 { 2 } else { 1 };
+        (comms.len().min(max_body) + 1) as u16
+    } else if out.telemetry.latest_bark.is_some() && canvas.height >= 4 {
+        1
+    } else {
+        0
+    };
+    if let Some(log_rect) = out.zones.build_log {
+        paint_build_log(buf, sim, log_rect, footer_h, canvas, focus_punch, &pal);
+    }
     if !comms.is_empty() && canvas.height >= 10 {
         paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
     } else if let Some(bark) = &out.telemetry.latest_bark {
@@ -356,42 +368,9 @@ fn paint_living_space(
         }
     }
 
-    // Room label on top border (or bottom border when row 0 is the header),
-    // keeping space on the bottom border for the embedded `╤` threshold hatch.
-    let label = match out.telemetry.room_tier {
-        3 => " Sanctum ",
-        2 => " Studio ",
-        _ => " Alcove ",
-    };
-    let label_y = if l.y > 0 { l.y } else { by };
-    let mut hatch_x = out.zones.threshold.x.clamp(l.x + 1, rx.saturating_sub(1));
-    if label_y == by && l.w > label.len() as u16 + 3 {
-        let min_hatch = l.x.saturating_add(1).saturating_add(label.len() as u16);
-        if hatch_x < min_hatch {
-            hatch_x = min_hatch.min(rx.saturating_sub(1));
-        }
-    }
-    if label_y > 0 && label_y < canvas.height && l.w > label.len() as u16 + 2 {
-        let max_label_x = if label_y == by {
-            hatch_x
-        } else {
-            rx.min(canvas.width)
-        };
-        paint_str(
-            buf,
-            canvas.left().saturating_add(l.x + 1),
-            canvas.top().saturating_add(label_y),
-            canvas.left().saturating_add(max_label_x.min(canvas.width)),
-            label,
-            border_fg,
-            pal.living_bg,
-            Modifier::empty(),
-            focus_punch,
-        );
-    }
-
-    // Diegetic airlock threshold (`╤`) embedded directly in the Living Space
-    // bottom border (`by`) so it connects seamlessly to the factory floor.
+    // Diegetic airlock threshold (`╤`) embedded directly in the clean unbroken
+    // Living Space bottom border (`by`) so it connects seamlessly to the floor.
+    let hatch_x = out.zones.threshold.x.clamp(l.x + 1, rx.saturating_sub(1));
     if hatch_x < canvas.width && by > 0 && by < canvas.height {
         paint_cell(
             buf,
@@ -677,6 +656,7 @@ fn paint_ghosts(
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
+    let scale = sim.grid_scale();
     let total = sim.world.total_ghosts();
     let limit = usize::from(sim.world.chalk_revealed).min(total);
     // Draw underfloor kinetic ghosts first, then surface ghosts on top so
@@ -693,24 +673,24 @@ fn paint_ghosts(
         match ghost {
             GhostOp::BuildMachine { kind, .. } => {
                 let def = sim.catalog.machine(*kind);
-                for dy in 0..u16::from(def.size.1) {
+                let (mw, mh) = def.effective_size(scale);
+                for dy in 0..u16::from(mh) {
                     let gy = pos.y.saturating_add(dy);
                     if gy >= canvas.height {
                         continue;
                     }
-                    for dx in 0..u16::from(def.size.0) {
+                    for dx in 0..u16::from(mw) {
                         let gx = pos.x.saturating_add(dx);
                         if gx >= canvas.width {
                             continue;
                         }
                         let ch = if dy == 0 && dx == 0 {
                             '┌'
-                        } else if dy == 0 && dx + 1 == u16::from(def.size.0) {
+                        } else if dy == 0 && dx + 1 == u16::from(mw) {
                             '┐'
-                        } else if dy + 1 == u16::from(def.size.1) && dx == 0 {
+                        } else if dy + 1 == u16::from(mh) && dx == 0 {
                             '└'
-                        } else if dy + 1 == u16::from(def.size.1) && dx + 1 == u16::from(def.size.0)
-                        {
+                        } else if dy + 1 == u16::from(mh) && dx + 1 == u16::from(mw) {
                             '┘'
                         } else {
                             '░'
@@ -794,6 +774,7 @@ fn paint_machines(
     pal: &Palette,
     tick_phase: bool,
 ) {
+    let scale = sim.grid_scale();
     let living = sim.world.zones.living;
     for m in sim.world.machines.values() {
         let def = sim.catalog.machine(m.kind);
@@ -809,11 +790,15 @@ fn paint_machines(
             .networks
             .get(usize::from(m.network_id))
             .is_some_and(|n| n.overstressed);
+        let art = def.effective_art(scale);
         let art_rows = if running && tick_phase {
-            &def.art.active
+            &art.active
         } else {
-            &def.art.idle
+            &art.idle
         };
+        let (mw, _) = def.effective_size(scale);
+        let badge_x = usize::from(mw / 2);
+        let kinetic_port = def.effective_kinetic_port(scale);
         let fg = match item_def.tier {
             3.. => pal.frame_t3,
             2 => pal.frame_t2,
@@ -837,14 +822,13 @@ fn paint_machines(
                 };
                 let mut cell_fg = fg;
                 let mut mods = Modifier::empty();
-                let is_kinetic_port = def
-                    .kinetic_port
+                let is_kinetic_port = kinetic_port
                     .is_some_and(|p| usize::from(p.rel.0) == dx && usize::from(p.rel.1) == dy);
-                if (m.disabled || net_overstressed) && dy == 0 && dx == 1 {
+                if (m.disabled || net_overstressed) && dy == 0 && dx == badge_x {
                     ch = '!';
                     cell_fg = pal.fault;
                     mods = Modifier::BOLD;
-                } else if running && dy == 0 && dx == 1 {
+                } else if running && dy == 0 && dx == badge_x {
                     cell_fg = pal.item_color(&item_def.color);
                     mods = Modifier::BOLD;
                 } else if is_kinetic_port {
@@ -853,6 +837,13 @@ fn paint_machines(
                     } else {
                         pal.shaft_idle
                     };
+                } else if ch.is_ascii_uppercase() {
+                    cell_fg = if running {
+                        pal.item_color(&item_def.color)
+                    } else {
+                        pal.text
+                    };
+                    mods = Modifier::BOLD;
                 }
                 paint_cell(
                     buf,
@@ -1226,6 +1217,131 @@ fn paint_slipstream_comms(
             pal.text,
             pal.header_bg,
             Modifier::empty(),
+            focus_punch,
+        );
+    }
+}
+
+fn paint_build_log(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    mut zone: crate::factory::world::Rect,
+    footer_h: u16,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    if zone.w < 12 || zone.h < 3 {
+        return;
+    }
+    let avail_bottom = canvas.height.saturating_sub(footer_h);
+    if zone.bottom() > avail_bottom {
+        let overlap = zone.bottom().saturating_sub(avail_bottom);
+        zone.y = zone.y.saturating_sub(overlap).max(1);
+    }
+    if zone.y == 0 || zone.bottom() > avail_bottom || zone.right() > canvas.width {
+        return;
+    }
+
+    let rx = zone.right().saturating_sub(1);
+    let by = zone.bottom().saturating_sub(1);
+    for y in zone.y..zone.bottom() {
+        for x in zone.x..zone.right() {
+            let (ch, fg) = if x == zone.x && y == zone.y {
+                ('┌', pal.frame_t1)
+            } else if x == rx && y == zone.y {
+                ('┐', pal.frame_t1)
+            } else if x == zone.x && y == by {
+                ('└', pal.frame_t1)
+            } else if x == rx && y == by {
+                ('┘', pal.frame_t1)
+            } else if y == zone.y || y == by {
+                ('─', pal.frame_t1)
+            } else if x == zone.x || x == rx {
+                ('│', pal.frame_t1)
+            } else {
+                (' ', pal.dim)
+            };
+            paint_cell(
+                buf,
+                canvas.left().saturating_add(x),
+                canvas.top().saturating_add(y),
+                ch,
+                fg,
+                pal.header_bg,
+                Modifier::empty(),
+                focus_punch,
+            );
+        }
+    }
+
+    // Header title embedded in top border: `┌─ Recent ───┐`
+    paint_str(
+        buf,
+        canvas.left().saturating_add(zone.x + 2),
+        canvas.top().saturating_add(zone.y),
+        canvas.left().saturating_add(rx),
+        " Recent ",
+        pal.chalk,
+        pal.header_bg,
+        Modifier::BOLD,
+        focus_punch,
+    );
+
+    let inner_x = canvas.left().saturating_add(zone.x + 1);
+    let inner_max_x = canvas.left().saturating_add(rx);
+    let inner_w = usize::from(zone.w.saturating_sub(2));
+    let inner_rows = usize::from(zone.h.saturating_sub(2));
+    if inner_w < 4 || inner_rows == 0 {
+        return;
+    }
+
+    let builds = sim.recent_builds();
+    if builds.is_empty() {
+        let placeholder = " (awaiting build)";
+        let display: String = placeholder.chars().take(inner_w).collect();
+        paint_str(
+            buf,
+            inner_x,
+            canvas.top().saturating_add(zone.y + 1),
+            inner_max_x,
+            &display,
+            pal.dim,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+        return;
+    }
+
+    // Show newest constructions first at eye level inside the box.
+    for (row_idx, entry) in builds.iter().rev().take(inner_rows).enumerate() {
+        let raw = if entry.count > 1 {
+            format!("+ {} ×{}", entry.name, entry.count)
+        } else {
+            format!("+ {}", entry.name)
+        };
+        let display = if raw.chars().count() > inner_w && inner_w >= 2 {
+            let mut clipped: String = raw.chars().take(inner_w - 1).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            raw
+        };
+        let fg = if row_idx == 0 { pal.text } else { pal.dim };
+        paint_str(
+            buf,
+            inner_x,
+            canvas.top().saturating_add(zone.y + 1 + row_idx as u16),
+            inner_max_x,
+            &display,
+            fg,
+            pal.header_bg,
+            if row_idx == 0 {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            },
             focus_punch,
         );
     }

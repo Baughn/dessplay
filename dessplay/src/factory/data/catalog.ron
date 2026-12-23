@@ -157,7 +157,8 @@
         (slug: "mojo_cushion", name: "Mojo Cushion", glyph: '▆', color: "kira", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("mojo_cushion")), provision: None, tradeable: false),
     ],
 
-    // Every machine has exact single-width Unicode art matching `size`.
+    // Every machine has exact single-width Unicode art matching `size` (Compact)
+    // AND `spacious.size` (Spacious 5x3 / 4x3 with crisp interior labels).
     machines: [
         (
             slug: "alcove_workbench",
@@ -170,6 +171,15 @@
             ports: [],
             kinetic_port: None,
             art: (idle: ["┌──┐", "└╦▄┘"], active: ["┌..┐", "└╦▄┘"]),
+            spacious: (
+                size: (5, 3),
+                ports: [],
+                kinetic_port: None,
+                art: (
+                    idle:   ["┌───┐", "│BNC│", "└╦─▄┘"],
+                    active: ["┌...┐", "│BNC│", "└╦─▄┘"],
+                ),
+            ),
         ),
         (
             slug: "burner_smelter",
@@ -185,6 +195,18 @@
             ],
             kinetic_port: None,
             art: (idle: ["┌.┐", "└▄┘"], active: ["┌▴┐", "▸▄▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: None,
+                art: (
+                    idle:   ["┌─.─┐", "│SML│", "└─▄─┘"],
+                    active: ["┌─▴─┐", "▸SML▸", "└─▄─┘"],
+                ),
+            ),
         ),
         (
             slug: "storage_crate",
@@ -200,6 +222,18 @@
             ],
             kinetic_port: None,
             art: (idle: ["┌┐", "└▆"], active: ["┌┐", "└█"]),
+            spacious: (
+                size: (4, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: Bidir),
+                    (rel: (3, 1), dir: East, io: Bidir),
+                ],
+                kinetic_port: None,
+                art: (
+                    idle:   ["┌──┐", "│BX│", "└▆▆┘"],
+                    active: ["┌──┐", "│BX│", "└██┘"],
+                ),
+            ),
         ),
         (
             slug: "windmill",
@@ -212,6 +246,15 @@
             ports: [],
             kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["╭+╮", "╰┼╯"], active: ["╭x╮", "╰┼╯"]),
+            spacious: (
+                size: (5, 3),
+                ports: [],
+                kinetic_port: Some((rel: (2, 2), dir: South, io: Out)),
+                art: (
+                    idle:   ["╭─+─╮", "│WND│", "╰─┼─╯"],
+                    active: ["╭─x─╮", "│WND│", "╰─┼─╯"],
+                ),
+            ),
         ),
         (
             slug: "mechanical_press",
@@ -227,6 +270,18 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┌╦┐", "└=┘"], active: ["┌╩┐", "▸=▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["┌─╦─┐", "│PRS│", "└─=─┘"],
+                    active: ["┌─╩─┐", "▸PRS▸", "└─=─┘"],
+                ),
+            ),
         ),
         (
             slug: "deployer_assembler",
@@ -243,6 +298,19 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏╦┓", "┗+┛"], active: ["┏╩┓", "▸+▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 0), dir: West, io: In),
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["┏─╦─┓", "│ASM│", "┗─+─┛"],
+                    active: ["┏─╩─┓", "▸ASM▸", "┗─+─┛"],
+                ),
+            ),
         ),
         (
             slug: "millstone_crusher",
@@ -258,6 +326,18 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┌+┐", "└⠿┘"], active: ["┌x┐", "▸⠿▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["┌─+─┐", "│CRS│", "└─⠿─┘"],
+                    active: ["┌─x─┐", "▸CRS▸", "└─⠿─┘"],
+                ),
+            ),
         ),
         (
             slug: "bulk_washer",
@@ -273,6 +353,18 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔░╗", "╚~╝"], active: ["╔▒╗", "▸~▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["╔─░─╗", "│WSH│", "╚─~─╝"],
+                    active: ["╔─▒─╗", "▸WSH▸", "╚─~─╝"],
+                ),
+            ),
         ),
         (
             slug: "gantry_rig",
@@ -287,6 +379,17 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔╤╗", "╚│╝"], active: ["╔╤╗", "╚▾▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["╔═╤═╗", "│GNT│", "╚═│═╝"],
+                    active: ["╔═╤═╗", "«GNT▸", "╚═▾═╝"],
+                ),
+            ),
         ),
         (
             slug: "coal_flywheel",
@@ -301,6 +404,17 @@
             ],
             kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["╔+╗", "╚▴╝"], active: ["╔x╗", "╚▴╝"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                ],
+                kinetic_port: Some((rel: (2, 2), dir: South, io: Out)),
+                art: (
+                    idle:   ["╔─+─╗", "│FLY│", "╚─▴─╝"],
+                    active: ["╔─x─╗", "▸FLY│", "╚─▴─╝"],
+                ),
+            ),
         ),
         (
             slug: "slipstream_depot",
@@ -316,6 +430,18 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏▴┓", "┗▾┛"], active: ["┏▴┓", "▸◊▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["┏─▴─┓", "│DEP│", "┗─▾─┛"],
+                    active: ["┏─▴─┓", "▸DEP▸", "┗─◊─┛"],
+                ),
+            ),
         ),
         (
             slug: "heated_mixer",
@@ -332,6 +458,19 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔+╗", "╚▄╝"], active: ["╔x╗", "▸▄▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 0), dir: West, io: In),
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["╔─+─╗", "│MIX│", "╚─▄─╝"],
+                    active: ["╔─x─╗", "▸MIX▸", "╚─▄─╝"],
+                ),
+            ),
         ),
         (
             slug: "steam_boiler",
@@ -346,6 +485,17 @@
             ],
             kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["┏░┓", "┗▴┛"], active: ["┏▓┓", "┗▴┛"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                ],
+                kinetic_port: Some((rel: (2, 2), dir: South, io: Out)),
+                art: (
+                    idle:   ["┏─░─┓", "│BLR│", "┗─▴─┛"],
+                    active: ["┏─▓─┓", "▸BLR│", "┗─▴─┛"],
+                ),
+            ),
         ),
         (
             slug: "brass_gantry_rig",
@@ -360,6 +510,17 @@
             ],
             kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏╤┓", "┗║┛"], active: ["┏╤┓", "┗▾▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["╔═╤═╗", "│BRG│", "╚═║═╝"],
+                    active: ["╔═╤═╗", "«BRG▸", "╚═▾═╝"],
+                ),
+            ),
         ),
     ],
 

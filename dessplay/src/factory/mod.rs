@@ -17,12 +17,13 @@ pub mod world;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 use crate::factory::brain::{Brain, DirectorMode, WorkerKind};
+pub use crate::factory::catalog::GridScale;
 use crate::factory::catalog::{
     Catalog, CatalogError, ItemId, LivingSlot, MachineBehavior, MojoTier, PropId,
 };
@@ -35,6 +36,7 @@ use crate::factory::persist::{
     FACTORY_SAVE_VERSION, FactorySaveEnvelope, LocalDepotBridge, PersistError,
 };
 use crate::factory::trace::{RawTraceChunk, TraceRecorder};
+pub use crate::factory::world::BuildLogEntry;
 use crate::factory::world::{FxEvent, GhostOp, KineticNetworkInfo, Pos, Rect, World, ZoneRects};
 
 /// Fixed simulation tick duration in milliseconds (`4 Hz = 250 ms`).
@@ -429,6 +431,17 @@ impl FactorySim {
         })
     }
 
+    /// Active responsive machine footprint scale (`Spacious` `5×3` vs `Compact` `3×2`).
+    pub fn grid_scale(&self) -> GridScale {
+        self.world.scale
+    }
+
+    /// Read-only access to the recent workshop constructions log (chronological,
+    /// newest at back, capped at 8 entries, consecutive shafts/belts coalesced).
+    pub fn recent_builds(&self) -> &VecDeque<BuildLogEntry> {
+        &self.world.recent_builds
+    }
+
     /// Read-only access to active surface world ghosts (for `ui/factory_view/` chalk overlay).
     pub fn ghosts(&self) -> &BTreeMap<Pos, GhostOp> {
         &self.world.ghosts
@@ -510,6 +523,8 @@ impl FactorySim {
                         Some(
                             crate::factory::brain::Task::MineChat { .. }
                                 | crate::factory::brain::Task::HandCraft { .. }
+                                | crate::factory::brain::Task::PlaceGhost { .. }
+                                | crate::factory::brain::Task::RemoveEntity { .. }
                         )
                     ),
             })

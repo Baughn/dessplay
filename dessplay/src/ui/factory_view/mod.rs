@@ -189,6 +189,8 @@ pub fn render_sim_frame(
                     Some(
                         crate::factory::brain::Task::MineChat { .. }
                             | crate::factory::brain::Task::HandCraft { .. }
+                            | crate::factory::brain::Task::PlaceGhost { .. }
+                            | crate::factory::brain::Task::RemoveEntity { .. }
                     )
                 ),
         })
@@ -879,6 +881,161 @@ mod tests {
             chunk.first_wall_ms <= now_unix_ms + 60_000,
             "first_wall_ms ({}) should be anchored near current wall clock ({now_unix_ms}), not offset by prior process uptime",
             chunk.first_wall_ms
+        );
+    }
+
+    #[test]
+    fn background_matches_theme_and_living_border_has_no_alcove_label() {
+        use tuirealm::ratatui::style::Color;
+        let (mut buf_limited, chat, canvas, _) = sample_buffer();
+        let mut overlay = FactoryOverlay::new(31).unwrap();
+        let view_limited = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: false,
+        };
+        overlay.paint(&mut buf_limited, &view_limited, 0);
+        for y in canvas.top()..canvas.bottom() {
+            for x in canvas.left()..canvas.right() {
+                let cell = buf_limited.cell((x, y)).unwrap();
+                assert_ne!(
+                    cell.bg,
+                    Color::Black,
+                    "Limited mode must preserve terminal theme (Color::Reset), not paint pure Color::Black at ({x},{y})"
+                );
+            }
+        }
+
+        let (mut buf_rgb, _, _, _) = sample_buffer();
+        let view_rgb = FactoryView {
+            truecolor: true,
+            ..view_limited
+        };
+        overlay.paint(&mut buf_rgb, &view_rgb, SIM_TICK_MS);
+        // Empty floor cell outside Living Space must match theme::TRUECOLOR_BACKGROUND.
+        let floor_cell = buf_rgb
+            .cell((canvas.left() + 1, canvas.bottom().saturating_sub(2)))
+            .unwrap();
+        assert_eq!(floor_cell.bg, crate::ui::theme::TRUECOLOR_BACKGROUND);
+
+        let rendered: String = (canvas.top()..canvas.bottom())
+            .map(|y| {
+                (canvas.left()..canvas.right())
+                    .map(|x| buf_rgb.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !rendered.contains("Alcove")
+                && !rendered.contains("Studio")
+                && !rendered.contains("Sanctum"),
+            "Living Space border must not show Alcove/Studio/Sanctum text:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('╤'),
+            "Living Space bottom border must retain the embedded ╤ hatch:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn spacious_machines_and_recent_builds_pane_render_and_respect_focus_punch() {
+        let total = Rect::new(0, 0, 120, 34);
+        let mut buf = Buffer::empty(total);
+        let chat = Rect::new(0, 0, 42, 34);
+        let canvas = Rect::new(42, 0, 78, 34);
+        let punch = Rect::new(42, 24, 78, 10);
+        for (i, line) in [
+            "kim: iron copper coal stone!",
+            "nero: 1080p WHAT?! smelter!",
+            "baughn: windmill belts cogs!",
+        ]
+        .iter()
+        .enumerate()
+        {
+            buf.set_string(chat.x + 1, chat.y + 1 + i as u16, line, Style::default());
+        }
+        for y in punch.top()..punch.bottom() {
+            buf.set_string(
+                punch.x,
+                y,
+                format!("PUNCHED_BOTTOM_ROW_{y:02}_PROTECTED"),
+                Style::default(),
+            );
+        }
+        let before_punch: Vec<_> = (punch.top()..punch.bottom())
+            .flat_map(|y| (punch.left()..punch.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf.cell((x, y)).unwrap().clone())
+            .collect();
+
+        let mut overlay = FactoryOverlay::new(0x0001_5A40).unwrap();
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        for step in 0..800u64 {
+            overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
+        }
+        assert_eq!(
+            overlay.sim().grid_scale(),
+            crate::factory::GridScale::Spacious
+        );
+        let rendered: String = (canvas.top()..canvas.bottom())
+            .map(|y| {
+                (canvas.left()..canvas.right())
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("SML"),
+            "spacious workshop should render labeled 5x3 smelter (SML):\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Recent"),
+            "spacious workshop should render bottom-right Recent constructions pane:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("+ "),
+            "Recent pane should show completed constructions after 800 ticks:\n{rendered}"
+        );
+
+        // Now paint with focus_punch covering the bottom pane (where Recent lives).
+        let mut buf2 = Buffer::empty(total);
+        for y in punch.top()..punch.bottom() {
+            buf2.set_string(
+                punch.x,
+                y,
+                format!("PUNCHED_BOTTOM_ROW_{y:02}_PROTECTED"),
+                Style::default(),
+            );
+        }
+        let punched_view = FactoryView {
+            focus_punch: Some(punch),
+            ..view
+        };
+        overlay.paint(&mut buf2, &punched_view, 801 * SIM_TICK_MS);
+        let after_punch: Vec<_> = (punch.top()..punch.bottom())
+            .flat_map(|y| (punch.left()..punch.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf2.cell((x, y)).unwrap().clone())
+            .collect();
+        assert_eq!(
+            before_punch, after_punch,
+            "Recent constructions pane must respect focus_punch"
         );
     }
 }

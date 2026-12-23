@@ -66,10 +66,21 @@ pub enum Task {
         /// Recipe to craft.
         recipe: RecipeId,
     },
-    /// Consume `1× item` from inventory to materialize a ghost at `pos`.
-    PlaceGhost(Pos),
-    /// Dismantle entity at `pos` (`1:1` refund into inventory).
-    RemoveEntity(Pos),
+    /// Consume `1× item` from inventory to materialize a single ghost at `pos`
+    /// after spending `ticks_left` visible build ticks adjacent to `pos`.
+    PlaceGhost {
+        /// Target ghost coordinate.
+        pos: Pos,
+        /// Remaining build duration in 4 Hz ticks (`3` for shafts/belts, `5` for machines).
+        ticks_left: u8,
+    },
+    /// Dismantle entity at `pos` (`1:1` refund into inventory) after `ticks_left` ticks.
+    RemoveEntity {
+        /// Target entity coordinate.
+        pos: Pos,
+        /// Remaining teardown duration in 4 Hz ticks.
+        ticks_left: u8,
+    },
     /// Deposit or withdraw items at a machine, crate, depot, or escrow site.
     Transfer {
         /// Target machine UID (`None` = macro `ProjectEscrow` site).
@@ -266,7 +277,7 @@ impl Brain {
         if usize::from(world.chalk_revealed) < total_ghosts {
             world.chalk_revealed = world
                 .chalk_revealed
-                .saturating_add(6)
+                .saturating_add(2)
                 .min(total_ghosts as u16);
         }
 
@@ -516,6 +527,7 @@ impl Brain {
                     }
                     *world.ledger.recipe_out.entry(tool_item).or_insert(0) += 1;
                 }
+                world.record_build(catalog.item(tool_item).name.clone(), false);
             }
             MilestoneKind::MachineUnlock(mid) => {
                 world.unlocked_machines.insert(mid);
@@ -536,11 +548,13 @@ impl Brain {
                         move_accum: 0,
                     });
                 }
+                world.record_build(format!("Mojo {tier:?}"), false);
             }
             MilestoneKind::RoomCarveOut(rt) => {
                 world.room_tier = world.room_tier.max(rt);
                 world.zones = compute_zones(catalog, world.width, world.height, world.room_tier);
                 world.relocate_workbench_into_living(catalog);
+                world.record_build(format!("Room Tier {rt}"), false);
             }
             MilestoneKind::PropGrant(prop_id) => {
                 let prop = catalog.prop(prop_id);
@@ -550,8 +564,11 @@ impl Brain {
                     isako.add_item(catalog.prop(old_prop).item, 1);
                 }
                 *world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
+                world.record_build(catalog.item(prop.item).name.clone(), false);
             }
-            MilestoneKind::RelayStage(_) => {}
+            MilestoneKind::RelayStage(stage) => {
+                world.record_build(format!("Relay Stage {stage}"), false);
+            }
         }
         self.active_goal_label = format!("Completed {}", ms.name);
     }
@@ -909,6 +926,7 @@ impl Brain {
                 if let Some(old) = world.living_props.insert(slot, prop_id) {
                     self.workers[0].add_item(catalog.prop(old).item, 1);
                 }
+                world.record_build(catalog.item(prop_item).name.clone(), false);
                 let w = &mut self.workers[0];
                 w.stack.push(Task::Rest {
                     pos: target,
@@ -929,21 +947,27 @@ impl Brain {
         }
 
         // 2. Execute highest-priority unreserved ghost across both surface & kinetic planes
-        //    (Deconstruct=0 -> Generator=1 -> Shaft=2 -> Machine=3 -> Belt/Tunnel/Splitter=4).
+        //    (Deconstruct=0 -> Generator=1 -> Shaft=2 -> Machine=3 -> Belt/Tunnel/Splitter=4),
+        //    walking smoothly tile-by-tile via nearest-neighbor tie-breaking.
+        let isako_pos = self.workers[0].pos;
         let next_ghost: Option<(Pos, GhostOp)> = world
             .ghosts
             .iter()
             .chain(world.kinetic_ghosts.iter())
             .filter(|&(pos, _)| !world.reserved.contains_key(pos))
-            .min_by_key(|&(_, g)| g.build_priority(catalog))
+            .min_by_key(|&(pos, g)| (g.build_priority(catalog), pos.manhattan(isako_pos), *pos))
             .map(|(&p, g)| (p, g.clone()));
 
         if let Some((gpos, ghost)) = next_ghost {
+            let build_ticks = ghost_build_ticks(&ghost);
             match ghost {
                 GhostOp::DeconstructSurface => {
                     world.reserved.insert(gpos, 0);
                     let w = &mut self.workers[0];
-                    w.stack.push(Task::RemoveEntity(gpos));
+                    w.stack.push(Task::RemoveEntity {
+                        pos: gpos,
+                        ticks_left: build_ticks,
+                    });
                     w.stack.push(Task::MoveTo(gpos));
                     return;
                 }
@@ -952,7 +976,10 @@ impl Brain {
                         if self.workers[0].count(req_item) >= 1 {
                             world.reserved.insert(gpos, 0);
                             let w = &mut self.workers[0];
-                            w.stack.push(Task::PlaceGhost(gpos));
+                            w.stack.push(Task::PlaceGhost {
+                                pos: gpos,
+                                ticks_left: build_ticks,
+                            });
                             w.stack.push(Task::MoveTo(gpos));
                             return;
                         }
@@ -1214,7 +1241,7 @@ impl Brain {
                     .machines
                     .get(&uid)
                     .map(|m| {
-                        m.world_ports(catalog, world.width, world.height)
+                        m.world_ports(catalog, world.scale, world.width, world.height)
                             .iter()
                             .any(|&(cell, _, dir, io)| {
                                 io == PortIo::In && !world.port_is_belted(cell, dir, io)
@@ -1350,13 +1377,13 @@ impl Brain {
             return;
         }
 
-        // Builder tier: build unreserved belt/shaft ghosts from Mall crate stock!
+        // Builder tier: build unreserved belt/shaft ghosts tile-by-tile from Mall crate stock!
         if tier == MojoTier::Builder
-            && let Some((gpos, req_item)) = world
+            && let Some((gpos, req_item, build_ticks)) = world
                 .kinetic_ghosts
                 .iter()
                 .chain(world.ghosts.iter())
-                .find_map(|(&p, g)| {
+                .filter_map(|(&p, g)| {
                     if world.reserved.contains_key(&p) {
                         return None;
                     }
@@ -1376,8 +1403,9 @@ impl Brain {
                             MachineBehavior::Storage { .. }
                         ) && m.inputs.get(&item).copied().unwrap_or(0) > reserve
                     });
-                    has_crate_stock.then_some((p, item))
+                    has_crate_stock.then_some((p, item, ghost_build_ticks(g)))
                 })
+                .min_by_key(|&(p, _, _)| (p.manhattan(mojo_pos), p))
             && let Some((crate_uid, crate_pos)) = world
                 .machines
                 .values()
@@ -1392,7 +1420,10 @@ impl Brain {
         {
             world.reserved.insert(gpos, self.workers[wid].id);
             let w = &mut self.workers[wid];
-            w.stack.push(Task::PlaceGhost(gpos));
+            w.stack.push(Task::PlaceGhost {
+                pos: gpos,
+                ticks_left: build_ticks,
+            });
             w.stack.push(Task::MoveTo(gpos));
             w.stack.push(Task::Transfer {
                 machine_uid: Some(crate_uid),
@@ -1636,15 +1667,53 @@ impl Brain {
                 }
             }
 
-            Task::PlaceGhost(gpos) => {
-                let wid_id = self.workers[wid].id;
-                world.reserved.remove(&gpos);
-                // Pick the highest-priority pending ghost at `gpos` across both planes.
+            Task::PlaceGhost {
+                pos: gpos,
+                ticks_left,
+            } => {
+                // Structural proximity guard: never teleport-build from afar!
+                if self.workers[wid].pos.manhattan(gpos) > 1 {
+                    self.workers[wid].stack.push(Task::MoveTo(gpos));
+                    return;
+                }
+                // Check ghost still exists & worker still holds the required item
+                // while spending visible build ticks at this single tile.
                 let use_kinetic = match (world.ghosts.get(&gpos), world.kinetic_ghosts.get(&gpos)) {
                     (Some(sg), Some(kg)) => kg.build_priority(catalog) < sg.build_priority(catalog),
                     (None, Some(_)) => true,
                     _ => false,
                 };
+                let peek_item = if use_kinetic {
+                    world
+                        .kinetic_ghosts
+                        .get(&gpos)
+                        .and_then(|g| g.required_item(catalog))
+                } else {
+                    world
+                        .ghosts
+                        .get(&gpos)
+                        .and_then(|g| g.required_item(catalog))
+                };
+                let Some(req_item) = peek_item else {
+                    world.reserved.remove(&gpos);
+                    self.workers[wid].stack.pop();
+                    return;
+                };
+                if self.workers[wid].count(req_item) < 1 {
+                    world.reserved.remove(&gpos);
+                    self.workers[wid].stack.pop();
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::PlaceGhost { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
+
+                world.reserved.remove(&gpos);
                 let ghost_opt = if use_kinetic {
                     world.kinetic_ghosts.remove(&gpos)
                 } else {
@@ -1654,19 +1723,6 @@ impl Brain {
                     self.workers[wid].stack.pop();
                     return;
                 };
-                let Some(req_item) = ghost.required_item(catalog) else {
-                    self.workers[wid].stack.pop();
-                    return;
-                };
-                if self.workers[wid].count(req_item) < 1 {
-                    if use_kinetic {
-                        world.kinetic_ghosts.insert(gpos, ghost);
-                    } else {
-                        world.ghosts.insert(gpos, ghost);
-                    }
-                    self.workers[wid].stack.pop();
-                    return;
-                }
                 let placed = match ghost.clone() {
                     GhostOp::BuildMachine {
                         kind,
@@ -1754,6 +1810,22 @@ impl Brain {
                 if placed {
                     self.workers[wid].take_item(req_item, 1);
                     world.push_fx(gpos, FxKind::CompileFlash, 2);
+                    match &ghost {
+                        GhostOp::BuildMachine { kind, .. } => {
+                            let label = catalog.item(catalog.machine(*kind).item).name.clone();
+                            world.record_build(label, false);
+                        }
+                        GhostOp::BuildShaft { .. } => world.record_build("Shaft", true),
+                        GhostOp::BuildBelt { tier, .. } => {
+                            world.record_build(
+                                if *tier >= 3 { "Express Belt" } else { "Belt" },
+                                true,
+                            );
+                        }
+                        GhostOp::BuildTunnel { .. } => world.record_build("Tunnel", true),
+                        GhostOp::BuildSplitter { .. } => world.record_build("Splitter", true),
+                        GhostOp::DeconstructSurface => {}
+                    }
                     if !self.celebrated_first_belt
                         && matches!(ghost, GhostOp::BuildBelt { .. })
                         && world.belt_count() >= 4
@@ -1762,11 +1834,22 @@ impl Brain {
                         world.emit_bark(catalog, gpos, BarkEvent::FirstBeltConnected);
                     }
                 }
-                let _ = wid_id;
                 self.workers[wid].stack.pop();
             }
 
-            Task::RemoveEntity(pos) => {
+            Task::RemoveEntity { pos, ticks_left } => {
+                if self.workers[wid].pos.manhattan(pos) > 1 {
+                    self.workers[wid].stack.push(Task::MoveTo(pos));
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::RemoveEntity { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
                 world.reserved.remove(&pos);
                 world.ghosts.remove(&pos);
                 let mut refund = Vec::new();
@@ -1906,6 +1989,20 @@ impl Brain {
                 }
             }
         }
+    }
+}
+
+/// Visible per-tile construction duration in 4 Hz ticks:
+/// `3` ticks (`0.75s`) per shaft/belt/tunnel/splitter/teardown tile,
+/// `5` ticks (`1.25s`) per machine.
+const fn ghost_build_ticks(ghost: &GhostOp) -> u8 {
+    match ghost {
+        GhostOp::BuildMachine { .. } => 5,
+        GhostOp::BuildBelt { .. }
+        | GhostOp::BuildShaft { .. }
+        | GhostOp::BuildTunnel { .. }
+        | GhostOp::BuildSplitter { .. }
+        | GhostOp::DeconstructSurface => 3,
     }
 }
 

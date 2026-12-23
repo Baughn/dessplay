@@ -2,15 +2,15 @@
 //! transport, union-find kinetic networks, `ProjectEscrow`, and strict `u64`
 //! per-tick mass conservation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::factory::catalog::{
-    BarkEvent, Catalog, Dir, ItemId, LivingSlot, MachineBehavior, MachineId, MilestoneId, MojoTier,
-    PlaceableKind, PortIo, PropId, RecipeId,
+    BarkEvent, Catalog, Dir, GridScale, ItemId, LivingSlot, MachineBehavior, MachineId,
+    MilestoneId, MojoTier, PlaceableKind, PortIo, PropId, RecipeId,
 };
 
 /// 2D grid coordinate (`u16` cell space).
@@ -272,15 +272,16 @@ impl MachineInstance {
         def.fuel_tag && catalog.item(item).fuel_ticks > 0 && self.fuel_qty < 16
     }
 
-    /// World-space coordinates of every `(port_cell, outward_neighbor, io)` on this machine.
+    /// World-space coordinates of every `(port_cell, outward_neighbor, dir, io)` on this machine.
     pub fn world_ports(
         &self,
         catalog: &Catalog,
+        scale: GridScale,
         w: u16,
         h: u16,
     ) -> Vec<(Pos, Option<Pos>, Dir, PortIo)> {
         let def = catalog.machine(self.kind);
-        def.ports
+        def.effective_ports(scale)
             .iter()
             .map(|p| {
                 let cell = Pos::new(
@@ -518,6 +519,17 @@ impl fmt::Display for ConservationError {
 
 impl std::error::Error for ConservationError {}
 
+/// One entry in the recent workshop constructions log (capped at 8 entries).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildLogEntry {
+    /// Human-readable display name (e.g. `"Burner Smelter"`, `"Shaft"`, `"Belt"`).
+    pub name: String,
+    /// Coalesced count (`1` for machines/props, `N` for consecutive shafts/belts).
+    pub count: u32,
+    /// Simulation tick of the most recent placement in this entry.
+    pub tick: u64,
+}
+
 /// Unique worker ID inside `WorkerPool` (`0` = Isako, `1..` = Mojos).
 pub type WorkerId = u8;
 
@@ -536,6 +548,8 @@ pub struct ZoneRects {
     pub east_dock: Rect,
     /// Central stratified production floor.
     pub production: Rect,
+    /// Reserved bottom-right rectangle for the Recent Constructions HUD pane (`None` when tiny).
+    pub build_log: Option<Rect>,
 }
 
 /// Complete serializable headless factory world state.
@@ -545,6 +559,8 @@ pub struct World {
     pub width: u16,
     /// Logical grid height in terminal cells.
     pub height: u16,
+    /// Active responsive machine footprint scale (`Spacious` `5×3` vs `Compact` `3×2`).
+    pub scale: GridScale,
     /// Current settled viewport size (transient shrinks clip without tearing down).
     pub viewport: (u16, u16),
     /// Consecutive ticks the viewport has stayed significantly smaller than logical bounds.
@@ -591,6 +607,8 @@ pub struct World {
     pub mojo_buff_ticks: u16,
     /// Ephemeral VFX / bark ring (bounded to 32 entries).
     pub fx_ring: Vec<FxEvent>,
+    /// Recent completed constructions (chronological, newest at back, capped at 8 entries).
+    pub recent_builds: VecDeque<BuildLogEntry>,
     /// Exact per-tick conservation-of-mass ledger.
     pub ledger: ConservationLedger,
 }
@@ -601,9 +619,11 @@ impl World {
     pub fn new(catalog: &Catalog, width: u16, height: u16) -> Self {
         let w = width.max(32);
         let h = height.max(16);
+        let scale = GridScale::for_size(w, h);
         let mut world = Self {
             width: w,
             height: h,
+            scale,
             viewport: (w, h),
             shrink_ticks: 0,
             tick: 0,
@@ -626,6 +646,7 @@ impl World {
             focus_buff_ticks: 0,
             mojo_buff_ticks: 0,
             fx_ring: Vec::new(),
+            recent_builds: VecDeque::new(),
             ledger: ConservationLedger::default(),
         };
 
@@ -688,11 +709,99 @@ impl World {
         }
     }
 
+    /// Record a completed construction in `recent_builds` (capped at 8 entries).
+    /// When `coalesce == true` (belts/shafts/tunnels/splitters), consecutive
+    /// identical entries increment `count` instead of scrolling machines out.
+    pub fn record_build(&mut self, name: impl Into<String>, coalesce: bool) {
+        let name = name.into();
+        if coalesce
+            && let Some(last) = self.recent_builds.back_mut()
+            && last.name == name
+        {
+            last.count = last.count.saturating_add(1);
+            last.tick = self.tick;
+            return;
+        }
+        if self.recent_builds.len() >= 8 {
+            self.recent_builds.pop_front();
+        }
+        self.recent_builds.push_back(BuildLogEntry {
+            name,
+            count: 1,
+            tick: self.tick,
+        });
+    }
+
+    /// Safely switch `self.scale` when the workshop still only contains the
+    /// starter `alcove_workbench` (re-stamping its footprint cleanly so
+    /// `SurfaceTile::MachinePart` cells always match `effective_size(self.scale)`).
+    pub fn try_switch_scale_if_empty(&mut self, catalog: &Catalog, new_scale: GridScale) {
+        if self.scale == new_scale {
+            return;
+        }
+        let wb_kind = catalog.starter_kit.workbench_machine;
+        let only_workbench = self.machines.values().all(|m| m.kind == wb_kind)
+            && self.ghosts.is_empty()
+            && self.kinetic_ghosts.is_empty();
+        if !only_workbench {
+            return;
+        }
+        // Clear old workbench cells using the previous scale before switching.
+        let old_sz = catalog.machine(wb_kind).effective_size(self.scale);
+        if let Some((wb_uid, old_pos)) = self
+            .machines
+            .values()
+            .find(|m| m.kind == wb_kind)
+            .map(|m| (m.uid, m.pos))
+        {
+            for dy in 0..u16::from(old_sz.1) {
+                for dx in 0..u16::from(old_sz.0) {
+                    let p = Pos::new(old_pos.x + dx, old_pos.y + dy);
+                    if let Some(c) = self.cell_mut(p)
+                        && matches!(
+                            c.surface,
+                            SurfaceTile::MachinePart { machine_uid, .. } if machine_uid == wb_uid
+                        )
+                    {
+                        c.surface = SurfaceTile::Empty;
+                    }
+                }
+            }
+            self.scale = new_scale;
+            let new_sz = catalog.machine(wb_kind).effective_size(self.scale);
+            let fw = u16::from(new_sz.0);
+            let fh = u16::from(new_sz.1);
+            let l = self.zones.living;
+            let max_x = l.right().saturating_sub(fw + 1).max(l.x);
+            let max_y = l.bottom().saturating_sub(fh + 1).max(l.y);
+            let new_pos = Pos::new((l.x + 1).min(max_x), (l.y + 1).min(max_y));
+            if new_pos.x + fw <= self.width && new_pos.y + fh <= self.height {
+                for dy in 0..new_sz.1 {
+                    for dx in 0..new_sz.0 {
+                        let p = Pos::new(new_pos.x + u16::from(dx), new_pos.y + u16::from(dy));
+                        if let Some(c) = self.cell_mut(p) {
+                            c.surface = SurfaceTile::MachinePart {
+                                machine_uid: wb_uid,
+                                rel_x: dx,
+                                rel_y: dy,
+                            };
+                        }
+                    }
+                }
+                if let Some(wb) = self.machines.get_mut(&wb_uid) {
+                    wb.pos = new_pos;
+                }
+            }
+        } else {
+            self.scale = new_scale;
+        }
+    }
+
     /// Check if `pos` is a legal footprint placement for machine `kind` (surface free).
     pub fn can_place_machine(&self, catalog: &Catalog, kind: MachineId, pos: Pos) -> bool {
-        let def = catalog.machine(kind);
-        let fw = u16::from(def.size.0);
-        let fh = u16::from(def.size.1);
+        let sz = catalog.machine(kind).effective_size(self.scale);
+        let fw = u16::from(sz.0);
+        let fh = u16::from(sz.1);
         if pos.x.saturating_add(fw) > self.width || pos.y.saturating_add(fh) > self.height {
             return false;
         }
@@ -720,13 +829,14 @@ impl World {
             return None;
         }
         let def = catalog.machine(kind);
+        let sz = def.effective_size(self.scale);
         let uid = self.next_machine_uid;
         self.next_machine_uid = self.next_machine_uid.saturating_add(1);
         let is_kinetic =
             def.power_draw_su > 0 || matches!(def.behavior, MachineBehavior::Generator { .. });
 
-        for dy in 0..def.size.1 {
-            for dx in 0..def.size.0 {
+        for dy in 0..sz.1 {
+            for dx in 0..sz.0 {
                 let p = Pos::new(pos.x + u16::from(dx), pos.y + u16::from(dy));
                 if let Some(c) = self.cell_mut(p) {
                     c.surface = SurfaceTile::MachinePart {
@@ -777,8 +887,9 @@ impl World {
         }
         let m = self.machines.remove(&uid)?;
         let def = catalog.machine(m.kind);
-        for dy in 0..def.size.1 {
-            for dx in 0..def.size.0 {
+        let sz = def.effective_size(self.scale);
+        for dy in 0..sz.1 {
+            for dx in 0..sz.0 {
                 let p = Pos::new(m.pos.x + u16::from(dx), m.pos.y + u16::from(dy));
                 if let Some(c) = self.cell_mut(p) {
                     c.surface = SurfaceTile::Empty;
@@ -1132,7 +1243,7 @@ impl World {
             let Some(ports) = self
                 .machines
                 .get(&uid)
-                .map(|m| m.world_ports(catalog, w, h))
+                .map(|m| m.world_ports(catalog, self.scale, w, h))
             else {
                 continue;
             };
@@ -1476,7 +1587,7 @@ impl World {
         else {
             return;
         };
-        let sz = catalog.machine(wb_kind).size;
+        let sz = catalog.machine(wb_kind).effective_size(self.scale);
         let fw = u16::from(sz.0);
         let fh = u16::from(sz.1);
         let l = self.zones.living;
@@ -1628,30 +1739,50 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         Some(r) => r.compact_size,
         None => (14, 5),
     };
+    // Row 0 is reserved for the workshop HUD header bar so Living Space borders,
+    // 5×3 Spacious generators, and west-edge miners never get clipped at the top.
+    const HEADER_Y: u16 = 1;
     let lw = lw.min(w / 2).max(8);
-    let lh = lh.min(h / 2).max(5);
-    let living = Rect::new(w.saturating_sub(lw), 0, lw, lh);
+    let lh = lh.min(h.saturating_sub(HEADER_Y) / 2).max(5);
+    let living = Rect::new(w.saturating_sub(lw), HEADER_Y, lw, lh);
     let threshold = Pos::new(
         living.x.saturating_add(lw / 2),
         living.bottom().min(h.saturating_sub(1)),
     );
 
+    let build_log = if w >= 56 && h >= 22 {
+        Some(Rect::new(w.saturating_sub(22), h.saturating_sub(7), 22, 7))
+    } else if w >= 44 && h >= 18 {
+        Some(Rect::new(w.saturating_sub(18), h.saturating_sub(5), 18, 5))
+    } else {
+        None
+    };
+
     let west_w = 5u16.min(w / 6).max(3);
-    let west_frontier = Rect::new(0, 0, west_w, h);
+    let west_frontier = Rect::new(0, HEADER_Y, west_w, h.saturating_sub(HEADER_Y));
     let power_h = 3u16;
-    // Place Power Spine along the top band to the left of LivingZone so shafts
-    // feeding the top production lanes stay short (2-5 tiles) at ANY terminal height!
-    let power_spine = Rect::new(west_w, 0, living.x.saturating_sub(west_w).max(4), power_h);
+    // Place Power Spine along the top band below the header to the left of LivingZone
+    // so shafts feeding the top production lanes stay short (2-5 tiles) at ANY terminal height!
+    let power_spine = Rect::new(
+        west_w,
+        HEADER_Y,
+        living.x.saturating_sub(west_w).max(4),
+        power_h,
+    );
     let east_w = 5u16.min(w / 6).max(4);
-    let east_y = living.bottom().saturating_add(1).min(h.saturating_sub(3));
+    let east_bottom = build_log.map_or(h, |b| b.y.saturating_sub(1));
+    let east_y = living
+        .bottom()
+        .saturating_add(1)
+        .min(east_bottom.saturating_sub(1));
     let east_dock = Rect::new(
         w.saturating_sub(east_w),
         east_y,
         east_w,
-        h.saturating_sub(east_y),
+        east_bottom.saturating_sub(east_y),
     );
     let prod_x = west_w.saturating_add(1);
-    let prod_y = power_h.saturating_add(1);
+    let prod_y = power_spine.bottom().saturating_add(1);
     let prod_w = east_dock.x.saturating_sub(prod_x);
     let prod_h = h.saturating_sub(prod_y);
     let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
@@ -1663,6 +1794,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         power_spine,
         east_dock,
         production,
+        build_log,
     }
 }
 

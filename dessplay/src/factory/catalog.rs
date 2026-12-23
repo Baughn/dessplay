@@ -270,6 +270,27 @@ pub enum MilestoneKind {
     RelayStage(u8),
 }
 
+/// Responsive machine footprint scale chosen from logical canvas dimensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GridScale {
+    /// Tight `3×2` footprints for small terminals (`w < 56 || h < 24`).
+    Compact,
+    /// Readable `5×3` / `4×3` labeled footprints for normal/large terminals (`w >= 56 && h >= 24`).
+    #[default]
+    Spacious,
+}
+
+impl GridScale {
+    /// Select [`Self::Spacious`] when logical canvas `w >= 56 && h >= 24`, else [`Self::Compact`].
+    pub const fn for_size(w: u16, h: u16) -> Self {
+        if w >= 56 && h >= 24 {
+            Self::Spacious
+        } else {
+            Self::Compact
+        }
+    }
+}
+
 /// Validated two-frame terminal glyph template for a machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineArt {
@@ -277,6 +298,19 @@ pub struct MachineArt {
     pub idle: Vec<String>,
     /// Active/running frame rows.
     pub active: Vec<String>,
+}
+
+/// Alternate size/ports/art variant for a [`MachineDef`] (used for `GridScale::Spacious`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineVariant {
+    /// Footprint `(width, height)` in terminal cells.
+    pub size: (u8, u8),
+    /// Typed item I/O ports.
+    pub ports: Vec<PortDef>,
+    /// Optional kinetic drive port (`Out` on Generators, `In` on SU-drawing machines).
+    pub kinetic_port: Option<PortDef>,
+    /// Exact-width two-frame terminal art.
+    pub art: MachineArt,
 }
 
 /// Interned raw chat-ore classification rule.
@@ -334,7 +368,7 @@ pub struct MachineDef {
     pub slug: String,
     /// Backing craftable item (`1:1` conserved on place/remove).
     pub item: ItemId,
-    /// Footprint `(width, height)` in terminal cells.
+    /// Compact footprint `(width, height)` in terminal cells.
     pub size: (u8, u8),
     /// Generic engine behavior.
     pub behavior: MachineBehavior,
@@ -344,12 +378,48 @@ pub struct MachineDef {
     pub fuel_tag: bool,
     /// Optional predecessor machine for zero-churn in-place upgrades.
     pub upgrade_from: Option<MachineId>,
-    /// Typed item I/O ports.
+    /// Compact typed item I/O ports.
     pub ports: Vec<PortDef>,
-    /// Optional kinetic drive port (`Out` on Generators, `In` on SU-drawing machines).
+    /// Compact optional kinetic drive port (`Out` on Generators, `In` on SU-drawing machines).
     pub kinetic_port: Option<PortDef>,
-    /// Exact-width two-frame terminal art.
+    /// Compact exact-width two-frame terminal art.
     pub art: MachineArt,
+    /// Spacious (`5×3` / `4×3`) footprint, ports, and labeled art variant.
+    pub spacious: MachineVariant,
+}
+
+impl MachineDef {
+    /// Effective `(width, height)` footprint at `scale`.
+    pub const fn effective_size(&self, scale: GridScale) -> (u8, u8) {
+        match scale {
+            GridScale::Compact => self.size,
+            GridScale::Spacious => self.spacious.size,
+        }
+    }
+
+    /// Effective typed item I/O ports at `scale`.
+    pub fn effective_ports(&self, scale: GridScale) -> &[PortDef] {
+        match scale {
+            GridScale::Compact => &self.ports,
+            GridScale::Spacious => &self.spacious.ports,
+        }
+    }
+
+    /// Effective kinetic drive port at `scale`.
+    pub const fn effective_kinetic_port(&self, scale: GridScale) -> Option<PortDef> {
+        match scale {
+            GridScale::Compact => self.kinetic_port,
+            GridScale::Spacious => self.spacious.kinetic_port,
+        }
+    }
+
+    /// Effective two-frame terminal art at `scale`.
+    pub const fn effective_art(&self, scale: GridScale) -> &MachineArt {
+        match scale {
+            GridScale::Compact => &self.art,
+            GridScale::Spacious => &self.spacious.art,
+        }
+    }
 }
 
 /// Interned hand-held mining tool definition.
@@ -705,45 +775,57 @@ impl Catalog {
             });
         }
 
-        // Validate and intern machines (exact art dimensions & glyph safety).
+        // Validate and intern machines (exact art dimensions, edge ports & glyph safety
+        // across BOTH Compact and Spacious variants).
         let mut machines = Vec::with_capacity(raw.machines.len());
         for (idx, m) in raw.machines.into_iter().enumerate() {
-            if m.size.0 == 0 || m.size.1 == 0 {
-                return Err(CatalogError(format!(
-                    "machine '{}' has zero dimension",
-                    m.slug
-                )));
-            }
-            validate_art_box(&m.slug, "idle", &m.art.idle, m.size)?;
-            validate_art_box(&m.slug, "active", &m.art.active, m.size)?;
-            for p in &m.ports {
-                validate_port_on_edge(&m.slug, p, m.size)?;
-            }
-            if let Some(kp) = &m.kinetic_port {
-                validate_port_on_edge(&m.slug, kp, m.size)?;
-            }
             let is_gen = matches!(m.behavior, RawMachineBehavior::Generator { .. });
-            if is_gen
-                && !matches!(
-                    m.kinetic_port,
-                    Some(PortDef {
-                        io: PortIo::Out,
-                        ..
-                    })
-                )
-            {
-                return Err(CatalogError(format!(
-                    "generator '{}' must declare an Out kinetic_port",
-                    m.slug
-                )));
-            }
-            if m.power_draw_su > 0
-                && !matches!(m.kinetic_port, Some(PortDef { io: PortIo::In, .. }))
-            {
-                return Err(CatalogError(format!(
-                    "kinetic consumer '{}' must declare an In kinetic_port",
-                    m.slug
-                )));
+            for (vlabel, vsize, vports, vkp, vart) in [
+                ("compact", m.size, &m.ports, &m.kinetic_port, &m.art),
+                (
+                    "spacious",
+                    m.spacious.size,
+                    &m.spacious.ports,
+                    &m.spacious.kinetic_port,
+                    &m.spacious.art,
+                ),
+            ] {
+                if vsize.0 == 0 || vsize.1 == 0 {
+                    return Err(CatalogError(format!(
+                        "machine '{}' ({vlabel}) has zero dimension",
+                        m.slug
+                    )));
+                }
+                let idle_tag = format!("{vlabel}.idle");
+                let active_tag = format!("{vlabel}.active");
+                validate_art_box(&m.slug, &idle_tag, &vart.idle, vsize)?;
+                validate_art_box(&m.slug, &active_tag, &vart.active, vsize)?;
+                for p in vports {
+                    validate_port_on_edge(&m.slug, p, vsize)?;
+                }
+                if let Some(kp) = vkp {
+                    validate_port_on_edge(&m.slug, kp, vsize)?;
+                }
+                if is_gen
+                    && !matches!(
+                        vkp,
+                        Some(PortDef {
+                            io: PortIo::Out,
+                            ..
+                        })
+                    )
+                {
+                    return Err(CatalogError(format!(
+                        "generator '{}' ({vlabel}) must declare an Out kinetic_port",
+                        m.slug
+                    )));
+                }
+                if m.power_draw_su > 0 && !matches!(vkp, Some(PortDef { io: PortIo::In, .. })) {
+                    return Err(CatalogError(format!(
+                        "kinetic consumer '{}' ({vlabel}) must declare an In kinetic_port",
+                        m.slug
+                    )));
+                }
             }
             let behavior = match m.behavior {
                 RawMachineBehavior::Processor {
@@ -797,6 +879,15 @@ impl Catalog {
                 art: MachineArt {
                     idle: m.art.idle,
                     active: m.art.active,
+                },
+                spacious: MachineVariant {
+                    size: m.spacious.size,
+                    ports: m.spacious.ports,
+                    kinetic_port: m.spacious.kinetic_port,
+                    art: MachineArt {
+                        idle: m.spacious.art.idle,
+                        active: m.spacious.art.active,
+                    },
                 },
             });
         }
@@ -1474,6 +1565,14 @@ struct RawMachineArt {
 }
 
 #[derive(Deserialize)]
+struct RawMachineVariant {
+    size: (u8, u8),
+    ports: Vec<PortDef>,
+    kinetic_port: Option<PortDef>,
+    art: RawMachineArt,
+}
+
+#[derive(Deserialize)]
 struct RawMachineDef {
     slug: String,
     item: String,
@@ -1485,6 +1584,7 @@ struct RawMachineDef {
     ports: Vec<PortDef>,
     kinetic_port: Option<PortDef>,
     art: RawMachineArt,
+    spacious: RawMachineVariant,
 }
 
 #[derive(Deserialize)]

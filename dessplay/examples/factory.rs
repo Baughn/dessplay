@@ -1,8 +1,12 @@
 //! Standalone visual stage for Houseguest v2 ("Isako's Workshop").
 //!
-//! Runs `FactoryOverlay` headlessly through Night 1 (`5m`, `20m`, `45m`, `60m`)
-//! with synthetic watch-party chat and a focused-pane punch-through snapshot,
-//! printing real rendered `ratatui::TestBackend` frames to stdout.
+//! Runs `FactoryOverlay` headlessly across both:
+//! - Realistic **Spacious** (`78×34` right-column canvas, matching a `156×38`
+//!   terminal) frames across Night 1 (`5m`, `20m`, `45m` with Users punch-through,
+//!   and `60m`) showing `5×3` labeled machines (`WND`/`SML`/`PRS`/`ASM`/`BOX`),
+//!   clean unbroken Living Space border, and the bottom-right `Recent` log;
+//! - A **Compact** (`48×24` right-column canvas) frame showing the `3×2`
+//!   small-terminal fallback.
 //!
 //! Run: `cargo run -p dessplay --example factory`
 
@@ -14,10 +18,6 @@ use tuirealm::ratatui::backend::TestBackend;
 use tuirealm::ratatui::layout::Rect;
 use tuirealm::ratatui::style::Style;
 use tuirealm::ratatui::widgets::{Block, Borders, Paragraph};
-
-const TOTAL_W: u16 = 96;
-const TOTAL_H: u16 = 28;
-const CHAT_W: u16 = 34;
 
 const SYNTHETIC_CHAT: &[&str] = &[
     "kim: episode 03 is 1080p!!",
@@ -32,21 +32,42 @@ const SYNTHETIC_CHAT: &[&str] = &[
     "nero: andesite smelter gooo",
 ];
 
+#[derive(Clone, Copy)]
+struct StageSize {
+    total_w: u16,
+    total_h: u16,
+    chat_w: u16,
+}
+
 fn render_mock_ui(
     terminal: &mut Terminal<TestBackend>,
     overlay: &mut FactoryOverlay,
+    size: StageSize,
     now_ms: u64,
     chat_offset: usize,
     focus_users: bool,
 ) -> Result<String, std::convert::Infallible> {
-    let chat = Rect::new(0, 0, CHAT_W, TOTAL_H);
-    let series = Rect::new(CHAT_W, 0, TOTAL_W - CHAT_W, 10);
-    let users = Rect::new(CHAT_W, 10, TOTAL_W - CHAT_W, 8);
-    let playlist = Rect::new(CHAT_W, 18, TOTAL_W - CHAT_W, TOTAL_H - 18);
+    let StageSize {
+        total_w,
+        total_h,
+        chat_w,
+    } = size;
+    let chat = Rect::new(0, 0, chat_w, total_h);
+    let right_w = total_w.saturating_sub(chat_w);
+    let series_h = total_h / 3;
+    let users_h = (total_h / 4).max(6);
+    let series = Rect::new(chat_w, 0, right_w, series_h);
+    let users = Rect::new(chat_w, series_h, right_w, users_h);
+    let playlist = Rect::new(
+        chat_w,
+        series_h + users_h,
+        right_w,
+        total_h.saturating_sub(series_h + users_h),
+    );
     let canvas = series.union(users).union(playlist);
 
     let mut chat_text = String::new();
-    for i in 0..(TOTAL_H.saturating_sub(2) as usize) {
+    for i in 0..(total_h.saturating_sub(2) as usize) {
         let line = SYNTHETIC_CHAT[(chat_offset + i) % SYNTHETIC_CHAT.len()];
         chat_text.push_str(line);
         chat_text.push('\n');
@@ -95,8 +116,8 @@ fn render_mock_ui(
 
     let buf = terminal.backend().buffer();
     let mut out = String::new();
-    for y in 0..TOTAL_H {
-        for x in 0..TOTAL_W {
+    for y in 0..total_h {
+        for x in 0..total_w {
             if let Some(cell) = buf.cell((x, y)) {
                 out.push_str(cell.symbol());
             }
@@ -107,26 +128,38 @@ fn render_mock_ui(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let backend = TestBackend::new(TOTAL_W, TOTAL_H);
-    let mut terminal = Terminal::new(backend)?;
+    // 1. Spacious stage: 78×34 workshop canvas (simulating a 156×38 terminal's right half).
+    let spacious = StageSize {
+        total_w: 42 + 78,
+        total_h: 34,
+        chat_w: 42,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(spacious.total_w, spacious.total_h))?;
     let Some(mut overlay) = FactoryOverlay::new(0x0001_5A40) else {
         return Err("failed to initialize FactoryOverlay".into());
     };
 
-    // Target snapshot timestamps across Night 1 (at 4 Hz = 250 ms/tick).
     let checkpoints: &[(u64, &str, bool)] = &[
-        (5 * 60 * 4, "t = 5m (Early Smelter & Gofer)", false),
+        (
+            5 * 60 * 4,
+            "Spacious 78x34 | t = 5m (Early Smelter & Gofer)",
+            false,
+        ),
         (
             20 * 60 * 4,
-            "t = 20m (Press, Windmill & First Belts)",
+            "Spacious 78x34 | t = 20m (Press, Windmill & First Belts)",
             false,
         ),
         (
             45 * 60 * 4,
-            "t = 45m (Expanding Line + Focused Users Punch-Through)",
+            "Spacious 78x34 | t = 45m (Expanding Line + Focused Users Punch-Through)",
             true,
         ),
-        (60 * 60 * 4, "t = 60m (End of Night 1)", false),
+        (
+            60 * 60 * 4,
+            "Spacious 78x34 | t = 60m (End of Night 1)",
+            false,
+        ),
     ];
 
     let mut current_tick: u64 = 0;
@@ -137,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = render_mock_ui(
                 &mut terminal,
                 &mut overlay,
+                spacious,
                 current_tick * SIM_TICK_MS,
                 chat_offset,
                 false,
@@ -146,18 +180,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let frame = render_mock_ui(
             &mut terminal,
             &mut overlay,
+            spacious,
             current_tick * SIM_TICK_MS,
             chat_offset,
             focus_users,
         )?;
         let sim = overlay.sim();
         println!(
-            "=== {label} | machines={} | living_props={} | ghosts={} ===",
+            "=== {label} | scale={:?} | machines={} | living_props={} | ghosts={} | recent_builds={} ===",
+            sim.grid_scale(),
             sim.world.machines.len(),
             sim.world.living_props.len(),
             sim.world.total_ghosts(),
+            sim.recent_builds().len(),
         );
         println!("{frame}");
     }
+
+    // 2. Compact stage: 48×24 small-terminal fallback (3×2 machine footprints).
+    let compact = StageSize {
+        total_w: 32 + 48,
+        total_h: 24,
+        chat_w: 32,
+    };
+    let mut compact_term = Terminal::new(TestBackend::new(compact.total_w, compact.total_h))?;
+    let Some(mut compact_overlay) = FactoryOverlay::new(0x0001_5A40) else {
+        return Err("failed to initialize compact FactoryOverlay".into());
+    };
+    let compact_ticks = 20 * 60 * 4u64;
+    for t in 1..=compact_ticks {
+        let _ = render_mock_ui(
+            &mut compact_term,
+            &mut compact_overlay,
+            compact,
+            t * SIM_TICK_MS,
+            (t / 120) as usize,
+            false,
+        )?;
+    }
+    let compact_frame = render_mock_ui(
+        &mut compact_term,
+        &mut compact_overlay,
+        compact,
+        (compact_ticks + 1) * SIM_TICK_MS,
+        ((compact_ticks + 1) / 120) as usize,
+        false,
+    )?;
+    let csim = compact_overlay.sim();
+    println!(
+        "=== Compact 48x24 | t = 20m | scale={:?} | machines={} | recent_builds={} ===",
+        csim.grid_scale(),
+        csim.world.machines.len(),
+        csim.recent_builds().len(),
+    );
+    println!("{compact_frame}");
+
     Ok(())
 }

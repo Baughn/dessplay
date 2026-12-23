@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 use rustc_hash::FxHashMap;
 
-use crate::factory::catalog::{Catalog, Dir, ItemId, MachineBehavior, MachineId, PortIo, RecipeId};
+use crate::factory::catalog::{
+    Catalog, Dir, GridScale, ItemId, MachineBehavior, MachineId, PortIo, RecipeId,
+};
 use crate::factory::world::{
     Cell, GhostOp, KineticTile, Pos, Rect, SurfaceTile, TunnelRole, World, compute_zones,
 };
@@ -86,10 +88,15 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         world.height = target_h;
         world.cells = next_cells;
         world.zones = compute_zones(catalog, target_w, target_h, world.room_tier);
+        world.try_switch_scale_if_empty(catalog, GridScale::for_size(target_w, target_h));
         world.relocate_workbench_into_living(catalog);
         world.shrink_ticks = 0;
         return;
     }
+
+    // If the workshop hasn't built anything beyond its starter workbench yet,
+    // immediately match the real viewport scale (e.g. initial small terminal < 56x24).
+    world.try_switch_scale_if_empty(catalog, GridScale::for_size(vw, vh));
 
     // Check if any placed non-workbench entity falls outside the shrunk viewport.
     let wb = catalog.starter_kit.workbench_machine;
@@ -97,7 +104,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         if m.kind == wb {
             return false;
         }
-        let sz = catalog.machine(m.kind).size;
+        let sz = catalog.machine(m.kind).effective_size(world.scale);
         m.pos.x + u16::from(sz.0) > vw || m.pos.y + u16::from(sz.1) > vh
     });
 
@@ -110,7 +117,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
                 if m.kind == wb {
                     continue;
                 }
-                let sz = catalog.machine(m.kind).size;
+                let sz = catalog.machine(m.kind).effective_size(world.scale);
                 if m.pos.x + u16::from(sz.0) > vw || m.pos.y + u16::from(sz.1) > vh {
                     to_evac.push(m.pos);
                 }
@@ -146,10 +153,14 @@ pub fn plan_blueprint(
     let w = world.width;
     let h = world.height;
     let mut blocked = vec![false; usize::from(w) * usize::from(h)];
-    // Mark LivingZone & existing workbench blocked for surface belts.
+    // Mark HUD header row 0, LivingZone, BuildLog HUD, and existing machines blocked for surface belts.
+    mark_rect(&mut blocked, w, h, Rect::new(0, 0, w, 1));
     mark_rect(&mut blocked, w, h, world.zones.living);
+    if let Some(bl) = world.zones.build_log {
+        mark_rect(&mut blocked, w, h, bl);
+    }
     for m in world.machines.values() {
-        let sz = catalog.machine(m.kind).size;
+        let sz = catalog.machine(m.kind).effective_size(world.scale);
         mark_rect(
             &mut blocked,
             w,
@@ -159,7 +170,7 @@ pub fn plan_blueprint(
     }
     for (idx, pos_opt) in placements.iter().enumerate() {
         if let Some(pos) = *pos_opt {
-            let sz = catalog.machine(nodes[idx].kind).size;
+            let sz = catalog.machine(nodes[idx].kind).effective_size(world.scale);
             mark_rect(
                 &mut blocked,
                 w,
@@ -274,11 +285,19 @@ fn enforce_su_and_area_budget(catalog: &Catalog, world: &World, nodes: &mut Vec<
     // Enforce <= 55% buildable area budget (counting 1-cell port clearance halo).
     let total_area = u32::from(world.width) * u32::from(world.height);
     let living_area = u32::from(world.zones.living.w) * u32::from(world.zones.living.h);
-    let max_cells = (total_area.saturating_sub(living_area) * 55) / 100;
+    let build_log_area = world
+        .zones
+        .build_log
+        .map_or(0, |r| u32::from(r.w) * u32::from(r.h));
+    let max_cells = (total_area
+        .saturating_sub(living_area)
+        .saturating_sub(build_log_area)
+        * 55)
+        / 100;
     let mut used = 0u32;
     let mut keep = Vec::with_capacity(nodes.len());
     for n in nodes.drain(..) {
-        let sz = catalog.machine(n.kind).size;
+        let sz = catalog.machine(n.kind).effective_size(world.scale);
         let footprint_with_halo = u32::from(sz.0 + 2) * u32::from(sz.1 + 2);
         if used + footprint_with_halo <= max_cells || keep.len() < 4 {
             used += footprint_with_halo;
@@ -317,10 +336,13 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
     let mut result: Vec<Option<Pos>> = vec![None; nodes.len()];
     let mut claimed_existing: Vec<u32> = Vec::new();
     let mut occupied_rects: Vec<Rect> = vec![world.zones.living];
+    if let Some(bl) = world.zones.build_log {
+        occupied_rects.push(bl);
+    }
 
     // Anchor existing workbench and existing machines first.
     for m in world.machines.values() {
-        let sz = catalog.machine(m.kind).size;
+        let sz = catalog.machine(m.kind).effective_size(world.scale);
         occupied_rects.push(Rect::new(
             m.pos.x,
             m.pos.y,
@@ -349,8 +371,9 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
             continue;
         }
         let def = catalog.machine(node.kind);
-        let fw = u16::from(def.size.0);
-        let fh = u16::from(def.size.1);
+        let sz = def.effective_size(world.scale);
+        let fw = u16::from(sz.0);
+        let fh = u16::from(sz.1);
         let zone = match def.behavior {
             MachineBehavior::Generator { .. } => world.zones.power_spine,
             MachineBehavior::ChatMiner { .. } => world.zones.west_frontier,
@@ -367,13 +390,18 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         };
 
         // Preferred X column: pack compactly left-to-right from the West Chat Seam & Power Spine
-        // (stride ~8 cols per topological layer) so starter shafts & belts stay short and tidy
+        // (stride ~8-9 cols per topological layer) so starter shafts & belts stay short and tidy
         // instead of stretching 50 tiles across an empty canvas!
+        let layer_stride: u16 = if world.scale == GridScale::Spacious {
+            9
+        } else {
+            8
+        };
         let pref_x = if matches!(def.behavior, MachineBehavior::Processor { .. }) {
             let max_x = zone.right().saturating_sub(fw + 1).max(zone.x);
             zone.x
                 .saturating_add(1)
-                .saturating_add(u16::from(node.layer.saturating_sub(1)) * 8)
+                .saturating_add(u16::from(node.layer.saturating_sub(1)) * layer_stride)
                 .min(max_x)
         } else {
             zone.x
@@ -384,22 +412,39 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         let mut best: Option<(u32, Pos)> = None;
         let x_start = zone.x.min(world.width.saturating_sub(fw));
         let x_end = zone.right().min(world.width).saturating_sub(fw);
-        let y_start = zone.y.min(world.height.saturating_sub(fh));
+        let y_start = zone.y.max(1).min(world.height.saturating_sub(fh));
         let y_end = zone.bottom().min(world.height).saturating_sub(fh);
+        let lane_mod = fh.saturating_add(2);
 
         for y in y_start..=y_end {
             for x in x_start..=x_end {
-                // Maintain 1-cell clearance halo around processors/machines so belts can turn.
-                let halo = Rect::new(x.saturating_sub(1), y.saturating_sub(1), fw + 2, fh + 2);
+                // Maintain 2-cell horizontal clearance (so West/East port tiles of neighboring
+                // machines never collide on the same cell!) and 1-cell vertical clearance.
+                let halo = Rect::new(x.saturating_sub(2), y.saturating_sub(1), fw + 4, fh + 2);
                 if occupied_rects.iter().any(|r| rects_overlap(*r, halo)) {
+                    continue;
+                }
+                // Never place a machine on top of existing belts or colliding with an existing belt at its ports.
+                let cand_pos = Pos::new(x, y);
+                if !world.can_place_machine(catalog, node.kind, cand_pos) {
+                    continue;
+                }
+                let port_hits_belt = def.effective_ports(world.scale).iter().any(|p| {
+                    let pcell = Pos::new(x + u16::from(p.rel.0), y + u16::from(p.rel.1));
+                    pcell
+                        .step(p.dir, world.width, world.height)
+                        .and_then(|ext| world.cell(ext))
+                        .is_some_and(|c| !matches!(c.surface, SurfaceTile::Empty))
+                });
+                if port_hits_belt {
                     continue;
                 }
                 let dist = u32::from(x.abs_diff(pref_x)) * 3 + u32::from(y.abs_diff(pref_y)) * 2;
                 // Row-snapping bonus makes factories align into tidy horizontal lanes.
-                let align_penalty = if y % 3 == 1 { 0 } else { 4 };
+                let align_penalty = if y % lane_mod == 1 { 0 } else { 4 };
                 let score = dist + align_penalty;
                 if best.is_none_or(|(bs, _)| score < bs) {
-                    best = Some((score, Pos::new(x, y)));
+                    best = Some((score, cand_pos));
                 }
             }
         }
@@ -409,8 +454,11 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
             'outer: for y in 1..world.height.saturating_sub(fh) {
                 for x in 1..world.width.saturating_sub(fw) {
                     let cand = Rect::new(x, y, fw, fh);
-                    if !occupied_rects.iter().any(|r| rects_overlap(*r, cand)) {
-                        best = Some((0, Pos::new(x, y)));
+                    let cand_pos = Pos::new(x, y);
+                    if !occupied_rects.iter().any(|r| rects_overlap(*r, cand))
+                        && world.can_place_machine(catalog, node.kind, cand_pos)
+                    {
+                        best = Some((0, cand_pos));
                         break 'outer;
                     }
                 }
@@ -460,8 +508,24 @@ fn route_surface_nets(
             endpoints.push(None);
             continue;
         };
-        let src_out = find_port_tile(catalog, nodes[net.src].kind, sp, PortIo::Out, w, h);
-        let dst_in = find_port_tile(catalog, nodes[net.dst].kind, dp, PortIo::In, w, h);
+        let src_out = find_port_tile(
+            catalog,
+            nodes[net.src].kind,
+            world.scale,
+            sp,
+            PortIo::Out,
+            w,
+            h,
+        );
+        let dst_in = find_port_tile(
+            catalog,
+            nodes[net.dst].kind,
+            world.scale,
+            dp,
+            PortIo::In,
+            w,
+            h,
+        );
         match (src_out, dst_in) {
             (Some((start, src_dir)), Some((goal, dst_dir))) => endpoints.push(Some(NetEndpoint {
                 start,
@@ -788,7 +852,7 @@ fn emit_kinetic_shaft_ghosts(
 ) -> usize {
     let mut emitted = 0usize;
     for (pos, (horiz, vert)) in shaft_ghosts {
-        if drive_cells.contains(&pos) {
+        if pos.y == 0 || drive_cells.contains(&pos) {
             continue;
         }
         match world.cell_mut(pos).map(|c| &mut c.kinetic) {
@@ -841,12 +905,13 @@ fn route_kinetic_shafts(
         let def = catalog.machine(nodes[idx].kind);
         let is_gen = matches!(def.behavior, MachineBehavior::Generator { .. });
         if is_gen || def.power_draw_su > 0 {
-            for dy in 0..def.size.1 {
-                for dx in 0..def.size.0 {
+            let sz = def.effective_size(world.scale);
+            for dy in 0..sz.1 {
+                for dx in 0..sz.0 {
                     drive_cells.insert(Pos::new(pos.x + u16::from(dx), pos.y + u16::from(dy)));
                 }
             }
-            if let Some(kp) = def.kinetic_port {
+            if let Some(kp) = def.effective_kinetic_port(world.scale) {
                 let pcell = Pos::new(
                     pos.x.saturating_add(u16::from(kp.rel.0)),
                     pos.y.saturating_add(u16::from(kp.rel.1)),
@@ -974,13 +1039,14 @@ fn route_kinetic_shafts(
 fn find_port_tile(
     catalog: &Catalog,
     kind: MachineId,
+    scale: GridScale,
     pos: Pos,
     want_io: PortIo,
     w: u16,
     h: u16,
 ) -> Option<(Pos, Dir)> {
     let def = catalog.machine(kind);
-    def.ports
+    def.effective_ports(scale)
         .iter()
         .find(|p| p.io == want_io || p.io == PortIo::Bidir)
         .and_then(|p| {
