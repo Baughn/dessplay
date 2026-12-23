@@ -168,6 +168,7 @@
             fuel_tag: false,
             upgrade_from: None,
             ports: [],
+            kinetic_port: None,
             art: (idle: ["┌──┐", "└╦▄┘"], active: ["┌..┐", "└╦▄┘"]),
         ),
         (
@@ -182,6 +183,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: None,
             art: (idle: ["┌.┐", "└▄┘"], active: ["┌▴┐", "▸▄▸"]),
         ),
         (
@@ -196,6 +198,7 @@
                 (rel: (0, 1), dir: West, io: Bidir),
                 (rel: (1, 1), dir: East, io: Bidir),
             ],
+            kinetic_port: None,
             art: (idle: ["┌┐", "└▆"], active: ["┌┐", "└█"]),
         ),
         (
@@ -207,6 +210,7 @@
             fuel_tag: false,
             upgrade_from: None,
             ports: [],
+            kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["╭+╮", "╰┼╯"], active: ["╭x╮", "╰┼╯"]),
         ),
         (
@@ -221,6 +225,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┌╦┐", "└=┘"], active: ["┌╩┐", "▸=▸"]),
         ),
         (
@@ -236,6 +241,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏╦┓", "┗+┛"], active: ["┏╩┓", "▸+▸"]),
         ),
         (
@@ -250,6 +256,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┌+┐", "└⠿┘"], active: ["┌x┐", "▸⠿▸"]),
         ),
         (
@@ -264,6 +271,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔░╗", "╚~╝"], active: ["╔▒╗", "▸~▸"]),
         ),
         (
@@ -277,6 +285,7 @@
             ports: [
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔╤╗", "╚│╝"], active: ["╔╤╗", "╚▾▸"]),
         ),
         (
@@ -290,6 +299,7 @@
             ports: [
                 (rel: (0, 1), dir: West, io: In),
             ],
+            kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["╔+╗", "╚▴╝"], active: ["╔x╗", "╚▴╝"]),
         ),
         (
@@ -304,6 +314,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏▴┓", "┗▾┛"], active: ["┏▴┓", "▸◊▸"]),
         ),
         (
@@ -319,6 +330,7 @@
                 (rel: (0, 1), dir: West, io: In),
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["╔+╗", "╚▄╝"], active: ["╔x╗", "▸▄▸"]),
         ),
         (
@@ -332,6 +344,7 @@
             ports: [
                 (rel: (0, 1), dir: West, io: In),
             ],
+            kinetic_port: Some((rel: (1, 1), dir: South, io: Out)),
             art: (idle: ["┏░┓", "┗▴┛"], active: ["┏▓┓", "┗▴┛"]),
         ),
         (
@@ -345,6 +358,7 @@
             ports: [
                 (rel: (2, 1), dir: East, io: Out),
             ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
             art: (idle: ["┏╤┓", "┗║┛"], active: ["┏╤┓", "┗▾▸"]),
         ),
     ],

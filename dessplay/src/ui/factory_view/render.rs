@@ -533,7 +533,7 @@ fn paint_logistics(
                             focus_punch,
                         );
                     } else {
-                        let ch = belt_glyph(dir, tier, tick_phase, x, y);
+                        let ch = belt_glyph(sim, Pos::new(x, y), dir, tier, tick_phase);
                         let fg = if tier >= 3 { pal.belt_t3 } else { pal.belt_t1 };
                         paint_cell(
                             buf,
@@ -614,8 +614,38 @@ fn paint_logistics(
     }
 }
 
-fn belt_glyph(dir: Dir, tier: u8, tick_phase: bool, x: u16, y: u16) -> char {
-    let show_arrow = ((x.wrapping_add(y)) & 1 == 0) == tick_phase;
+fn belt_glyph(sim: &FactorySim, pos: Pos, dir: Dir, tier: u8, tick_phase: bool) -> char {
+    let incoming_dir = Dir::ALL.into_iter().find(|&side| {
+        let Some(nbr_pos) = pos.step(side, sim.world.width, sim.world.height) else {
+            return false;
+        };
+        let Some(nbr) = sim.world.cell(nbr_pos) else {
+            return false;
+        };
+        matches!(
+            nbr.surface,
+            SurfaceTile::Belt { dir: nd, .. }
+                | SurfaceTile::Splitter { dir: nd, .. }
+                | SurfaceTile::Tunnel {
+                    dir: nd,
+                    role: TunnelRole::Exit,
+                    ..
+                } if nd == side.opposite() && nd != dir
+        )
+    });
+    if let Some(in_side) = incoming_dir {
+        let corner = match (in_side, dir) {
+            (Dir::South, Dir::East) | (Dir::East, Dir::South) => Some('╭'),
+            (Dir::South, Dir::West) | (Dir::West, Dir::South) => Some('╮'),
+            (Dir::North, Dir::East) | (Dir::East, Dir::North) => Some('╰'),
+            (Dir::North, Dir::West) | (Dir::West, Dir::North) => Some('╯'),
+            _ => None,
+        };
+        if let Some(c) = corner {
+            return c;
+        }
+    }
+    let show_arrow = ((pos.x.wrapping_add(pos.y)) & 1 == 0) == tick_phase;
     if show_arrow {
         match dir {
             Dir::East => '▸',
@@ -803,6 +833,9 @@ fn paint_machines(
                 };
                 let mut cell_fg = fg;
                 let mut mods = Modifier::empty();
+                let is_kinetic_port = def
+                    .kinetic_port
+                    .is_some_and(|p| usize::from(p.rel.0) == dx && usize::from(p.rel.1) == dy);
                 if (m.disabled || net_overstressed) && dy == 0 && dx == 1 {
                     ch = '!';
                     cell_fg = pal.fault;
@@ -810,6 +843,12 @@ fn paint_machines(
                 } else if running && dy == 0 && dx == 1 {
                     cell_fg = pal.item_color(&item_def.color);
                     mods = Modifier::BOLD;
+                } else if is_kinetic_port {
+                    cell_fg = if running && !net_overstressed {
+                        pal.shaft_live
+                    } else {
+                        pal.shaft_idle
+                    };
                 }
                 paint_cell(
                     buf,
@@ -834,7 +873,13 @@ fn paint_workers(
     pal: &Palette,
     tick_phase: bool,
 ) {
-    for w in &out.workers {
+    // Paint Mojos first so Isako's `╭═` hair + crimson visor always draws on top.
+    for w in out
+        .workers
+        .iter()
+        .filter(|w| w.kind == WorkerKind::Mojo)
+        .chain(out.workers.iter().filter(|w| w.kind == WorkerKind::Isako))
+    {
         let bg = if w.in_living {
             pal.living_bg
         } else {

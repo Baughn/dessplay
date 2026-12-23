@@ -366,13 +366,19 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
             }
         };
 
-        // Preferred X column from Sugiyama layer fraction across production zone.
+        // Preferred X column: pack compactly left-to-right from the West Chat Seam & Power Spine
+        // (stride ~8 cols per topological layer) so starter shafts & belts stay short and tidy
+        // instead of stretching 50 tiles across an empty canvas!
         let pref_x = if matches!(def.behavior, MachineBehavior::Processor { .. }) {
-            let span = zone.w.saturating_sub(fw + 2);
-            zone.x + 1 + (span * u16::from(node.layer)) / u16::from(max_layer)
+            let max_x = zone.right().saturating_sub(fw + 1).max(zone.x);
+            zone.x
+                .saturating_add(1)
+                .saturating_add(u16::from(node.layer.saturating_sub(1)) * 8)
+                .min(max_x)
         } else {
             zone.x
         };
+        let _ = max_layer;
         let pref_y = zone.y + 1;
 
         let mut best: Option<(u32, Pos)> = None;
@@ -420,6 +426,15 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
     result
 }
 
+#[derive(Clone, Copy)]
+struct NetEndpoint {
+    start: Pos,
+    src_dir: Dir,
+    goal: Pos,
+    dst_dir: Dir,
+    item: ItemId,
+}
+
 /// Stage 3A: Negotiated-congestion A* belt router (Pathfinder Lite, `<= 8` rip-up passes).
 fn route_surface_nets(
     catalog: &Catalog,
@@ -435,7 +450,7 @@ fn route_surface_nets(
     let n_cells = usize::from(w) * usize::from(h);
     let mut history_cost = vec![0u32; n_cells];
     let mut routes: Vec<Option<Vec<(Pos, Dir, bool)>>> = vec![None; nets.len()];
-    let mut endpoints: Vec<Option<(Pos, Pos, ItemId)>> = Vec::with_capacity(nets.len());
+    let mut endpoints: Vec<Option<NetEndpoint>> = Vec::with_capacity(nets.len());
 
     for net in nets {
         let (Some(sp), Some(dp)) = (
@@ -448,7 +463,13 @@ fn route_surface_nets(
         let src_out = find_port_tile(catalog, nodes[net.src].kind, sp, PortIo::Out, w, h);
         let dst_in = find_port_tile(catalog, nodes[net.dst].kind, dp, PortIo::In, w, h);
         match (src_out, dst_in) {
-            (Some(s), Some(d)) => endpoints.push(Some((s, d, net.item))),
+            (Some((start, src_dir)), Some((goal, dst_dir))) => endpoints.push(Some(NetEndpoint {
+                start,
+                src_dir,
+                goal,
+                dst_dir,
+                item: net.item,
+            })),
             _ => endpoints.push(None),
         }
     }
@@ -462,10 +483,10 @@ fn route_surface_nets(
     for _iter in 0..8 {
         let mut usage: FxHashMap<Pos, Vec<(usize, ItemId)>> = FxHashMap::default();
         for (ni, route_opt) in routes.iter().enumerate() {
-            if let (Some(path), Some((_, _, item))) = (route_opt, endpoints[ni]) {
+            if let (Some(path), Some(ep)) = (route_opt, endpoints[ni]) {
                 for &(p, _, is_tunnel_span) in path {
                     if !is_tunnel_span {
-                        usage.entry(p).or_default().push((ni, item));
+                        usage.entry(p).or_default().push((ni, ep.item));
                     }
                 }
             }
@@ -482,7 +503,7 @@ fn route_surface_nets(
                 Some(path) => path.iter().any(|&(p, _, span)| {
                     !span
                         && usage.get(&p).is_some_and(|users| {
-                            let my_item = ep_opt.map(|e| e.2);
+                            let my_item = ep_opt.map(|e| e.item);
                             users
                                 .iter()
                                 .any(|&(other, oit)| other != ni && Some(oit) != my_item)
@@ -510,10 +531,22 @@ fn route_surface_nets(
         }
 
         for ni in to_reroute {
-            let Some((start, goal, item)) = endpoints[ni] else {
+            let Some(ep) = endpoints[ni] else {
                 continue;
             };
-            routes[ni] = astar_belt(w, h, start, goal, item, blocked, &history_cost, &usage, ni);
+            routes[ni] = astar_belt(
+                w,
+                h,
+                ep.start,
+                ep.src_dir,
+                ep.goal,
+                ep.dst_dir,
+                ep.item,
+                blocked,
+                &history_cost,
+                &usage,
+                ni,
+            );
         }
 
         if !any_conflict
@@ -593,7 +626,9 @@ fn astar_belt(
     w: u16,
     h: u16,
     start: Pos,
+    src_dir: Dir,
     goal: Pos,
+    dst_dir: Dir,
     item: ItemId,
     blocked: &[bool],
     history_cost: &[u32],
@@ -611,7 +646,14 @@ fn astar_belt(
     let mut g_score: FxHashMap<(Pos, Dir), u32> = FxHashMap::default();
     let mut came_from: FxHashMap<(Pos, Dir), ((Pos, Dir), bool)> = FxHashMap::default();
 
+    // Start tile must never point back into the upstream machine's Out port!
+    let forbidden_start = src_dir.opposite();
+    let required_goal_dir = dst_dir.opposite();
+
     for d in Dir::ALL {
+        if d == forbidden_start {
+            continue;
+        }
         let h_est = u32::from(start.manhattan(goal)) * 10;
         g_score.insert((start, d), 0);
         heap.push(Reverse((h_est, start, d)));
@@ -622,6 +664,8 @@ fn astar_belt(
 
     while let Some(Reverse((_, cur, cur_dir))) = heap.pop() {
         if cur == goal {
+            // Re-orient the final tile strictly into `required_goal_dir` so items
+            // always enter the consumer's In port cleanly!
             goal_state = Some((cur, cur_dir));
             break;
         }
@@ -685,7 +729,8 @@ fn astar_belt(
     }
 
     let mut cur = goal_state?;
-    let mut rev_path: Vec<(Pos, Dir, bool)> = vec![(cur.0, cur.1, false)];
+    // Final belt tile at `goal` ALWAYS points into the destination In port (`required_goal_dir`).
+    let mut rev_path: Vec<(Pos, Dir, bool)> = vec![(cur.0, required_goal_dir, false)];
     while cur.0 != start {
         let &(prev, was_tunnel) = came_from.get(&cur)?;
         if was_tunnel {
@@ -703,7 +748,12 @@ fn astar_belt(
                 rev_path.push(s);
             }
         }
-        rev_path.push((prev.0, cur.1, false));
+        let step_dir = if prev.0 == start && cur.1 == forbidden_start {
+            src_dir
+        } else {
+            cur.1
+        };
+        rev_path.push((prev.0, step_dir, false));
         cur = prev;
     }
     rev_path.reverse();
@@ -772,9 +822,9 @@ fn emit_kinetic_shaft_ghosts(
     emitted
 }
 
-/// Stage 3B (~60 LOC): Route underfloor `KineticTile` shafts connecting every
-/// kinetic machine to the nearest planned/existing `Generator` (0% belt conflict!),
-/// setting both `horiz` and `vert` on L-bend corners and merging into existing shafts.
+/// Stage 3B (~65 LOC): Route underfloor `KineticTile` shafts connecting every
+/// kinetic machine's exact declared `kinetic_port` (`rel`, `dir`) to the nearest
+/// `Generator` `kinetic_port` (0% belt conflict, 0 off-by-one corner stubs!).
 fn route_kinetic_shafts(
     catalog: &Catalog,
     world: &World,
@@ -783,8 +833,8 @@ fn route_kinetic_shafts(
 ) -> (BTreeMap<Pos, (bool, bool)>, std::collections::BTreeSet<Pos>) {
     let mut shafts: BTreeMap<Pos, (bool, bool)> = BTreeMap::new();
     let mut drive_cells: std::collections::BTreeSet<Pos> = std::collections::BTreeSet::new();
-    let mut generators: Vec<Pos> = Vec::new();
-    let mut consumers: Vec<Pos> = Vec::new();
+    let mut gen_ports: Vec<(Pos, Dir)> = Vec::new();
+    let mut cons_ports: Vec<(Pos, Dir)> = Vec::new();
 
     for (idx, pos_opt) in placements.iter().enumerate() {
         let Some(pos) = *pos_opt else { continue };
@@ -793,25 +843,41 @@ fn route_kinetic_shafts(
         if is_gen || def.power_draw_su > 0 {
             for dy in 0..def.size.1 {
                 for dx in 0..def.size.0 {
-                    let p = Pos::new(pos.x + u16::from(dx), pos.y + u16::from(dy));
-                    drive_cells.insert(p);
+                    drive_cells.insert(Pos::new(pos.x + u16::from(dx), pos.y + u16::from(dy)));
+                }
+            }
+            if let Some(kp) = def.kinetic_port {
+                let pcell = Pos::new(
+                    pos.x.saturating_add(u16::from(kp.rel.0)),
+                    pos.y.saturating_add(u16::from(kp.rel.1)),
+                );
+                if let Some(ext) = pcell.step(kp.dir, world.width, world.height) {
                     if is_gen {
-                        generators.push(p);
+                        gen_ports.push((ext, kp.dir));
+                    } else {
+                        cons_ports.push((ext, kp.dir));
                     }
                 }
             }
-            if !is_gen {
-                consumers.push(pos);
-            }
         }
     }
-    if generators.is_empty() || consumers.is_empty() {
+    if gen_ports.is_empty() || cons_ports.is_empty() {
         return (shafts, drive_cells);
     }
 
-    // Seed targets with all generator footprint cells plus any existing built shafts
-    // already on a powered network so new consumers tap cleanly into the live trunk.
-    let mut targets = generators;
+    // Seed targets ONLY with each generator's exact kinetic exit cell (never arbitrary corners!)
+    // plus any already-built shaft cells on the floor.
+    let mut targets: Vec<Pos> = Vec::new();
+    for &(gext, gdir) in &gen_ports {
+        if !world.zones.living.contains(gext) {
+            let e = shafts.entry(gext).or_insert((false, false));
+            match gdir {
+                Dir::North | Dir::South => e.1 = true,
+                Dir::East | Dir::West => e.0 = true,
+            }
+            targets.push(gext);
+        }
+    }
     for y in 0..world.height {
         for x in 0..world.width {
             let p = Pos::new(x, y);
@@ -824,16 +890,31 @@ fn route_kinetic_shafts(
         }
     }
 
-    for cpos in consumers {
+    for (cext, cdir) in cons_ports {
+        if world.zones.living.contains(cext) {
+            continue;
+        }
+        // Stamp the consumer's exact entry tile with the axis connecting into its kinetic port!
+        {
+            let e = shafts.entry(cext).or_insert((false, false));
+            match cdir {
+                Dir::North | Dir::South => e.1 = true,
+                Dir::East | Dir::West => e.0 = true,
+            }
+        }
         let nearest = targets
             .iter()
             .copied()
-            .min_by_key(|&t| t.manhattan(cpos))
-            .unwrap_or(cpos);
-        let mut cur = cpos;
+            .min_by_key(|&t| t.manhattan(cext))
+            .unwrap_or(cext);
+        let mut cur = cext;
         let will_move_x = cur.x != nearest.x;
         let will_move_y = cur.y != nearest.y;
 
+        if will_move_x {
+            let e = shafts.entry(cur).or_insert((false, false));
+            e.0 = true;
+        }
         // Walk horizontally first (crossing freely under belts!).
         while cur.x != nearest.x {
             let next_x = if cur.x < nearest.x {
@@ -854,6 +935,10 @@ fn route_kinetic_shafts(
             e.0 = true;
             e.1 = true;
         }
+        if will_move_y && !world.zones.living.contains(cur) {
+            let e = shafts.entry(cur).or_insert((false, false));
+            e.1 = true;
+        }
         // Walk vertically to target.
         while cur.y != nearest.y {
             let next_y = if cur.y < nearest.y {
@@ -868,7 +953,7 @@ fn route_kinetic_shafts(
                 targets.push(cur);
             }
         }
-        // Also merge incoming axis at the joined `nearest` shaft tile if it's a shaft.
+        // Merge incoming axis at `nearest` junction tile cleanly.
         if !drive_cells.contains(&nearest)
             && !world.zones.living.contains(nearest)
             && (will_move_x || will_move_y)
@@ -880,6 +965,7 @@ fn route_kinetic_shafts(
                 e.0 = true;
             }
         }
+        targets.push(cext);
     }
 
     (shafts, drive_cells)
@@ -892,7 +978,7 @@ fn find_port_tile(
     want_io: PortIo,
     w: u16,
     h: u16,
-) -> Option<Pos> {
+) -> Option<(Pos, Dir)> {
     let def = catalog.machine(kind);
     def.ports
         .iter()
@@ -902,7 +988,7 @@ fn find_port_tile(
                 pos.x.saturating_add(u16::from(p.rel.0)),
                 pos.y.saturating_add(u16::from(p.rel.1)),
             );
-            cell.step(p.dir, w, h)
+            cell.step(p.dir, w, h).map(|ext| (ext, p.dir))
         })
 }
 

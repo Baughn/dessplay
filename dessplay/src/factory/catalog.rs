@@ -342,6 +342,8 @@ pub struct MachineDef {
     pub upgrade_from: Option<MachineId>,
     /// Typed item I/O ports.
     pub ports: Vec<PortDef>,
+    /// Optional kinetic drive port (`Out` on Generators, `In` on SU-drawing machines).
+    pub kinetic_port: Option<PortDef>,
     /// Exact-width two-frame terminal art.
     pub art: MachineArt,
 }
@@ -711,12 +713,33 @@ impl Catalog {
             validate_art_box(&m.slug, "idle", &m.art.idle, m.size)?;
             validate_art_box(&m.slug, "active", &m.art.active, m.size)?;
             for p in &m.ports {
-                if p.rel.0 >= m.size.0 || p.rel.1 >= m.size.1 {
-                    return Err(CatalogError(format!(
-                        "machine '{}' port {:?} out of bounds {:?}",
-                        m.slug, p.rel, m.size
-                    )));
-                }
+                validate_port_on_edge(&m.slug, p, m.size)?;
+            }
+            if let Some(kp) = &m.kinetic_port {
+                validate_port_on_edge(&m.slug, kp, m.size)?;
+            }
+            let is_gen = matches!(m.behavior, RawMachineBehavior::Generator { .. });
+            if is_gen
+                && !matches!(
+                    m.kinetic_port,
+                    Some(PortDef {
+                        io: PortIo::Out,
+                        ..
+                    })
+                )
+            {
+                return Err(CatalogError(format!(
+                    "generator '{}' must declare an Out kinetic_port",
+                    m.slug
+                )));
+            }
+            if m.power_draw_su > 0
+                && !matches!(m.kinetic_port, Some(PortDef { io: PortIo::In, .. }))
+            {
+                return Err(CatalogError(format!(
+                    "kinetic consumer '{}' must declare an In kinetic_port",
+                    m.slug
+                )));
             }
             let behavior = match m.behavior {
                 RawMachineBehavior::Processor {
@@ -766,6 +789,7 @@ impl Catalog {
                 fuel_tag: m.fuel_tag,
                 upgrade_from,
                 ports: m.ports,
+                kinetic_port: m.kinetic_port,
                 art: MachineArt {
                     idle: m.art.idle,
                     active: m.art.active,
@@ -1281,6 +1305,28 @@ impl Catalog {
     }
 }
 
+fn validate_port_on_edge(slug: &str, p: &PortDef, size: (u8, u8)) -> Result<(), CatalogError> {
+    if p.rel.0 >= size.0 || p.rel.1 >= size.1 {
+        return Err(CatalogError(format!(
+            "machine '{slug}' port {:?} out of bounds {:?}",
+            p.rel, size
+        )));
+    }
+    let on_edge = match p.dir {
+        Dir::North => p.rel.1 == 0,
+        Dir::South => p.rel.1 + 1 == size.1,
+        Dir::West => p.rel.0 == 0,
+        Dir::East => p.rel.0 + 1 == size.0,
+    };
+    if !on_edge {
+        return Err(CatalogError(format!(
+            "machine '{slug}' port {:?} facing {:?} must sit on matching outer edge of {:?}",
+            p.rel, p.dir, size
+        )));
+    }
+    Ok(())
+}
+
 fn validate_art_box(
     slug: &str,
     frame: &str,
@@ -1433,6 +1479,7 @@ struct RawMachineDef {
     fuel_tag: bool,
     upgrade_from: Option<String>,
     ports: Vec<PortDef>,
+    kinetic_port: Option<PortDef>,
     art: RawMachineArt,
 }
 

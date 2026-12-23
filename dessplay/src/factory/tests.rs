@@ -350,6 +350,110 @@ fn pause_and_empty_chat_preserve_quarry_depletion_masks() -> Result<(), String> 
     Ok(())
 }
 
+#[test]
+fn port_alignment_invariants_for_shafts_and_belts() -> Result<(), String> {
+    let mut sim = FactorySim::new(42, 62, 28).map_err(|e| e.to_string())?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    sim.quarry.sync_rows(&chat);
+    for _ in 0..14_400u64 {
+        sim.step_one_tick(&chat);
+    }
+
+    // 1. Every kinetic machine (Generator or power_draw_su > 0) must attach its shaft
+    //    strictly to its declared `kinetic_port` external cell, never off-by-one at a corner!
+    for m in sim.world.machines.values() {
+        let def = sim.catalog.machine(m.kind);
+        let Some(kp) = def.kinetic_port else {
+            continue;
+        };
+        let pcell = Pos::new(m.pos.x + u16::from(kp.rel.0), m.pos.y + u16::from(kp.rel.1));
+        let Some(ext) = pcell.step(kp.dir, sim.world.width, sim.world.height) else {
+            continue;
+        };
+        let ext_kinetic = sim.world.cell(ext).map(|c| c.kinetic);
+        assert!(
+            matches!(
+                ext_kinetic,
+                Some(crate::factory::world::KineticTile::Shaft { .. })
+            ),
+            "machine '{}' at {:?} must attach kinetic shaft at declared kinetic_port {:?} -> {:?}, got {:?}",
+            def.slug,
+            m.pos,
+            kp,
+            ext,
+            ext_kinetic
+        );
+        if matches!(
+            def.behavior,
+            crate::factory::catalog::MachineBehavior::Generator { .. }
+        ) {
+            let below_y = m.pos.y + u16::from(def.size.1);
+            for corner_x in [m.pos.x, m.pos.x + u16::from(def.size.0) - 1] {
+                if corner_x == ext.x {
+                    continue;
+                }
+                let corner_cell = sim
+                    .world
+                    .cell(Pos::new(corner_x, below_y))
+                    .map(|c| c.kinetic);
+                assert!(
+                    !matches!(
+                        corner_cell,
+                        Some(crate::factory::world::KineticTile::Shaft { vert: true, .. })
+                    ),
+                    "generator '{}' at {:?} has off-by-one vertical shaft at corner ({}, {}) instead of kinetic_port col {}",
+                    def.slug,
+                    m.pos,
+                    corner_x,
+                    below_y,
+                    ext.x
+                );
+            }
+        }
+    }
+
+    // 2. Every belt tile landing directly on a machine's In port must point INTO the port
+    //    (not sideways/away!), and every belt at an Out port must not point back into it.
+    for m in sim.world.machines.values() {
+        let def = sim.catalog.machine(m.kind);
+        for (port_cell, adj_opt, dir, io) in
+            m.world_ports(&sim.catalog, sim.world.width, sim.world.height)
+        {
+            let Some(adj) = adj_opt else { continue };
+            let Some(SurfaceTile::Belt {
+                dir: bdir, item, ..
+            }) = sim.world.cell(adj).map(|c| c.surface)
+            else {
+                continue;
+            };
+            if io == crate::factory::catalog::PortIo::In && item.is_some() {
+                assert_eq!(
+                    bdir,
+                    dir.opposite(),
+                    "belt at {:?} feeding '{}' In port {:?} ({:?}) points {:?} instead of {:?}",
+                    adj,
+                    def.slug,
+                    port_cell,
+                    dir,
+                    bdir,
+                    dir.opposite()
+                );
+            }
+            if io == crate::factory::catalog::PortIo::Out {
+                assert_ne!(
+                    bdir,
+                    dir.opposite(),
+                    "belt at {:?} leaving '{}' Out port {:?} points back into machine",
+                    adj,
+                    def.slug,
+                    port_cell
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: proptest_cases(32),
