@@ -349,6 +349,8 @@ pub struct ItemDef {
     pub name: String,
     /// Single-width terminal glyph (`Emoji=No`).
     pub glyph: char,
+    /// Single ASCII alphanumeric item designation letter (shown above carried hands / Mojos).
+    pub code: char,
     /// Palette semantic color key.
     pub color: String,
     /// Industrial progression tier (`0..=4`).
@@ -727,6 +729,12 @@ impl Catalog {
                     it.slug, it.glyph, it.glyph as u32
                 )));
             }
+            if !it.code.is_ascii_alphanumeric() {
+                return Err(CatalogError(format!(
+                    "item '{}' code '{}' must be ASCII alphanumeric",
+                    it.slug, it.code
+                )));
+            }
             let placeable = match it.placeable {
                 None => None,
                 Some(RawPlaceableKind::Machine(s)) => {
@@ -757,6 +765,7 @@ impl Catalog {
                 slug: it.slug,
                 name: it.name,
                 glyph: it.glyph,
+                code: it.code,
                 color: it.color,
                 tier: it.tier,
                 export_value: it.export_value,
@@ -1527,6 +1536,7 @@ struct RawItemDef {
     slug: String,
     name: String,
     glyph: char,
+    code: char,
     color: String,
     tier: u8,
     export_value: u16,

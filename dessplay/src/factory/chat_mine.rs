@@ -5,6 +5,8 @@
 //! from the upper third of the rendered chat buffer (already skipping inline
 //! images, unrevealed spoilers, selections, and scrollback).
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::factory::catalog::{Catalog, ItemId};
@@ -40,6 +42,27 @@ pub struct QuarryRow {
     pub seq_id: u64,
     /// Bit `col` is `1` iff that column has already been depleted.
     pub depleted_cols: u128,
+    /// Privacy-safe FNV-1a hash of the first 8 non-space glyphs so width rewraps
+    /// preserve existing depletion masks cleanly.
+    #[serde(default)]
+    pub prefix_hash: u64,
+}
+
+/// Exposed chat-frontier target cell + reachable standing position for smooth walking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontierTarget {
+    /// Target letter row index (`0..H`).
+    pub cell_row: u8,
+    /// Target letter column index (`0..126`).
+    pub cell_col: u8,
+    /// Reachable empty/border standing column next to the target letter.
+    pub stand_col: u8,
+    /// Reachable empty/border standing row next to the target letter.
+    pub stand_row: u8,
+    /// Effective east border column width of the sampled chat rows (`>= 1`).
+    pub chat_width: u16,
+    /// Ore class of the targeted exposed frontier letter.
+    pub ore: ItemId,
 }
 
 /// A mined strike result targeting either a chat glyph or the west-seam border.
@@ -92,34 +115,73 @@ impl ChatQuarry {
                         hash64: row.hash64,
                         seq_id: self.next_seq,
                         depleted_cols: 0,
+                        prefix_hash: row_prefix_hash(row),
                     });
                 }
                 self.rows = next;
                 return;
             }
         }
-        // Resize / rewrap / major scroll jump: rebuild cleanly, reusing masks
-        // by first unused matching hash where possible.
-        let mut old = self.rows.clone();
-        let mut next = Vec::with_capacity(h);
-        for row in incoming {
-            if let Some(pos) = old.iter().position(|r| r.hash64 == row.hash64) {
-                let matched = old.remove(pos);
-                next.push(matched);
+        // Resize / rewrap / major scroll jump: rebuild cleanly in 2 passes so
+        // exact hashes match first and width-rewrapped lines preserve depletion
+        // via their privacy-safe `prefix_hash`!
+        let mut old: Vec<Option<QuarryRow>> = self.rows.iter().copied().map(Some).collect();
+        let mut next: Vec<Option<QuarryRow>> = vec![None; h];
+
+        // Pass 1: exact row hash matches.
+        for (i, row) in incoming.iter().enumerate() {
+            if let Some(pos) = old
+                .iter()
+                .position(|r| r.is_some_and(|qr| qr.hash64 == row.hash64))
+                && let Some(matched) = old[pos].take()
+            {
+                next[i] = Some(matched);
+            }
+        }
+
+        // Pass 2: prefix hash matches for lines whose tails rewrapped on pane resize.
+        for (i, row) in incoming.iter().enumerate() {
+            if next[i].is_some() {
+                continue;
+            }
+            let pfx = row_prefix_hash(row);
+            if pfx != 0
+                && let Some(pos) = old
+                    .iter()
+                    .position(|r| r.is_some_and(|qr| qr.prefix_hash == pfx))
+                && let Some(mut matched) = old[pos].take()
+            {
+                matched.hash64 = row.hash64;
+                matched.prefix_hash = pfx;
+                next[i] = Some(matched);
+            }
+        }
+
+        // Pass 3: genuinely new lines start undepleted.
+        let mut out = Vec::with_capacity(h);
+        for (i, row) in incoming.iter().enumerate() {
+            if let Some(matched) = next[i] {
+                out.push(matched);
             } else {
                 self.next_seq = self.next_seq.saturating_add(1);
-                next.push(QuarryRow {
+                out.push(QuarryRow {
                     hash64: row.hash64,
                     seq_id: self.next_seq,
                     depleted_cols: 0,
+                    prefix_hash: row_prefix_hash(row),
                 });
             }
         }
-        self.rows = next;
+        self.rows = out;
     }
 
     /// Classify a single chat cell into a raw ore [`ItemId`] using `catalog.ores`.
     pub fn classify_cell(catalog: &Catalog, cell: ChatScanCell) -> Option<ItemId> {
+        // Never mine terminal box-drawing / block-element UI chrome (borders,
+        // scrollbars, or worker sprites painted into a reused test buffer).
+        if matches!(cell.ch, '\u{2500}'..='\u{259F}') {
+            return None;
+        }
         let lower = cell.ch.to_ascii_lowercase();
         let is_non_ascii = !cell.ch.is_ascii();
         let is_digit = cell.ch.is_ascii_digit();
@@ -146,7 +208,314 @@ impl ChatQuarry {
         None
     }
 
-    /// Peek the exact next unmined chat cell `(row_idx, col, ore_id)` that
+    /// Compute `(h, w, solid, reachable)` for the current upper-third chat quarry.
+    /// A cell is `reachable` iff it is empty/depleted and connected via 4-neighbors
+    /// to the open east border (`col = w - 1` or right of a row's letters).
+    fn compute_frontier_grid(
+        &self,
+        incoming: &[ChatScanRow],
+    ) -> (usize, usize, Vec<bool>, Vec<bool>) {
+        let h = incoming.len().min(self.rows.len());
+        if h == 0 {
+            return (0, 0, Vec::new(), Vec::new());
+        }
+        let max_col = incoming
+            .iter()
+            .take(h)
+            .flat_map(|r| r.cells.iter())
+            .map(|c| usize::from(c.col).saturating_add(usize::from(c.width.max(1))))
+            .max()
+            .unwrap_or(1);
+        // Add 1 open margin column on the east edge so every row's rightmost letter
+        // is reachable from the workshop seam.
+        let w = (max_col + 1).clamp(2, 127);
+        let mut solid = vec![false; h * w];
+        for (r_idx, row) in incoming.iter().take(h).enumerate() {
+            let mask = self.rows[r_idx].depleted_cols;
+            for &cell in &row.cells {
+                if cell.col >= 126
+                    || (mask & (1u128 << cell.col)) != 0
+                    || matches!(cell.ch, '\u{2500}'..='\u{259F}')
+                {
+                    continue;
+                }
+                let c = usize::from(cell.col);
+                if c < w {
+                    solid[r_idx * w + c] = true;
+                }
+                if cell.width == 2 && c + 1 < w {
+                    solid[r_idx * w + c + 1] = true;
+                }
+            }
+        }
+        let mut reachable = vec![false; h * w];
+        let mut q = VecDeque::new();
+        for r in 0..h {
+            let idx = r * w + (w - 1);
+            if !solid[idx] {
+                reachable[idx] = true;
+                q.push_back((r, w - 1));
+            }
+        }
+        while let Some((r, c)) = q.pop_front() {
+            let neighbors = [
+                (r.wrapping_sub(1), c, r > 0),
+                (r + 1, c, r + 1 < h),
+                (r, c.wrapping_sub(1), c > 0),
+                (r, c + 1, c + 1 < w),
+            ];
+            for (nr, nc, ok) in neighbors {
+                if !ok {
+                    continue;
+                }
+                let nidx = nr * w + nc;
+                if !solid[nidx] && !reachable[nidx] {
+                    reachable[nidx] = true;
+                    q.push_back((nr, nc));
+                }
+            }
+        }
+        (h, w, solid, reachable)
+    }
+
+    /// Select an exposed-frontier chat cell for `preferred_ore`:
+    /// - Only cells directly adjacent to the east-border flood-fill are mineable
+    ///   (tunneling behind unmined letters is structurally unrepresentable!).
+    /// - If `preferred_ore` is buried behind unmined stone/filler, targets the
+    ///   exposed frontier cell closest to the nearest buried `preferred_ore` so
+    ///   Isako physically digs through stone to reach it.
+    pub fn select_frontier_target(
+        &self,
+        catalog: &Catalog,
+        incoming: &[ChatScanRow],
+        preferred_ore: Option<ItemId>,
+        cur_chat_pos: Option<(u16, u16)>,
+    ) -> Option<FrontierTarget> {
+        let (h, w, _solid, reachable) = self.compute_frontier_grid(incoming);
+        if h == 0 || w == 0 {
+            return None;
+        }
+        let mut exposed: Vec<FrontierTarget> = Vec::new();
+        let mut buried_pref: Vec<(u8, u8)> = Vec::new();
+
+        for (r_idx, row) in incoming.iter().take(h).enumerate() {
+            let mask = self.rows[r_idx].depleted_cols;
+            for &cell in &row.cells {
+                if cell.col >= 126
+                    || (mask & (1u128 << cell.col)) != 0
+                    || matches!(cell.ch, '\u{2500}'..='\u{259F}')
+                {
+                    continue;
+                }
+                let Some(ore) = Self::classify_cell(catalog, cell) else {
+                    continue;
+                };
+                let c = usize::from(cell.col);
+                let cw = usize::from(cell.width.max(1));
+                // Check 4-neighbors around the cell's occupied column(s), preferring east first.
+                let mut stand: Option<(usize, usize)> = None;
+                let east_c = c + cw;
+                if east_c < w && reachable[r_idx * w + east_c] {
+                    stand = Some((east_c, r_idx));
+                } else {
+                    'probe: for dc in 0..cw {
+                        let cc = c + dc;
+                        if cc >= w {
+                            continue;
+                        }
+                        let cands = [
+                            (r_idx.wrapping_sub(1), cc, r_idx > 0),
+                            (r_idx + 1, cc, r_idx + 1 < h),
+                            (r_idx, cc.wrapping_sub(1), cc > 0),
+                            (r_idx, cc + 1, cc + 1 < w),
+                        ];
+                        for (nr, nc, ok) in cands {
+                            if ok && reachable[nr * w + nc] {
+                                stand = Some((nc, nr));
+                                break 'probe;
+                            }
+                        }
+                    }
+                }
+                if let Some((sc, sr)) = stand {
+                    exposed.push(FrontierTarget {
+                        cell_row: r_idx as u8,
+                        cell_col: cell.col,
+                        stand_col: sc.min(126) as u8,
+                        stand_row: sr as u8,
+                        chat_width: w as u16,
+                        ore,
+                    });
+                } else if preferred_ore == Some(ore) {
+                    buried_pref.push((r_idx as u8, cell.col));
+                }
+            }
+        }
+
+        if exposed.is_empty() {
+            return None;
+        }
+        let ref_pos = cur_chat_pos.unwrap_or(((w.saturating_sub(1)) as u16, 0));
+        let dist_to_ref = |t: &FrontierTarget| -> u16 {
+            u16::from(t.stand_col).abs_diff(ref_pos.0) + u16::from(t.stand_row).abs_diff(ref_pos.1)
+        };
+
+        // 1. Prefer an exposed cell matching `preferred_ore` directly.
+        if let Some(best_direct) = exposed
+            .iter()
+            .filter(|t| preferred_ore.is_none() || preferred_ore == Some(t.ore))
+            .min_by_key(|t| (dist_to_ref(t), std::cmp::Reverse(t.cell_col), t.cell_row))
+        {
+            return Some(*best_direct);
+        }
+
+        // 2. If `preferred_ore` is buried behind solid letters, dig the exposed
+        //    frontier cell closest to the nearest buried vein!
+        if !buried_pref.is_empty()
+            && let Some(best_dig) = exposed.iter().min_by_key(|t| {
+                let min_d = buried_pref
+                    .iter()
+                    .map(|&(br, bc)| {
+                        u16::from(t.cell_col.abs_diff(bc)) + u16::from(t.cell_row.abs_diff(br))
+                    })
+                    .min()
+                    .unwrap_or(u16::MAX);
+                (min_d, dist_to_ref(t), std::cmp::Reverse(t.cell_col))
+            })
+        {
+            return Some(*best_dig);
+        }
+
+        // 3. Otherwise chip the nearest exposed frontier letter.
+        exposed
+            .iter()
+            .min_by_key(|t| (dist_to_ref(t), std::cmp::Reverse(t.cell_col), t.cell_row))
+            .copied()
+    }
+
+    /// Advance a worker smoothly (`<= max_steps` tiles) from `from` toward `goal`
+    /// through cleared/empty chat cells without ever teleporting.
+    pub fn step_chat_walk(
+        &self,
+        incoming: &[ChatScanRow],
+        from: (u16, u16),
+        goal: (u16, u16),
+        max_steps: usize,
+    ) -> (u16, u16) {
+        if from == goal || max_steps == 0 {
+            return from;
+        }
+        let (h, w, solid, _) = self.compute_frontier_grid(incoming);
+        if h > 0 && w > 0 {
+            let sr = usize::from(from.1).min(h - 1);
+            let sc = usize::from(from.0).min(w - 1);
+            let gr = usize::from(goal.1).min(h - 1);
+            let gc = usize::from(goal.0).min(w - 1);
+            if sr == gr && sc == gc {
+                return goal;
+            }
+            // BFS from `goal` backwards so we can walk `max_steps` forward from `(sr, sc)`.
+            let mut dist = vec![u16::MAX; h * w];
+            let mut q = VecDeque::new();
+            dist[gr * w + gc] = 0;
+            q.push_back((gr, gc));
+            while let Some((r, c)) = q.pop_front() {
+                let d = dist[r * w + c].saturating_add(1);
+                let neighbors = [
+                    (r.wrapping_sub(1), c, r > 0),
+                    (r + 1, c, r + 1 < h),
+                    (r, c.wrapping_sub(1), c > 0),
+                    (r, c + 1, c + 1 < w),
+                ];
+                for (nr, nc, ok) in neighbors {
+                    if !ok {
+                        continue;
+                    }
+                    let nidx = nr * w + nc;
+                    if (!solid[nidx] || (nr == sr && nc == sc)) && dist[nidx] == u16::MAX {
+                        dist[nidx] = d;
+                        q.push_back((nr, nc));
+                    }
+                }
+            }
+            if dist[sr * w + sc] < u16::MAX {
+                let mut r = sr;
+                let mut c = sc;
+                for _ in 0..max_steps {
+                    if r == gr && c == gc {
+                        break;
+                    }
+                    let cur_d = dist[r * w + c];
+                    let neighbors = [
+                        (r.wrapping_sub(1), c, r > 0),
+                        (r + 1, c, r + 1 < h),
+                        (r, c.wrapping_sub(1), c > 0),
+                        (r, c + 1, c + 1 < w),
+                    ];
+                    if let Some((nr, nc, _)) = neighbors
+                        .into_iter()
+                        .filter(|&(nr, nc, ok)| ok && dist[nr * w + nc] < cur_d)
+                        .min_by_key(|&(nr, nc, _)| dist[nr * w + nc])
+                    {
+                        r = nr;
+                        c = nc;
+                    } else {
+                        break;
+                    }
+                }
+                return (c as u16, r as u16);
+            }
+        }
+        // Fallback: direct clamped Manhattan step (`<= max_steps` tiles total).
+        let mut cx = from.0;
+        let mut cy = from.1;
+        for _ in 0..max_steps {
+            if cx < goal.0 {
+                cx += 1;
+            } else if cx > goal.0 {
+                cx -= 1;
+            } else if cy < goal.1 {
+                cy += 1;
+            } else if cy > goal.1 {
+                cy -= 1;
+            } else {
+                break;
+            }
+        }
+        (cx, cy)
+    }
+
+    /// Mine one specific exposed cell `(row_idx, col)` that a worker has walked up to.
+    pub fn mine_exposed_cell(
+        &mut self,
+        catalog: &Catalog,
+        incoming: &[ChatScanRow],
+        row_idx: u8,
+        col: u8,
+        vein_mult: u8,
+    ) -> Option<MineHit> {
+        let r_idx = usize::from(row_idx);
+        let row = incoming.get(r_idx)?;
+        let qrow = self.rows.get_mut(r_idx)?;
+        if col >= 126 || (qrow.depleted_cols & (1u128 << col)) != 0 {
+            return None;
+        }
+        let &cell = row.cells.iter().find(|c| c.col == col)?;
+        let ore = Self::classify_cell(catalog, cell)?;
+        qrow.depleted_cols |= 1u128 << cell.col;
+        if cell.width == 2 && cell.col + 1 < 127 {
+            qrow.depleted_cols |= 1u128 << (cell.col + 1);
+        }
+        let width_bonus = u32::from(cell.width.max(1));
+        let qty = u32::from(vein_mult.max(1)).saturating_mul(width_bonus);
+        Some(MineHit {
+            item: ore,
+            qty,
+            chat_cell: Some((row_idx, cell.col)),
+        })
+    }
+
+    /// Peek the exact next exposed-frontier chat cell `(row_idx, col, ore_id)` that
     /// [`Self::mine_strike`] would target (returns `None` when chat is quiet or
     /// fully depleted and west-seam deep-bore would be used instead).
     pub fn peek_target_cell(
@@ -155,35 +524,12 @@ impl ChatQuarry {
         incoming: &[ChatScanRow],
         preferred_ore: Option<ItemId>,
     ) -> Option<(u8, u8, ItemId)> {
-        let mut best: Option<(u8, u8, ItemId)> = None;
-        for (r_idx, row) in incoming.iter().enumerate() {
-            let Some(qrow) = self.rows.get(r_idx) else {
-                continue;
-            };
-            for &cell in row.cells.iter().rev() {
-                if cell.col >= 126 {
-                    continue;
-                }
-                if (qrow.depleted_cols & (1u128 << cell.col)) != 0 {
-                    continue;
-                }
-                let Some(ore) = Self::classify_cell(catalog, cell) else {
-                    continue;
-                };
-                if preferred_ore.is_none() || preferred_ore == Some(ore) {
-                    return Some((r_idx as u8, cell.col, ore));
-                }
-                if best.is_none() {
-                    best = Some((r_idx as u8, cell.col, ore));
-                }
-            }
-        }
-        best
+        self.select_frontier_target(catalog, incoming, preferred_ore, None)
+            .map(|t| (t.cell_row, t.cell_col, t.ore))
     }
 
-    /// Extract ore matching `preferred_ore` (or any unmined glyph if `None`)
-    /// from the visible chat rows; falls back cleanly to the west-seam
-    /// sub-strata deep-bore when chat is quiet or depleted.
+    /// Extract ore from the exposed chat frontier (or west-seam sub-strata
+    /// deep-bore when chat is quiet or depleted).
     pub fn mine_strike(
         &mut self,
         catalog: &Catalog,
@@ -192,53 +538,17 @@ impl ChatQuarry {
         vein_mult: u8,
         deep_bore_q8: u16,
     ) -> Option<MineHit> {
-        // 1. Scan visible chat rows nearest the west workshop border (rightmost
-        //    chat cols first, matching Isako reaching across the `│` seam).
-        let mut best: Option<(usize, ChatScanCell, ItemId)> = None;
-        for (r_idx, row) in incoming.iter().enumerate() {
-            let Some(qrow) = self.rows.get(r_idx) else {
-                continue;
-            };
-            for &cell in row.cells.iter().rev() {
-                if cell.col >= 126 {
-                    continue;
-                }
-                if (qrow.depleted_cols & (1u128 << cell.col)) != 0 {
-                    continue;
-                }
-                let Some(ore) = Self::classify_cell(catalog, cell) else {
-                    continue;
-                };
-                if preferred_ore.is_none() || preferred_ore == Some(ore) {
-                    best = Some((r_idx, cell, ore));
-                    break;
-                }
-                if best.is_none() {
-                    best = Some((r_idx, cell, ore));
-                }
-            }
-            if best
-                .as_ref()
-                .is_some_and(|(_, _, o)| preferred_ore == Some(*o))
-            {
-                break;
-            }
-        }
-
-        if let Some((r_idx, cell, ore)) = best {
-            if let Some(qrow) = self.rows.get_mut(r_idx) {
-                qrow.depleted_cols |= 1u128 << cell.col;
-                if cell.width == 2 && cell.col + 1 < 127 {
-                    qrow.depleted_cols |= 1u128 << (cell.col + 1);
-                }
-            }
-            let width_bonus = u32::from(cell.width.max(1));
-            let qty = u32::from(vein_mult.max(1)).saturating_mul(width_bonus);
-            return Some(MineHit {
-                item: ore,
-                qty,
-                chat_cell: Some((r_idx as u8, cell.col)),
-            });
+        // 1. Respect the exposed east-border frontier (never tunnel behind unmined letters!).
+        if let Some(target) = self.select_frontier_target(catalog, incoming, preferred_ore, None)
+            && let Some(hit) = self.mine_exposed_cell(
+                catalog,
+                incoming,
+                target.cell_row,
+                target.cell_col,
+                vein_mult,
+            )
+        {
+            return Some(hit);
         }
 
         // 2. Quiet-chat west-seam sub-strata deep-bore fallback.
@@ -354,6 +664,20 @@ pub fn scan_lines(lines: &[&str]) -> Vec<ChatScanRow> {
             }
         })
         .collect()
+}
+
+fn row_prefix_hash(row: &ChatScanRow) -> u64 {
+    if row.cells.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for cell in row.cells.iter().take(8) {
+        for b in (cell.ch as u32).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
 }
 
 fn find_scroll_delta(prev: &[QuarryRow], curr: &[ChatScanRow]) -> Option<usize> {

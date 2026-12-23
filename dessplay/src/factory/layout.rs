@@ -98,8 +98,52 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
     // immediately match the real viewport scale (e.g. initial small terminal < 56x24).
     world.try_switch_scale_if_empty(catalog, GridScale::for_size(vw, vh));
 
-    // Check if any placed non-workbench entity falls outside the shrunk viewport.
+    // Keep Living Space + alcove_workbench cleanly on-screen when the viewport shrinks
+    // (e.g. user widens the chat pane) instead of leaving them half off-screen!
     let wb = catalog.starter_kit.workbench_machine;
+    if world.zones.living.right() > vw || world.zones.living.bottom() > vh {
+        let next_zones = compute_zones(catalog, vw, vh, world.room_tier);
+        let living_hits_machine = world.machines.values().any(|m| {
+            if m.kind == wb {
+                return false;
+            }
+            let sz = catalog.machine(m.kind).effective_size(world.scale);
+            let mr = Rect::new(m.pos.x, m.pos.y, u16::from(sz.0), u16::from(sz.1));
+            rects_overlap(mr, next_zones.living)
+        });
+        if !living_hits_machine {
+            world.zones = next_zones;
+            world.relocate_workbench_into_living(catalog);
+        } else {
+            world.shrink_ticks = world.shrink_ticks.saturating_add(1);
+            if world.shrink_ticks >= 8 {
+                let mut to_evac: Vec<Pos> = Vec::new();
+                for m in world.machines.values() {
+                    if m.kind == wb {
+                        continue;
+                    }
+                    let sz = catalog.machine(m.kind).effective_size(world.scale);
+                    let mr = Rect::new(m.pos.x, m.pos.y, u16::from(sz.0), u16::from(sz.1));
+                    if rects_overlap(mr, next_zones.living)
+                        || m.pos.x + u16::from(sz.0) > vw
+                        || m.pos.y + u16::from(sz.1) > vh
+                    {
+                        to_evac.push(m.pos);
+                    }
+                }
+                for p in to_evac {
+                    world.ghosts.insert(p, GhostOp::DeconstructSurface);
+                    world.record_ghost_pos(p);
+                }
+                world.zones = next_zones;
+                world.relocate_workbench_into_living(catalog);
+                world.shrink_ticks = 0;
+                return;
+            }
+        }
+    }
+
+    // Check if any placed non-workbench entity falls outside the shrunk viewport.
     let clipped = world.machines.values().any(|m| {
         if m.kind == wb {
             return false;
@@ -124,6 +168,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
             }
             for p in to_evac {
                 world.ghosts.insert(p, GhostOp::DeconstructSurface);
+                world.record_ghost_pos(p);
             }
             world.shrink_ticks = 0;
         }
@@ -194,11 +239,24 @@ pub fn plan_blueprint(
     // Stage 3B: Orthogonal underfloor kinetic shaft pass (0% belt conflict!).
     let (shaft_ghosts, drive_cells) = route_kinetic_shafts(catalog, world, &nodes, &placements);
 
-    // Stage 4: Diff into world-owned ghosts (preserving already-built machines/tiles).
+    // Stage 4: Diff into world-owned ghosts in upstream->downstream order,
+    // clamping `chalk_revealed` to pre-existing ghosts so newly queued tiles
+    // NEVER snap onto screen instantaneously (strictly +1 tile/tick reveal!).
+    world.prune_ghost_order();
+    let prev_existing = world.total_ghosts();
+    world.chalk_revealed = world.chalk_revealed.min(prev_existing as u16);
+
     let mut emitted = 0usize;
+    // 4a. Generators first.
     for (idx, pos_opt) in placements.iter().enumerate() {
         let Some(pos) = *pos_opt else { continue };
         let node = &nodes[idx];
+        if !matches!(
+            catalog.machine(node.kind).behavior,
+            MachineBehavior::Generator { .. }
+        ) {
+            continue;
+        }
         let already_there = world
             .machines
             .values()
@@ -212,10 +270,43 @@ pub fn plan_blueprint(
                     target_ore: node.target_ore,
                 },
             );
+            world.record_ghost_pos(pos);
             emitted += 1;
         }
     }
 
+    // 4b. Underfloor kinetic shafts in routed path order.
+    emitted += emit_kinetic_shaft_ghosts(world, shaft_ghosts, &drive_cells);
+
+    // 4c. Remaining processors, storage, and miners.
+    for (idx, pos_opt) in placements.iter().enumerate() {
+        let Some(pos) = *pos_opt else { continue };
+        let node = &nodes[idx];
+        if matches!(
+            catalog.machine(node.kind).behavior,
+            MachineBehavior::Generator { .. }
+        ) {
+            continue;
+        }
+        let already_there = world
+            .machines
+            .values()
+            .any(|m| m.pos == pos && m.kind == node.kind);
+        if !already_there && world.can_place_machine(catalog, node.kind, pos) {
+            world.ghosts.insert(
+                pos,
+                GhostOp::BuildMachine {
+                    kind: node.kind,
+                    recipe: node.recipe,
+                    target_ore: node.target_ore,
+                },
+            );
+            world.record_ghost_pos(pos);
+            emitted += 1;
+        }
+    }
+
+    // 4d. Surface belts & tunnels in exact upstream->downstream A* path order!
     for (pos, ghost) in belt_ghosts {
         let already_belt = matches!(
             world.cell(pos).map(|c| c.surface),
@@ -230,14 +321,9 @@ pub fn plan_blueprint(
             && !world.ghosts.contains_key(&pos)
         {
             world.ghosts.insert(pos, ghost);
+            world.record_ghost_pos(pos);
             emitted += 1;
         }
-    }
-
-    emitted += emit_kinetic_shaft_ghosts(world, shaft_ghosts, &drive_cells);
-
-    if emitted > 0 {
-        world.chalk_revealed = world.chalk_revealed.min(world.total_ghosts() as u16);
     }
 
     LayoutReport {
@@ -492,7 +578,7 @@ fn route_surface_nets(
     nets: &[PlannedNet],
     blocked: &[bool],
     belt_item: ItemId,
-) -> (BTreeMap<Pos, GhostOp>, usize, usize) {
+) -> (Vec<(Pos, GhostOp)>, usize, usize) {
     let w = world.width;
     let h = world.height;
     let n_cells = usize::from(w) * usize::from(h);
@@ -623,8 +709,9 @@ fn route_surface_nets(
         }
     }
 
-    // Materialize conflict-free belt & tunnel ghosts.
-    let mut ghosts: BTreeMap<Pos, GhostOp> = BTreeMap::new();
+    // Materialize conflict-free belt & tunnel ghosts in exact upstream->downstream path order.
+    let mut ghosts: Vec<(Pos, GhostOp)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<Pos> = std::collections::BTreeSet::new();
     let mut routed = 0usize;
     let mut deferred = 0usize;
 
@@ -653,31 +740,40 @@ fn route_surface_nets(
                 }
                 if exit_i < path.len() {
                     let span = pos.manhattan(path[exit_i].0).min(6) as u8;
-                    ghosts.insert(
-                        pos,
-                        GhostOp::BuildTunnel {
-                            dir,
-                            role: TunnelRole::Entry,
-                            span,
-                        },
-                    );
-                    ghosts.insert(
-                        path[exit_i].0,
-                        GhostOp::BuildTunnel {
-                            dir,
-                            role: TunnelRole::Exit,
-                            span,
-                        },
-                    );
+                    if seen.insert(pos) {
+                        ghosts.push((
+                            pos,
+                            GhostOp::BuildTunnel {
+                                dir,
+                                role: TunnelRole::Entry,
+                                span,
+                            },
+                        ));
+                    }
+                    if seen.insert(path[exit_i].0) {
+                        ghosts.push((
+                            path[exit_i].0,
+                            GhostOp::BuildTunnel {
+                                dir,
+                                role: TunnelRole::Exit,
+                                span,
+                            },
+                        ));
+                    }
                     i = exit_i + 1;
                     continue;
                 }
             }
-            ghosts.entry(pos).or_insert(GhostOp::BuildBelt {
-                dir,
-                tier: belt_tier,
-                backing_item: belt_item,
-            });
+            if seen.insert(pos) {
+                ghosts.push((
+                    pos,
+                    GhostOp::BuildBelt {
+                        dir,
+                        tier: belt_tier,
+                        backing_item: belt_item,
+                    },
+                ));
+            }
             i += 1;
         }
     }
@@ -841,13 +937,16 @@ pub fn repair_disconnected_kinetics(catalog: &Catalog, world: &mut World) -> usi
             placements.push(Some(m.pos));
         }
     }
+    world.prune_ghost_order();
+    let prev_existing = world.total_ghosts();
+    world.chalk_revealed = world.chalk_revealed.min(prev_existing as u16);
     let (shafts, drives) = route_kinetic_shafts(catalog, world, &nodes, &placements);
     emit_kinetic_shaft_ghosts(world, shafts, &drives)
 }
 
 fn emit_kinetic_shaft_ghosts(
     world: &mut World,
-    shaft_ghosts: BTreeMap<Pos, (bool, bool)>,
+    shaft_ghosts: Vec<(Pos, (bool, bool))>,
     drive_cells: &std::collections::BTreeSet<Pos>,
 ) -> usize {
     let mut emitted = 0usize;
@@ -877,6 +976,7 @@ fn emit_kinetic_shaft_ghosts(
                     world
                         .kinetic_ghosts
                         .insert(pos, GhostOp::BuildShaft { horiz, vert });
+                    world.record_ghost_pos(pos);
                     emitted += 1;
                 }
             }
@@ -886,6 +986,8 @@ fn emit_kinetic_shaft_ghosts(
     emitted
 }
 
+type ShaftPlan = (Vec<(Pos, (bool, bool))>, std::collections::BTreeSet<Pos>);
+
 /// Stage 3B (~65 LOC): Route underfloor `KineticTile` shafts connecting every
 /// kinetic machine's exact declared `kinetic_port` (`rel`, `dir`) to the nearest
 /// `Generator` `kinetic_port` (0% belt conflict, 0 off-by-one corner stubs!).
@@ -894,8 +996,17 @@ fn route_kinetic_shafts(
     world: &World,
     nodes: &[PlannedNode],
     placements: &[Option<Pos>],
-) -> (BTreeMap<Pos, (bool, bool)>, std::collections::BTreeSet<Pos>) {
+) -> ShaftPlan {
     let mut shafts: BTreeMap<Pos, (bool, bool)> = BTreeMap::new();
+    let mut order: Vec<Pos> = Vec::new();
+    let mut push_shaft = |map: &mut BTreeMap<Pos, (bool, bool)>, p: Pos, h: bool, v: bool| {
+        if !map.contains_key(&p) {
+            order.push(p);
+        }
+        let e = map.entry(p).or_insert((false, false));
+        e.0 |= h;
+        e.1 |= v;
+    };
     let mut drive_cells: std::collections::BTreeSet<Pos> = std::collections::BTreeSet::new();
     let mut gen_ports: Vec<(Pos, Dir)> = Vec::new();
     let mut cons_ports: Vec<(Pos, Dir)> = Vec::new();
@@ -927,7 +1038,7 @@ fn route_kinetic_shafts(
         }
     }
     if gen_ports.is_empty() || cons_ports.is_empty() {
-        return (shafts, drive_cells);
+        return (Vec::new(), drive_cells);
     }
 
     // Seed targets ONLY with each generator's exact kinetic exit cell (never arbitrary corners!)
@@ -935,11 +1046,11 @@ fn route_kinetic_shafts(
     let mut targets: Vec<Pos> = Vec::new();
     for &(gext, gdir) in &gen_ports {
         if !world.zones.living.contains(gext) {
-            let e = shafts.entry(gext).or_insert((false, false));
-            match gdir {
-                Dir::North | Dir::South => e.1 = true,
-                Dir::East | Dir::West => e.0 = true,
-            }
+            let (h, v) = match gdir {
+                Dir::North | Dir::South => (false, true),
+                Dir::East | Dir::West => (true, false),
+            };
+            push_shaft(&mut shafts, gext, h, v);
             targets.push(gext);
         }
     }
@@ -960,13 +1071,11 @@ fn route_kinetic_shafts(
             continue;
         }
         // Stamp the consumer's exact entry tile with the axis connecting into its kinetic port!
-        {
-            let e = shafts.entry(cext).or_insert((false, false));
-            match cdir {
-                Dir::North | Dir::South => e.1 = true,
-                Dir::East | Dir::West => e.0 = true,
-            }
-        }
+        let (ch, cv) = match cdir {
+            Dir::North | Dir::South => (false, true),
+            Dir::East | Dir::West => (true, false),
+        };
+        push_shaft(&mut shafts, cext, ch, cv);
         let nearest = targets
             .iter()
             .copied()
@@ -977,8 +1086,7 @@ fn route_kinetic_shafts(
         let will_move_y = cur.y != nearest.y;
 
         if will_move_x {
-            let e = shafts.entry(cur).or_insert((false, false));
-            e.0 = true;
+            push_shaft(&mut shafts, cur, true, false);
         }
         // Walk horizontally first (crossing freely under belts!).
         while cur.x != nearest.x {
@@ -989,20 +1097,16 @@ fn route_kinetic_shafts(
             };
             cur = Pos::new(next_x, cur.y);
             if !world.zones.living.contains(cur) {
-                let e = shafts.entry(cur).or_insert((false, false));
-                e.0 = true;
+                push_shaft(&mut shafts, cur, true, false);
                 targets.push(cur);
             }
         }
         // Mark the L-bend corner with BOTH horiz and vert so it renders cleanly as a junction!
         if will_move_x && will_move_y && !world.zones.living.contains(cur) {
-            let e = shafts.entry(cur).or_insert((false, false));
-            e.0 = true;
-            e.1 = true;
+            push_shaft(&mut shafts, cur, true, true);
         }
-        if will_move_y && !world.zones.living.contains(cur) {
-            let e = shafts.entry(cur).or_insert((false, false));
-            e.1 = true;
+        if will_move_y {
+            push_shaft(&mut shafts, cur, false, true);
         }
         // Walk vertically to target.
         while cur.y != nearest.y {
@@ -1013,8 +1117,7 @@ fn route_kinetic_shafts(
             };
             cur = Pos::new(cur.x, next_y);
             if !world.zones.living.contains(cur) {
-                let e = shafts.entry(cur).or_insert((false, false));
-                e.1 = true;
+                push_shaft(&mut shafts, cur, false, true);
                 targets.push(cur);
             }
         }
@@ -1023,17 +1126,16 @@ fn route_kinetic_shafts(
             && !world.zones.living.contains(nearest)
             && (will_move_x || will_move_y)
         {
-            let e = shafts.entry(nearest).or_insert((false, false));
-            if will_move_y {
-                e.1 = true;
-            } else {
-                e.0 = true;
-            }
+            push_shaft(&mut shafts, nearest, !will_move_y, will_move_y);
         }
         targets.push(cext);
     }
 
-    (shafts, drive_cells)
+    let ordered: Vec<(Pos, (bool, bool))> = order
+        .into_iter()
+        .filter_map(|p| shafts.get(&p).copied().map(|axes| (p, axes)))
+        .collect();
+    (ordered, drive_cells)
 }
 
 fn find_port_tile(

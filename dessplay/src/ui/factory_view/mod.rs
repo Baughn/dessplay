@@ -143,7 +143,7 @@ pub fn render_sim_frame(
     truecolor: bool,
 ) {
     let out = sim.snapshot_view();
-    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor, false);
+    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor, false, false);
 }
 
 /// Comparison key for [`RemoteSyncSnapshot`] excluding `shared_now_sec`, so
@@ -238,6 +238,10 @@ pub struct FactoryOverlay {
     /// First monotonic `now` value observed from `shell.rs` (anchored so
     /// switching to Isako mid-session doesn't jump timestamps forward).
     monotonic_origin_ms: Option<u64>,
+    /// Last workshop X position of Isako (drives upright left/right facing).
+    last_isako_x: Option<u16>,
+    /// Whether Isako is currently facing left (`═▜`) vs right (`▛═`).
+    isako_facing_left: bool,
 }
 
 impl FactoryOverlay {
@@ -261,6 +265,8 @@ impl FactoryOverlay {
             last_remote_apply_ms: 0,
             wall_origin_ms: current_unix_ms(),
             monotonic_origin_ms: None,
+            last_isako_x: None,
+            isako_facing_left: false,
         })
     }
 
@@ -279,6 +285,8 @@ impl FactoryOverlay {
             last_remote_apply_ms: 0,
             wall_origin_ms: current_unix_ms(),
             monotonic_origin_ms: None,
+            last_isako_x: None,
+            isako_facing_left: false,
         })
     }
 
@@ -406,12 +414,23 @@ impl FactoryOverlay {
             self.last_step_ms = Some(now);
         }
 
+        if let Some(isako) = out.workers.iter().find(|w| w.kind == WorkerKind::Isako) {
+            if let Some(prev_x) = self.last_isako_x {
+                if isako.pos.x < prev_x {
+                    self.isako_facing_left = true;
+                } else if isako.pos.x > prev_x {
+                    self.isako_facing_left = false;
+                }
+            }
+            self.last_isako_x = Some(isako.pos.x);
+        }
+
         let isako_chat = (!view.chat_mining_paused && !chat_band.is_empty())
             .then(|| {
                 out.workers
                     .iter()
                     .find(|w| w.kind == WorkerKind::Isako)
-                    .and_then(|w| w.chat_pos.map(|pos| (pos, w.busy)))
+                    .and_then(|w| w.chat_pos.map(|pos| (pos, w.busy, w.carrying)))
             })
             .flatten();
 
@@ -423,6 +442,7 @@ impl FactoryOverlay {
             view.focus_punch,
             view.truecolor,
             isako_chat.is_some(),
+            self.isako_facing_left,
         );
 
         if !view.chat_mining_paused {
@@ -434,12 +454,17 @@ impl FactoryOverlay {
                 &view.chat_skip_rects,
                 view.truecolor,
             );
-            if let Some((chat_pos, busy)) = isako_chat {
+            if let Some((chat_pos, busy, carrying)) = isako_chat {
+                let carried_code = carrying.map(|id| {
+                    let def = self.sim.catalog.item(id);
+                    (def.code, render::item_color(&def.color, view.truecolor))
+                });
                 chat_fx::paint_chat_isako(
                     buf,
                     chat_band,
                     chat_pos,
                     busy,
+                    carried_code,
                     (self.sim.world.tick & 1) == 1,
                     &view.chat_skip_rects,
                     view.truecolor,
@@ -600,7 +625,7 @@ mod tests {
                 .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
                 .map(|(x, y)| frame_buf.cell((x, y)).unwrap().symbol())
                 .collect();
-            if band_text.contains("╭═") {
+            if band_text.contains("▛═") || band_text.contains("═▜") {
                 saw_isako_in_chat = true;
             }
             last_buf = frame_buf;
@@ -610,7 +635,8 @@ mod tests {
             .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let sym = last_buf.cell((x, y)).unwrap().symbol();
-                !sym.trim().is_empty() && !matches!(sym, "╭" | "═" | "▐" | "/" | "\\" | "." | "*")
+                !sym.trim().is_empty()
+                    && !matches!(sym, "▛" | "▜" | "═" | "▐" | "<" | ">" | "─" | "│" | "*")
             })
             .count();
         assert!(
@@ -1010,16 +1036,11 @@ mod tests {
         let chat = Rect::new(0, 0, 42, 34);
         let canvas = Rect::new(42, 0, 78, 34);
         let punch = Rect::new(42, 24, 78, 10);
-        for (i, line) in [
+        let chat_lines = [
             "kim: iron copper coal stone!",
             "nero: 1080p WHAT?! smelter!",
             "baughn: windmill belts cogs!",
-        ]
-        .iter()
-        .enumerate()
-        {
-            buf.set_string(chat.x + 1, chat.y + 1 + i as u16, line, Style::default());
-        }
+        ];
         for y in punch.top()..punch.bottom() {
             buf.set_string(
                 punch.x,
@@ -1045,8 +1066,35 @@ mod tests {
             chat_skip_rects: Vec::new(),
             truecolor: true,
         };
-        for step in 0..800u64 {
+        for step in 0..1_600u64 {
+            // Clear and redraw underlying chat lines each frame (matching real
+            // Ui::draw) so strike sparks / Isako never get re-scanned next tick.
+            for y in (chat.y + 1)..(chat.y + 1 + chat_lines.len() as u16) {
+                for x in (chat.x + 1)..chat.right().saturating_sub(1) {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.set_symbol(" ");
+                    }
+                }
+            }
+            for (i, line) in chat_lines.iter().enumerate() {
+                buf.set_string(chat.x + 1, chat.y + 1 + i as u16, line, Style::default());
+            }
             overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
+            if step == 4 {
+                // Early tick: verify progressive blueprint ghost shows labeled `SML` box.
+                let early: String = (canvas.top()..canvas.bottom())
+                    .map(|y| {
+                        (canvas.left()..canvas.right())
+                            .map(|x| buf.cell((x, y)).unwrap().symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    early.contains("SML") && early.contains('░'),
+                    "blueprint ghost should display labeled chalk box (SML + ░):\n{early}"
+                );
+            }
         }
         assert_eq!(
             overlay.sim().grid_scale(),
@@ -1095,6 +1143,136 @@ mod tests {
         assert_eq!(
             before_punch, after_punch,
             "Recent constructions pane must respect focus_punch"
+        );
+    }
+
+    #[test]
+    fn recent_builds_pane_stays_visible_after_shrinking_viewport_width() {
+        let total = Rect::new(0, 0, 120, 34);
+        let chat_wide = Rect::new(0, 0, 42, 34);
+        let canvas_wide = Rect::new(42, 0, 78, 34);
+        let mut overlay = FactoryOverlay::new(0x0001_5A40).unwrap();
+
+        let mut buf = Buffer::empty(total);
+        let wide_view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas: canvas_wide,
+            focus_punch: None,
+            chat: chat_wide,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        for step in 0..8u64 {
+            overlay.paint(&mut buf, &wide_view, step * SIM_TICK_MS);
+        }
+
+        // User widens chat pane so right-column canvas shrinks from 78×34 → 46×34.
+        let chat_wider = Rect::new(0, 0, 74, 34);
+        let canvas_shrunk = Rect::new(74, 0, 46, 34);
+        let mut shrunk_buf = Buffer::empty(total);
+        let shrunk_view = FactoryView {
+            canvas: canvas_shrunk,
+            chat: chat_wider,
+            ..wide_view
+        };
+        overlay.paint(&mut shrunk_buf, &shrunk_view, 8 * SIM_TICK_MS + 10);
+
+        let rendered: String = (canvas_shrunk.top()..canvas_shrunk.bottom())
+            .map(|y| {
+                (canvas_shrunk.left()..canvas_shrunk.right())
+                    .map(|x| shrunk_buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Recent"),
+            "Recent pane must remain visible inside shrunk 46x34 canvas:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn resize_repaint_without_sim_step_preserves_mined_chat_holes() {
+        let total = Rect::new(0, 0, 120, 30);
+        let chat_narrow = Rect::new(0, 0, 40, 28);
+        let canvas_wide = Rect::new(40, 0, 80, 28);
+        let chat_lines = [
+            "kim: episode 03 is 1080p WHAT?!",
+            "nero: iron copper coal stone!",
+            "baughn: build the smelter now!",
+            "quickshot: lol nice transition",
+        ];
+        let make_buf = |chat: Rect| {
+            let mut b = Buffer::empty(total);
+            for (i, line) in chat_lines.iter().enumerate() {
+                b.set_string(chat.x + 1, chat.y + 1 + i as u16, line, Style::default());
+            }
+            b
+        };
+
+        let mut overlay = FactoryOverlay::new(7).unwrap();
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas: canvas_wide,
+            focus_punch: None,
+            chat: chat_narrow,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        for step in 0..80u64 {
+            let mut b = make_buf(chat_narrow);
+            overlay.paint(&mut b, &view, step * SIM_TICK_MS);
+        }
+        let masks_before: u32 = overlay
+            .sim()
+            .quarry
+            .depleted_masks()
+            .iter()
+            .map(|m| m.count_ones())
+            .sum();
+        assert!(masks_before > 0, "expected mined letters before resize");
+
+        // User widens chat pane (40 → 54) and triggers a non-stepped resize repaint (+10 ms).
+        let chat_wider = Rect::new(0, 0, 54, 28);
+        let canvas_shrunk = Rect::new(54, 0, 66, 28);
+        let resized_view = FactoryView {
+            canvas: canvas_shrunk,
+            chat: chat_wider,
+            ..view
+        };
+        let mut resized_buf = make_buf(chat_wider);
+        overlay.paint(&mut resized_buf, &resized_view, 80 * SIM_TICK_MS + 10);
+
+        let masks_after: u32 = overlay
+            .sim()
+            .quarry
+            .depleted_masks()
+            .iter()
+            .map(|m| m.count_ones())
+            .sum();
+        assert_eq!(
+            masks_before, masks_after,
+            "widening chat without rewrapping lines must preserve every depleted mask bit"
+        );
+
+        let band = chat_fx::upper_third_inner(chat_wider);
+        let orig_buf = make_buf(chat_wider);
+        let erased_count = (band.top()..band.bottom())
+            .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                !orig_buf.cell((x, y)).unwrap().symbol().trim().is_empty()
+                    && resized_buf.cell((x, y)).unwrap().symbol() == " "
+            })
+            .count();
+        assert!(
+            erased_count > 0,
+            "non-stepped resize repaint must still render mined chat holes"
         );
     }
 }

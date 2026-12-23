@@ -94,6 +94,9 @@ pub struct WorkerView {
     /// When actively mining a live upper-third chat cell, its `(col, row)` inside
     /// the chat inner area so `ui/factory_view` draws Isako directly inside chat!
     pub chat_pos: Option<(u16, u16)>,
+    /// Visible item currently carried in-hand / hauled (for rendering `ItemDef::code`
+    /// above Isako's hands and above carrying Mojos).
+    pub carrying: Option<ItemId>,
     /// True iff currently inside `zones.living` (drives `easel` ↔ Unicode threshold switch!).
     pub in_living: bool,
     /// True iff actively executing a hand-craft, mining strike, or build task.
@@ -455,6 +458,56 @@ impl FactorySim {
         &self.world.kinetic_ghosts
     }
 
+    /// Progressively revealed ghosts (at most `world.chalk_revealed`, advancing
+    /// strictly `+1` tile/tick in upstream→downstream emission order across both
+    /// kinetic and surface planes).
+    pub fn revealed_ghosts(&self) -> Vec<(Pos, &GhostOp)> {
+        let limit = usize::from(self.world.chalk_revealed).min(self.world.total_ghosts());
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit);
+        let mut emitted_k = std::collections::BTreeSet::new();
+        let mut emitted_s = std::collections::BTreeSet::new();
+
+        for &pos in &self.world.ghost_order {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(kg) = self.world.kinetic_ghosts.get(&pos) {
+                out.push((pos, kg));
+                emitted_k.insert(pos);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            if let Some(sg) = self.world.ghosts.get(&pos) {
+                out.push((pos, sg));
+                emitted_s.insert(pos);
+            }
+        }
+        // Fallback for any ghost inserted directly outside `plan_blueprint` (e.g. unit tests).
+        if out.len() < limit {
+            for (&pos, kg) in &self.world.kinetic_ghosts {
+                if out.len() >= limit {
+                    break;
+                }
+                if emitted_k.insert(pos) {
+                    out.push((pos, kg));
+                }
+            }
+            for (&pos, sg) in &self.world.ghosts {
+                if out.len() >= limit {
+                    break;
+                }
+                if emitted_s.insert(pos) {
+                    out.push((pos, sg));
+                }
+            }
+        }
+        out
+    }
+
     /// Read-only access to active kinetic network summaries.
     pub fn networks(&self) -> &[KineticNetworkInfo] {
         &self.world.networks
@@ -521,22 +574,62 @@ impl FactorySim {
             .brain
             .workers
             .iter()
-            .map(|w| WorkerView {
-                id: w.id,
-                kind: w.kind,
-                pos: w.pos,
-                chat_pos: w.active_chat_pos,
-                in_living: self.world.zones.living.contains(w.pos),
-                busy: w.active_craft.is_some()
-                    || matches!(
+            .map(|w| {
+                let carrying = if w.kind == WorkerKind::Mojo {
+                    w.inventory
+                        .iter()
+                        .max_by_key(|&(_, &q)| q)
+                        .map(|(&id, _)| id)
+                } else {
+                    // For Isako: show the item she is actively transferring/building,
+                    // or her highest-count carried item while walking/mining (hands free on Rest).
+                    let active_task_item = w.stack.iter().rev().take(2).find_map(|t| match t {
+                        crate::factory::brain::Task::Transfer { item, delta, .. }
+                            if *delta > 0 && w.count(*item) > 0 =>
+                        {
+                            Some(*item)
+                        }
+                        crate::factory::brain::Task::PlaceGhost { pos, .. } => self
+                            .world
+                            .kinetic_ghosts
+                            .get(pos)
+                            .or_else(|| self.world.ghosts.get(pos))
+                            .and_then(|g| g.required_item(&self.catalog))
+                            .filter(|&id| w.count(id) > 0),
+                        _ => None,
+                    });
+                    if active_task_item.is_some() {
+                        active_task_item
+                    } else if matches!(
                         w.stack.last(),
-                        Some(
-                            crate::factory::brain::Task::MineChat { .. }
-                                | crate::factory::brain::Task::HandCraft { .. }
-                                | crate::factory::brain::Task::PlaceGhost { .. }
-                                | crate::factory::brain::Task::RemoveEntity { .. }
-                        )
-                    ),
+                        Some(crate::factory::brain::Task::Rest { .. })
+                    ) {
+                        None
+                    } else {
+                        w.inventory
+                            .iter()
+                            .max_by_key(|&(_, &q)| q)
+                            .map(|(&id, _)| id)
+                    }
+                };
+                WorkerView {
+                    id: w.id,
+                    kind: w.kind,
+                    pos: w.pos,
+                    chat_pos: w.active_chat_pos,
+                    carrying,
+                    in_living: self.world.zones.living.contains(w.pos),
+                    busy: w.active_craft.is_some()
+                        || matches!(
+                            w.stack.last(),
+                            Some(
+                                crate::factory::brain::Task::MineChat { .. }
+                                    | crate::factory::brain::Task::HandCraft { .. }
+                                    | crate::factory::brain::Task::PlaceGhost { .. }
+                                    | crate::factory::brain::Task::RemoveEntity { .. }
+                            )
+                        ),
+                }
             })
             .collect();
 

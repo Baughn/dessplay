@@ -281,12 +281,16 @@ impl Brain {
     ) {
         self.bark_cooldown = self.bark_cooldown.saturating_sub(1);
 
-        // Advance chalk reveal sweep cursor smoothly across both ghost planes.
+        // Advance chalk reveal sweep cursor strictly +1 tile per tick across both
+        // ghost planes (and reset cleanly to 0 whenever no ghosts remain).
         let total_ghosts = world.total_ghosts();
-        if usize::from(world.chalk_revealed) < total_ghosts {
+        if total_ghosts == 0 {
+            world.chalk_revealed = 0;
+            world.ghost_order.clear();
+        } else if usize::from(world.chalk_revealed) < total_ghosts {
             world.chalk_revealed = world
                 .chalk_revealed
-                .saturating_add(2)
+                .saturating_add(1)
                 .min(total_ghosts as u16);
         }
 
@@ -1271,7 +1275,7 @@ impl Brain {
             w.stack.push(Task::MineChat {
                 target_ore: Some(item),
                 ores_needed,
-                ticks_budget: 96,
+                ticks_budget: 160,
                 cooldown: 0,
             });
             w.stack.push(Task::MoveTo(mine_pos));
@@ -1696,7 +1700,30 @@ impl Brain {
                 cooldown,
             } => {
                 self.recent_mine_ticks = self.recent_mine_ticks.saturating_add(1);
-                if ticks_budget <= 1 {
+                let tool = self.workers[wid]
+                    .equipped_tool
+                    .and_then(|it| catalog.tool_by_item(it));
+                let mine_ticks = tool.map_or(3, |t| t.mine_ticks);
+                let vein_mult = tool.map_or(1, |t| t.vein_mult);
+                let deep_bore_q8 = tool.map_or(128, |t| t.deep_bore_q8.saturating_mul(4).max(128));
+
+                // Smoothly walk back to the east chat border when done or out of budget!
+                if ores_needed == 0 || ticks_budget <= 1 {
+                    if let Some(cur) = self.workers[wid].active_chat_pos {
+                        let exit_x = chat_rows
+                            .iter()
+                            .flat_map(|r| r.cells.iter())
+                            .map(|c| u16::from(c.col) + u16::from(c.width.max(1)))
+                            .max()
+                            .unwrap_or(cur.0);
+                        if cur.0 < exit_x {
+                            let next = quarry.step_chat_walk(chat_rows, cur, (exit_x, cur.1), 2);
+                            self.workers[wid].active_chat_pos = Some(next);
+                            if next.0 < exit_x {
+                                return;
+                            }
+                        }
+                    }
                     self.workers[wid].active_chat_pos = None;
                     self.workers[wid].stack.pop();
                     return;
@@ -1707,15 +1734,93 @@ impl Brain {
                 {
                     *b -= 1;
                 }
-                // Keep Isako visibly inside the upper-third chat box aimed at the next
-                // unmined letter between pickaxe swings (None if west-seam fallback).
-                if let Some((r_idx, col, _)) =
-                    quarry.peek_target_cell(catalog, chat_rows, target_ore)
+
+                // Target an exposed east-frontier cell in upper-third chat (never tunneling!).
+                let cur_cp = self.workers[wid].active_chat_pos;
+                if let Some(target) =
+                    quarry.select_frontier_target(catalog, chat_rows, target_ore, cur_cp)
                 {
-                    self.workers[wid].active_chat_pos = Some((u16::from(col), u16::from(r_idx)));
-                } else {
-                    self.workers[wid].active_chat_pos = None;
+                    // Enter smoothly from the east border adjacent to the workshop seam!
+                    let cur = match cur_cp {
+                        Some(p) => p,
+                        None => {
+                            let entry = (
+                                target.chat_width.saturating_sub(1),
+                                u16::from(target.stand_row),
+                            );
+                            self.workers[wid].active_chat_pos = Some(entry);
+                            self.workers[wid].pos.y = u16::from(target.stand_row)
+                                .clamp(1, world.height.saturating_sub(1));
+                            entry
+                        }
+                    };
+                    let goal = (u16::from(target.stand_col), u16::from(target.stand_row));
+                    let dist = cur.0.abs_diff(goal.0) + cur.1.abs_diff(goal.1);
+                    // Physically walk through empty/cleared chat cells (<= 2 tiles/tick) before mining!
+                    if dist > 1 {
+                        let next = quarry.step_chat_walk(chat_rows, cur, goal, 2);
+                        self.workers[wid].active_chat_pos = Some(next);
+                        self.workers[wid].pos.y = next.1.clamp(1, world.height.saturating_sub(1));
+                        return;
+                    }
+                    self.workers[wid].active_chat_pos = Some(goal);
+                    self.workers[wid].pos.y = goal.1.clamp(1, world.height.saturating_sub(1));
+
+                    if cooldown > 0 {
+                        if let Some(Task::MineChat { cooldown: c, .. }) =
+                            self.workers[wid].stack.last_mut()
+                        {
+                            *c -= 1;
+                        }
+                        return;
+                    }
+
+                    let mut got_target = 0u8;
+                    if let Some(hit) = quarry.mine_exposed_cell(
+                        catalog,
+                        chat_rows,
+                        target.cell_row,
+                        target.cell_col,
+                        vein_mult,
+                    ) {
+                        self.workers[wid].add_item(hit.item, hit.qty);
+                        *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
+                        let pos = self.workers[wid].pos;
+                        world.push_fx(
+                            pos,
+                            FxKind::Strike {
+                                chat_cell: hit.chat_cell,
+                            },
+                            2,
+                        );
+                        if wid == 0 && self.bark_cooldown == 0 {
+                            let wrong_ore = target_ore.is_some_and(|want| want != hit.item);
+                            let ev = if wrong_ore {
+                                BarkEvent::MissingOre
+                            } else {
+                                BarkEvent::ManualMining
+                            };
+                            world.emit_bark(catalog, pos, ev);
+                            self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                        }
+                        if target_ore.is_none() || target_ore == Some(hit.item) {
+                            got_target = hit.qty.min(u32::from(u8::MAX)) as u8;
+                        }
+                    }
+                    if let Some(Task::MineChat {
+                        ores_needed: rem,
+                        cooldown: c,
+                        ..
+                    }) = self.workers[wid].stack.last_mut()
+                    {
+                        *rem = rem.saturating_sub(got_target);
+                        *c = mine_ticks.saturating_sub(1);
+                    }
+                    return;
                 }
+
+                // Quiet-chat west-seam sub-strata deep-bore fallback (stays at workshop border).
+                self.workers[wid].active_chat_pos = None;
                 if cooldown > 0 {
                     if let Some(Task::MineChat { cooldown: c, .. }) =
                         self.workers[wid].stack.last_mut()
@@ -1724,14 +1829,6 @@ impl Brain {
                     }
                     return;
                 }
-                let tool = self.workers[wid]
-                    .equipped_tool
-                    .and_then(|it| catalog.tool_by_item(it));
-                let mine_ticks = tool.map_or(3, |t| t.mine_ticks);
-                let vein_mult = tool.map_or(1, |t| t.vein_mult);
-                // Match design doc T0 0.5 ore/s (128 Q8 per 3-tick strike = 0.5 ore/strike).
-                let deep_bore_q8 = tool.map_or(128, |t| t.deep_bore_q8.saturating_mul(4).max(128));
-
                 let mut got_target = 0u8;
                 if let Some(hit) =
                     quarry.mine_strike(catalog, chat_rows, target_ore, vein_mult, deep_bore_q8)
@@ -1739,12 +1836,6 @@ impl Brain {
                     self.workers[wid].add_item(hit.item, hit.qty);
                     *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
                     let pos = self.workers[wid].pos;
-                    if let Some((r_idx, col)) = hit.chat_cell {
-                        self.workers[wid].active_chat_pos =
-                            Some((u16::from(col), u16::from(r_idx)));
-                    } else {
-                        self.workers[wid].active_chat_pos = None;
-                    }
                     world.push_fx(
                         pos,
                         FxKind::Strike {
@@ -1752,15 +1843,8 @@ impl Brain {
                         },
                         2,
                     );
-                    // Frequent, unmistakable Isako grumbles while hand-mining chat logs.
                     if wid == 0 && self.bark_cooldown == 0 {
-                        let wrong_ore = target_ore.is_some_and(|want| want != hit.item);
-                        let ev = if wrong_ore {
-                            BarkEvent::MissingOre
-                        } else {
-                            BarkEvent::ManualMining
-                        };
-                        world.emit_bark(catalog, pos, ev);
+                        world.emit_bark(catalog, pos, BarkEvent::ManualMining);
                         self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                     }
                     if target_ore.is_none() || target_ore == Some(hit.item) {
@@ -1768,7 +1852,6 @@ impl Brain {
                     }
                 }
                 if ores_needed <= got_target {
-                    self.workers[wid].active_chat_pos = None;
                     self.workers[wid].stack.pop();
                 } else if let Some(Task::MineChat {
                     ores_needed: rem,
@@ -1883,6 +1966,7 @@ impl Brain {
                 } else {
                     world.ghosts.remove(&gpos)
                 };
+                world.on_ghost_removed(gpos);
                 let Some(ghost) = ghost_opt else {
                     self.workers[wid].stack.pop();
                     return;
@@ -2016,6 +2100,7 @@ impl Brain {
                 }
                 world.reserved.remove(&pos);
                 world.ghosts.remove(&pos);
+                world.on_ghost_removed(pos);
                 let mut refund = Vec::new();
                 if let Some(SurfaceTile::MachinePart { machine_uid, .. }) =
                     world.cell(pos).map(|c| c.surface)

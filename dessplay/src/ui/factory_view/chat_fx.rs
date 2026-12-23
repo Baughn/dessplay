@@ -37,7 +37,8 @@ pub(crate) fn scan_upper_third(buf: &Buffer, band: Rect, skip_rects: &[Rect]) ->
     let mut rows = Vec::with_capacity(usize::from(band.height));
     for y in band.top()..band.bottom() {
         let mut raw_chars: Vec<(u8, char, u8, bool)> = Vec::new();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut hash_syms: Vec<&str> = Vec::new();
+        let mut last_non_ws_idx: usize = 0;
         let mut skip_next_wide = false;
 
         for x in band.left()..band.right() {
@@ -53,9 +54,9 @@ pub(crate) fn scan_upper_third(buf: &Buffer, band: Rect, skip_rects: &[Rect]) ->
                 continue;
             };
             let sym = cell.symbol();
-            for b in sym.as_bytes() {
-                hash ^= u64::from(*b);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash_syms.push(sym);
+            if !sym.trim().is_empty() {
+                last_non_ws_idx = hash_syms.len();
             }
             let w = width(cell).max(1);
             if w > 1 {
@@ -76,6 +77,17 @@ pub(crate) fn scan_upper_third(buf: &Buffer, band: Rect, skip_rects: &[Rect]) ->
                 continue;
             }
             raw_chars.push((col as u8, ch, w.min(2) as u8, true));
+        }
+
+        // Hash only trimmed row content (up to the last non-whitespace cell) so
+        // widening or narrowing the chat pane without rewrapping never mutates
+        // `hash64` or wipes mined chat holes.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for sym in &hash_syms[..last_non_ws_idx] {
+            for b in sym.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         }
 
         // Detect ALL-CAPS runs (`>= 3` consecutive ASCII uppercase letters).
@@ -237,8 +249,10 @@ pub(crate) fn apply_chat_depletion(
     }
 }
 
-/// Paint `2×2` Isako right inside the upper third of the chat pane next to the
-/// letter she is currently pickaxing (`chat_pos = (col, row)`), skipping
+/// Paint upright, forward-looking `2×2` Isako right inside the upper third of
+/// the chat pane at her smooth-walked `chat_pos = (col, row)`, facing left
+/// toward the chat quarry (or right when clamped at the left edge) and
+/// optionally showing her carried item's single-letter `code`, skipping
 /// protocol-image cells and unrevealed spoilers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_chat_isako(
@@ -246,6 +260,7 @@ pub(crate) fn paint_chat_isako(
     band: Rect,
     chat_pos: (u16, u16),
     busy: bool,
+    carried_code: Option<(char, Color)>,
     tick_phase: bool,
     skip_rects: &[Rect],
     truecolor: bool,
@@ -267,11 +282,12 @@ pub(crate) fn paint_chat_isako(
     let target_x = band.left().saturating_add(chat_pos.0);
     let target_y = band.top().saturating_add(chat_pos.1);
     let max_ix = band.right().saturating_sub(2);
-    // Stand immediately right of the struck letter when room allows, else left.
-    let ix = if target_x.saturating_add(1) <= max_ix {
-        target_x.saturating_add(1)
+    // Stand immediately right of the struck letter facing LEFT (`═▜` / `<▐`),
+    // or left of it facing RIGHT (`▛═` / `▐>`) if against the right edge.
+    let (ix, facing_left) = if target_x.saturating_add(1) <= max_ix {
+        (target_x.saturating_add(1), true)
     } else {
-        target_x.saturating_sub(2).max(band.left())
+        (target_x.saturating_sub(2).max(band.left()), false)
     };
     let iy = if band.height >= 2 {
         target_y
@@ -281,32 +297,65 @@ pub(crate) fn paint_chat_isako(
         band.top()
     };
 
-    let tool = if busy {
-        if tick_phase { '/' } else { '\\' }
+    let cells = if facing_left {
+        let strike = if busy {
+            if tick_phase { '<' } else { '─' }
+        } else if carried_code.is_some() {
+            '─'
+        } else {
+            '│'
+        };
+        [
+            (ix, iy, '═', Ink::new(visor_fg, Modifier::BOLD)),
+            (
+                ix.saturating_add(1),
+                iy,
+                '▜',
+                Ink::new(hair_fg, Modifier::BOLD),
+            ),
+            (
+                ix,
+                iy.saturating_add(1),
+                strike,
+                Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
+            ),
+            (
+                ix.saturating_add(1),
+                iy.saturating_add(1),
+                '▐',
+                Ink::new(body_fg, Modifier::empty()),
+            ),
+        ]
     } else {
-        '.'
+        let strike = if busy {
+            if tick_phase { '>' } else { '─' }
+        } else if carried_code.is_some() {
+            '─'
+        } else {
+            '│'
+        };
+        [
+            (ix, iy, '▛', Ink::new(hair_fg, Modifier::BOLD)),
+            (
+                ix.saturating_add(1),
+                iy,
+                '═',
+                Ink::new(visor_fg, Modifier::BOLD),
+            ),
+            (
+                ix,
+                iy.saturating_add(1),
+                '▐',
+                Ink::new(body_fg, Modifier::empty()),
+            ),
+            (
+                ix.saturating_add(1),
+                iy.saturating_add(1),
+                strike,
+                Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
+            ),
+        ]
     };
-    let cells = [
-        (ix, iy, '╭', Ink::new(hair_fg, Modifier::BOLD)),
-        (
-            ix.saturating_add(1),
-            iy,
-            '═',
-            Ink::new(visor_fg, Modifier::BOLD),
-        ),
-        (
-            ix,
-            iy.saturating_add(1),
-            '▐',
-            Ink::new(body_fg, Modifier::empty()),
-        ),
-        (
-            ix.saturating_add(1),
-            iy.saturating_add(1),
-            tool,
-            Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
-        ),
-    ];
 
     for (x, y, ch, ink) in cells {
         if x < band.left() || x >= band.right() || y < band.top() || y >= band.bottom() {
@@ -317,5 +366,30 @@ pub(crate) fn paint_chat_isako(
             continue;
         }
         let _ = put(buf, i32::from(x), i32::from(y), ch, ink);
+    }
+
+    if let Some((code, color)) = carried_code {
+        let cx = if facing_left {
+            ix.saturating_sub(1)
+        } else {
+            ix.saturating_add(2)
+        };
+        if cx >= band.left()
+            && cx < band.right()
+            && iy >= band.top()
+            && iy < band.bottom()
+            && (cx < ix || cx >= ix + 2)
+            && !skip_rects
+                .iter()
+                .any(|rect| rect.contains(Position::new(cx, iy)))
+        {
+            let _ = put(
+                buf,
+                i32::from(cx),
+                i32::from(iy),
+                code,
+                Ink::new(color, Modifier::BOLD),
+            );
+        }
     }
 }

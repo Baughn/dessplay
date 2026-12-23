@@ -198,7 +198,7 @@ fn night_one_unscaled_one_hour_smoke() -> Result<(), String> {
 fn duplicate_chat_lines_keep_independent_depletion_masks() -> Result<(), String> {
     let cat = Catalog::load_default().map_err(|e| e.to_string())?;
     let mut quarry = ChatQuarry::default();
-    let frame1 = scan_lines(&["kim: lol", "nero: test", "kim: lol"]);
+    let frame1 = scan_lines(&["kim: lol", "nero: hi", "kim: lol"]);
     quarry.sync_rows(&frame1);
     assert_eq!(quarry.rows.len(), 3);
     assert_ne!(quarry.rows[0].seq_id, quarry.rows[2].seq_id);
@@ -214,7 +214,7 @@ fn duplicate_chat_lines_keep_independent_depletion_masks() -> Result<(), String>
     // Scroll up by 1 line with a brand-new "kim: lol" entering at the bottom.
     let old_top_mask = quarry.rows[1].depleted_cols;
     let old_mid_mask = quarry.rows[2].depleted_cols;
-    let frame2 = scan_lines(&["nero: test", "kim: lol", "kim: lol"]);
+    let frame2 = scan_lines(&["nero: hi", "kim: lol", "kim: lol"]);
     quarry.sync_rows(&frame2);
     assert_eq!(quarry.rows[0].depleted_cols, old_top_mask);
     assert_eq!(quarry.rows[1].depleted_cols, old_mid_mask);
@@ -1224,6 +1224,292 @@ fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String>
         "emptied FloorPile must return tile to SurfaceTile::Empty"
     );
     sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn chat_mining_respects_exposed_frontier_and_walks_without_teleporting() -> Result<(), String> {
+    // 1. Coal ('s') at col 0..3 buried behind solid stone ('a') at cols 4..11:
+    //    seeking `coal` MUST mine exposed east-side stone FIRST (never tunnel straight to coal!).
+    let mut sim = FactorySim::new(201, 78, 34).map_err(|e| e.0)?;
+    let coal = sim.catalog.coal_item;
+    let stone = sim.catalog.stone_item;
+    let buried_chat = scan_lines(&["ssssaaaaaaaa"]);
+    sim.quarry.sync_rows(&buried_chat);
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0]
+        .stack
+        .push(crate::factory::brain::Task::MineChat {
+            target_ore: Some(coal),
+            ores_needed: 1,
+            ticks_budget: 140,
+            cooldown: 0,
+        });
+
+    let mut prev_chat_pos: Option<(u16, u16)> = None;
+    let mut mined_stone_before_coal = false;
+    let mut coal_mined = false;
+    for _ in 0..120 {
+        let prev_stone = sim.world.ledger.mined.get(&stone).copied().unwrap_or(0);
+        let prev_coal = sim.world.ledger.mined.get(&coal).copied().unwrap_or(0);
+        sim.step_one_tick(&buried_chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let cur_stone = sim.world.ledger.mined.get(&stone).copied().unwrap_or(0);
+        let cur_coal = sim.world.ledger.mined.get(&coal).copied().unwrap_or(0);
+
+        if cur_coal > prev_coal {
+            assert!(
+                mined_stone_before_coal,
+                "tunneled directly to buried coal behind solid stone without clearing stone first!"
+            );
+            coal_mined = true;
+            break;
+        }
+        if cur_stone > prev_stone {
+            mined_stone_before_coal = true;
+        }
+        let cp = sim.snapshot_view().workers[0].chat_pos;
+        if let (Some(a), Some(b)) = (prev_chat_pos, cp) {
+            let step = a.0.abs_diff(b.0) + a.1.abs_diff(b.1);
+            assert!(
+                step <= 2,
+                "Isako teleported inside chat from {:?} to {:?} (delta={} > 2 tiles/tick)",
+                a,
+                b,
+                step
+            );
+        }
+        prev_chat_pos = cp;
+    }
+    assert!(
+        mined_stone_before_coal,
+        "expected Isako to clear exposed stone before reaching buried coal"
+    );
+    assert!(
+        coal_mined,
+        "expected Isako to eventually dig through stone and mine the buried coal"
+    );
+
+    // 2. Wide row with target at col 0 separated by spaces from east border col 24:
+    //    Isako MUST enter near the east border and walk smoothly (<= 2 tiles/tick), NEVER teleport!
+    let mut sim2 = FactorySim::new(202, 78, 34).map_err(|e| e.0)?;
+    let wide_chat = scan_lines(&["s                       a"]);
+    sim2.quarry.sync_rows(&wide_chat);
+    sim2.brain.workers[0].stack.clear();
+    sim2.brain.workers[0]
+        .stack
+        .push(crate::factory::brain::Task::MineChat {
+            target_ore: Some(coal),
+            ores_needed: 1,
+            ticks_budget: 80,
+            cooldown: 0,
+        });
+    let mut saw_first_pos: Option<(u16, u16)> = None;
+    let mut prev2: Option<(u16, u16)> = None;
+    let mut walk_ticks = 0u32;
+    for _ in 0..40 {
+        sim2.step_one_tick(&wide_chat);
+        let cp = sim2.snapshot_view().workers[0].chat_pos;
+        if let Some(cur) = cp {
+            if saw_first_pos.is_none() {
+                saw_first_pos = Some(cur);
+                assert!(
+                    cur.0 >= 20,
+                    "Isako teleported straight to col {} instead of entering from east border!",
+                    cur.0
+                );
+            }
+            if let Some(p) = prev2 {
+                let delta = p.0.abs_diff(cur.0) + p.1.abs_diff(cur.1);
+                assert!(
+                    delta <= 2,
+                    "Isako teleported inside chat from {:?} to {:?} (delta={} > 2)",
+                    p,
+                    cur,
+                    delta
+                );
+                if delta > 0 {
+                    walk_ticks += 1;
+                }
+            }
+            prev2 = Some(cur);
+        }
+    }
+    assert!(
+        walk_ticks >= 5,
+        "expected smooth multi-tick walking across empty chat space, got {walk_ticks} walk ticks"
+    );
+    Ok(())
+}
+
+#[test]
+fn blueprint_designations_reveal_progressively_one_tile_per_tick() -> Result<(), String> {
+    use crate::factory::layout::{PlannedNet, PlannedNode, plan_blueprint};
+
+    let mut sim = FactorySim::new(203, 78, 34).map_err(|e| e.0)?;
+    // Simulate a previous blueprint that left `chalk_revealed` elevated before clearing.
+    sim.world.chalk_revealed = 20;
+
+    let smelter = sim
+        .catalog
+        .machine_id("burner_smelter")
+        .ok_or("missing smelter")?;
+    let press = sim
+        .catalog
+        .machine_id("mechanical_press")
+        .ok_or("missing press")?;
+    let ingot = sim.catalog.item_id("iron_ingot").ok_or("missing ingot")?;
+    let smelt_r = sim.catalog.recipes_producing(ingot).next().map(|r| r.id);
+    let sheet = sim.catalog.item_id("iron_sheet").ok_or("missing sheet")?;
+    let press_r = sim.catalog.recipes_producing(sheet).next().map(|r| r.id);
+
+    let nodes = vec![
+        PlannedNode {
+            kind: smelter,
+            recipe: smelt_r,
+            target_ore: None,
+            layer: 1,
+        },
+        PlannedNode {
+            kind: press,
+            recipe: press_r,
+            target_ore: None,
+            layer: 2,
+        },
+    ];
+    let nets = vec![PlannedNet {
+        src: 0,
+        dst: 1,
+        item: ingot,
+    }];
+    let report = plan_blueprint(
+        &sim.catalog,
+        &mut sim.world,
+        nodes,
+        &nets,
+        sim.catalog.belt_t1_item,
+    );
+    assert!(
+        report.ghosts_emitted >= 5,
+        "expected >= 5 ghosts emitted, got {}",
+        report.ghosts_emitted
+    );
+    // Right after planning, zero newly emitted ghosts may snap onto screen instantaneously!
+    assert_eq!(
+        sim.world.chalk_revealed, 0,
+        "newly planned blueprint must start at chalk_revealed == 0, not snap all {} ghosts!",
+        sim.world.chalk_revealed
+    );
+
+    // Stepping tick-by-tick must reveal at most +1 ghost per tick!
+    let mut prev = sim.world.chalk_revealed;
+    for tick in 1..=5u64 {
+        sim.step_one_tick(&[]);
+        let now = sim.world.chalk_revealed;
+        assert!(
+            now <= prev.saturating_add(1),
+            "tick {tick} revealed {} ghosts at once (prev={prev}, now={now}); must be <= 1/tick",
+            now.saturating_sub(prev)
+        );
+        prev = now;
+    }
+    assert_eq!(prev, 5, "after 5 ticks exactly 5 ghosts should be revealed");
+    Ok(())
+}
+
+#[test]
+fn shrinking_viewport_keeps_alcove_workbench_on_screen() -> Result<(), String> {
+    let mut sim = FactorySim::new(204, 78, 34).map_err(|e| e.0)?;
+    let wb_kind = sim.catalog.starter_kit.workbench_machine;
+    let wb_sz = sim
+        .catalog
+        .machine(wb_kind)
+        .effective_size(sim.grid_scale());
+
+    // Shrink viewport width sharply from 78 -> 48 (user widened chat pane).
+    for step in 0..12u64 {
+        sim.step(&SimInput {
+            viewport: (48, 34),
+            now_ms: (step + 1) * SIM_TICK_MS,
+            chat_rows: Vec::new(),
+            active: true,
+        });
+    }
+
+    let living = sim.world.zones.living;
+    assert!(
+        living.right() <= 48,
+        "Living Space {:?} clipped past shrunk viewport width 48!",
+        living
+    );
+    let wb = sim
+        .world
+        .machines
+        .values()
+        .find(|m| m.kind == wb_kind)
+        .ok_or("missing workbench")?;
+    assert!(
+        wb.pos.x + u16::from(wb_sz.0) <= 48,
+        "alcove_workbench at {:?} (size {:?}) clipped past shrunk viewport width 48!",
+        wb.pos,
+        wb_sz
+    );
+    assert!(
+        living.contains(wb.pos),
+        "alcove_workbench {:?} must remain inside re-anchored Living Space {:?}",
+        wb.pos,
+        living
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn trace_replayer_skips_legacy_incompatible_chunks_and_exposes_item_codes_and_carrying()
+-> Result<(), String> {
+    use crate::factory::trace::{RawTraceChunk, TraceReplayer};
+
+    let mut sim = FactorySim::new(205, 78, 34).map_err(|e| e.0)?;
+    // Every catalog item has an ASCII alphanumeric designation code.
+    for item in &sim.catalog.items {
+        assert!(item.code.is_ascii_alphanumeric());
+    }
+    // Carrying reflects held item for both Isako and Mojos.
+    let stone = sim.catalog.stone_item;
+    sim.brain.workers[0].add_item(stone, 5);
+    *sim.world.ledger.mined.entry(stone).or_insert(0) += 5;
+    sim.brain.workers[1].add_item(sim.catalog.coal_item, 1);
+    *sim.world
+        .ledger
+        .mined
+        .entry(sim.catalog.coal_item)
+        .or_insert(0) += 1;
+    let snap = sim.snapshot_view();
+    assert_eq!(snap.workers[0].carrying, Some(stone));
+    assert_eq!(snap.workers[1].carrying, Some(sim.catalog.coal_item));
+
+    // TraceReplayer::load_chunks skips an older undecodable/corrupt chunk cleanly if valid chunks follow.
+    sim.step(&SimInput {
+        viewport: (78, 34),
+        now_ms: 1_000,
+        chat_rows: Vec::new(),
+        active: true,
+    });
+    let valid_chunk = sim
+        .take_trace_batch(1_000, true)
+        .ok_or("expected valid trace chunk")?;
+    let bogus_legacy = RawTraceChunk {
+        session_id: 1,
+        seq: 0,
+        first_wall_ms: 100,
+        last_wall_ms: 200,
+        payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    let mut replayer =
+        TraceReplayer::load_chunks(sim.catalog.clone(), &[bogus_legacy, valid_chunk])
+            .map_err(|e| e.to_string())?;
+    let replayed = replayer.seek_to(1_000).map_err(|e| e.to_string())?;
+    assert_eq!(replayed.world.tick, sim.world.tick);
     Ok(())
 }
 

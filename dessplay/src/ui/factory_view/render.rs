@@ -179,6 +179,11 @@ fn paint_str(
 /// inside `focus_punch` byte-identical to the underlying focused pane.
 /// When `isako_in_chat` is true, Isako's `2×2` sprite is painted directly inside
 /// the chat pane by `chat_fx::paint_chat_isako` rather than on the workshop floor.
+/// Resolve a catalog item color key into a terminal [`Color`].
+pub(crate) fn item_color(key: &str, truecolor: bool) -> Color {
+    Palette::new(truecolor).item_color(key)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_workshop(
     buf: &mut Buffer,
@@ -188,6 +193,7 @@ pub(crate) fn paint_workshop(
     focus_punch: Option<Rect>,
     truecolor: bool,
     isako_in_chat: bool,
+    isako_facing_left: bool,
 ) {
     if canvas.width < 12 || canvas.height < 6 {
         return;
@@ -237,15 +243,17 @@ pub(crate) fn paint_workshop(
     // 6. Placed machines (2-frame 4 Hz animation, fault badges).
     paint_machines(buf, sim, canvas, focus_punch, &pal, tick_phase);
 
-    // 7. Workers: Isako (2×2 constant scale, omitted here while invading chat) + Mojos (1×1).
+    // 7. Workers: Isako (2×2 upright forward-looking, omitted here while invading chat) + Mojos (1×1).
     paint_workers(
         buf,
+        sim,
         out,
         canvas,
         focus_punch,
         &pal,
         tick_phase,
         isako_in_chat,
+        isako_facing_left,
     );
 
     // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks).
@@ -271,9 +279,7 @@ pub(crate) fn paint_workshop(
     } else {
         0
     };
-    if let Some(log_rect) = out.zones.build_log {
-        paint_build_log(buf, sim, log_rect, footer_h, canvas, focus_punch, &pal);
-    }
+    paint_build_log(buf, sim, footer_h, canvas, focus_punch, &pal);
     if comms_h > 0 {
         paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
     }
@@ -706,16 +712,8 @@ fn paint_ghosts(
     pal: &Palette,
 ) {
     let scale = sim.grid_scale();
-    let total = sim.world.total_ghosts();
-    let limit = usize::from(sim.world.chalk_revealed).min(total);
-    // Draw underfloor kinetic ghosts first, then surface ghosts on top so
-    // crossing belt + shaft ghosts stay crisp.
-    for (&pos, ghost) in sim
-        .kinetic_ghosts()
-        .iter()
-        .chain(sim.ghosts().iter())
-        .take(limit)
-    {
+    // Strictly respect progressive 1-tile/tick upstream→downstream reveal order.
+    for (pos, ghost) in sim.revealed_ghosts() {
         if pos.y == 0 || pos.y >= canvas.height || pos.x >= canvas.width {
             continue;
         }
@@ -723,26 +721,41 @@ fn paint_ghosts(
             GhostOp::BuildMachine { kind, .. } => {
                 let def = sim.catalog.machine(*kind);
                 let (mw, mh) = def.effective_size(scale);
+                let art_idle = &def.effective_art(scale).idle;
+                let has_art_label = art_idle
+                    .iter()
+                    .any(|row| row.chars().any(|c| c.is_ascii_uppercase()));
+                let compact_tag = sim.catalog.item(def.item).code;
                 for dy in 0..u16::from(mh) {
                     let gy = pos.y.saturating_add(dy);
                     if gy >= canvas.height {
                         continue;
                     }
+                    let art_row = art_idle.get(usize::from(dy));
                     for dx in 0..u16::from(mw) {
                         let gx = pos.x.saturating_add(dx);
                         if gx >= canvas.width {
                             continue;
                         }
-                        let ch = if dy == 0 && dx == 0 {
-                            '┌'
+                        let art_ch = art_row.and_then(|r| r.chars().nth(usize::from(dx)));
+                        let (ch, mods) = if let Some(c) = art_ch
+                            && c.is_ascii_uppercase()
+                        {
+                            (c, Modifier::BOLD)
+                        } else if !has_art_label && dy == 0 && dx == u16::from(mw / 2) {
+                            (compact_tag, Modifier::BOLD)
+                        } else if dy == 0 && dx == 0 {
+                            ('┌', Modifier::empty())
                         } else if dy == 0 && dx + 1 == u16::from(mw) {
-                            '┐'
+                            ('┐', Modifier::empty())
                         } else if dy + 1 == u16::from(mh) && dx == 0 {
-                            '└'
+                            ('└', Modifier::empty())
                         } else if dy + 1 == u16::from(mh) && dx + 1 == u16::from(mw) {
-                            '┘'
+                            ('┘', Modifier::empty())
+                        } else if mh >= 3 && (dx == 0 || dx + 1 == u16::from(mw)) {
+                            ('│', Modifier::empty())
                         } else {
-                            '░'
+                            ('░', Modifier::empty())
                         };
                         paint_cell(
                             buf,
@@ -751,7 +764,7 @@ fn paint_ghosts(
                             ch,
                             pal.chalk,
                             pal.floor_bg,
-                            Modifier::empty(),
+                            mods,
                             focus_punch,
                         );
                     }
@@ -909,16 +922,19 @@ fn paint_machines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_workers(
     buf: &mut Buffer,
+    sim: &FactorySim,
     out: &SimOutput,
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
     tick_phase: bool,
     isako_in_chat: bool,
+    isako_facing_left: bool,
 ) {
-    // Paint Mojos first so Isako's `╭═` hair + crimson visor always draws on top.
+    // Paint Mojos first so Isako's upright `▛═` / `═▜` silhouette always draws on top.
     for w in out
         .workers
         .iter()
@@ -936,67 +952,175 @@ fn paint_workers(
         };
         match w.kind {
             WorkerKind::Isako => {
-                // Strict 2×2 token (constant scale in every pose).
+                // Upright, forward-looking 2×2 token (facing right `▛═` or left `═▜`).
                 let x = w.pos.x;
                 let y = w.pos.y;
-                if y > 0 && y < canvas.height {
-                    if x < canvas.width {
-                        paint_cell(
-                            buf,
-                            canvas.left().saturating_add(x),
-                            canvas.top().saturating_add(y),
-                            '╭',
-                            pal.hair,
-                            bg,
-                            Modifier::BOLD,
-                            focus_punch,
-                        );
-                    }
-                    if x + 1 < canvas.width {
-                        paint_cell(
-                            buf,
-                            canvas.left().saturating_add(x + 1),
-                            canvas.top().saturating_add(y),
-                            '═',
-                            pal.visor,
-                            bg,
-                            Modifier::BOLD,
-                            focus_punch,
-                        );
-                    }
-                }
                 let foot_y = y.saturating_add(1);
-                if foot_y > 0 && foot_y < canvas.height {
-                    if x < canvas.width {
-                        paint_cell(
-                            buf,
-                            canvas.left().saturating_add(x),
-                            canvas.top().saturating_add(foot_y),
-                            '▐',
-                            pal.text,
-                            bg,
-                            Modifier::empty(),
-                            focus_punch,
-                        );
+                if isako_facing_left {
+                    if y > 0 && y < canvas.height {
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(y),
+                                '═',
+                                pal.visor,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(y),
+                                '▜',
+                                pal.hair,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
                     }
-                    if x + 1 < canvas.width {
-                        let tool = if w.in_living {
-                            '┘'
+                    if foot_y > 0 && foot_y < canvas.height {
+                        let front = if w.carrying.is_some() {
+                            '─'
                         } else if w.busy {
-                            if tick_phase { '/' } else { '\\' }
+                            if tick_phase { '+' } else { '<' }
                         } else {
-                            '.'
+                            '│'
                         };
-                        paint_cell(
-                            buf,
-                            canvas.left().saturating_add(x + 1),
-                            canvas.top().saturating_add(foot_y),
-                            tool,
-                            if w.busy { pal.chalk } else { pal.text },
-                            bg,
-                            Modifier::empty(),
-                            focus_punch,
-                        );
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(foot_y),
+                                front,
+                                if w.busy { pal.chalk } else { pal.text },
+                                bg,
+                                Modifier::empty(),
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(foot_y),
+                                '▐',
+                                pal.text,
+                                bg,
+                                Modifier::empty(),
+                                focus_punch,
+                            );
+                        }
+                    }
+                    // Carried item single-letter code right above her outstretched left hand.
+                    if let Some(item_id) = w.carrying {
+                        let def = sim.catalog.item(item_id);
+                        let (cx, cy) = if x >= 1 && y > 0 {
+                            (x.saturating_sub(1), y)
+                        } else if y >= 2 {
+                            (x, y.saturating_sub(1))
+                        } else {
+                            (x, 0)
+                        };
+                        if cy > 0 && cy < canvas.height && cx < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(cx),
+                                canvas.top().saturating_add(cy),
+                                def.code,
+                                pal.item_color(&def.color),
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                    }
+                } else {
+                    if y > 0 && y < canvas.height {
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(y),
+                                '▛',
+                                pal.hair,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(y),
+                                '═',
+                                pal.visor,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                    }
+                    if foot_y > 0 && foot_y < canvas.height {
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(foot_y),
+                                '▐',
+                                pal.text,
+                                bg,
+                                Modifier::empty(),
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            let front = if w.carrying.is_some() {
+                                '─'
+                            } else if w.busy {
+                                if tick_phase { '+' } else { '>' }
+                            } else {
+                                '│'
+                            };
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(foot_y),
+                                front,
+                                if w.busy { pal.chalk } else { pal.text },
+                                bg,
+                                Modifier::empty(),
+                                focus_punch,
+                            );
+                        }
+                    }
+                    // Carried item single-letter code right above her outstretched right hand.
+                    if let Some(item_id) = w.carrying {
+                        let def = sim.catalog.item(item_id);
+                        let (cx, cy) = if x + 2 < canvas.width && y > 0 {
+                            (x.saturating_add(2), y)
+                        } else if y >= 2 {
+                            (x.saturating_add(1), y.saturating_sub(1))
+                        } else {
+                            (x, 0)
+                        };
+                        if cy > 0 && cy < canvas.height && cx < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(cx),
+                                canvas.top().saturating_add(cy),
+                                def.code,
+                                pal.item_color(&def.color),
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
                     }
                 }
             }
@@ -1013,6 +1137,27 @@ fn paint_workers(
                         Modifier::BOLD,
                         focus_punch,
                     );
+                    if let Some(item_id) = w.carrying
+                        && w.pos.y >= 2
+                    {
+                        let def = sim.catalog.item(item_id);
+                        let cy = w.pos.y.saturating_sub(1);
+                        let carry_bg = if out.zones.living.contains(Pos::new(w.pos.x, cy)) {
+                            pal.living_bg
+                        } else {
+                            pal.floor_bg
+                        };
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(w.pos.x),
+                            canvas.top().saturating_add(cy),
+                            def.code,
+                            pal.item_color(&def.color),
+                            carry_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
+                    }
                 }
             }
         }
@@ -1341,23 +1486,30 @@ fn paint_slipstream_comms(
 fn paint_build_log(
     buf: &mut Buffer,
     sim: &FactorySim,
-    mut zone: crate::factory::world::Rect,
     footer_h: u16,
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
-    if zone.w < 12 || zone.h < 3 {
+    // Always anchor directly to the LIVE `canvas` viewport's bottom-right so
+    // shrinking the right column never pushes `Recent` off-screen.
+    let (bw, bh) = if canvas.width >= 56 && canvas.height >= 20 {
+        (22u16, 7u16)
+    } else if canvas.width >= 36 && canvas.height >= 16 {
+        (18u16, 5u16)
+    } else {
         return;
-    }
+    };
     let avail_bottom = canvas.height.saturating_sub(footer_h);
-    if zone.bottom() > avail_bottom {
-        let overlap = zone.bottom().saturating_sub(avail_bottom);
-        zone.y = zone.y.saturating_sub(overlap).max(1);
-    }
-    if zone.y == 0 || zone.bottom() > avail_bottom || zone.right() > canvas.width {
+    if avail_bottom <= bh.saturating_add(1) || bw > canvas.width {
         return;
     }
+    let zone = crate::factory::world::Rect::new(
+        canvas.width.saturating_sub(bw),
+        avail_bottom.saturating_sub(bh),
+        bw,
+        bh,
+    );
 
     let rx = zone.right().saturating_sub(1);
     let by = zone.bottom().saturating_sub(1);

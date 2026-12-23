@@ -597,8 +597,11 @@ pub struct World {
     /// kept structurally disjoint from `ghosts` so crossing surface belts can
     /// never drop an underfloor kinetic shaft!
     pub kinetic_ghosts: BTreeMap<Pos, GhostOp>,
-    /// Chalk reveal sweep cursor (`0..=total_ghosts`).
+    /// Chalk reveal sweep cursor (`0..=total_ghosts`, strictly `+1` tile/tick).
     pub chalk_revealed: u16,
+    /// Upstream→downstream emission order of active ghosts (for progressive 1-tile/tick reveal).
+    #[serde(default)]
+    pub ghost_order: Vec<Pos>,
     /// World-owned tile reservations (`Pos -> WorkerId`) preventing Mojo/Isako races.
     pub reserved: FxHashMap<Pos, WorkerId>,
     /// Installed Living Space props by slot (`1:1` conserved).
@@ -649,6 +652,7 @@ impl World {
             ghosts: BTreeMap::new(),
             kinetic_ghosts: BTreeMap::new(),
             chalk_revealed: 0,
+            ghost_order: Vec::new(),
             reserved: FxHashMap::default(),
             living_props: BTreeMap::new(),
             room_tier: 1,
@@ -1768,6 +1772,38 @@ impl World {
     /// Total pending ghosts across both surface and underfloor kinetic planes.
     pub fn total_ghosts(&self) -> usize {
         self.ghosts.len() + self.kinetic_ghosts.len()
+    }
+
+    /// Record a newly emitted ghost position in upstream→downstream reveal order.
+    pub fn record_ghost_pos(&mut self, pos: Pos) {
+        if !self.ghost_order.contains(&pos) {
+            self.ghost_order.push(pos);
+        }
+    }
+
+    /// Drop stale entries from `ghost_order` and reset `chalk_revealed` cleanly
+    /// when no ghosts remain on either plane.
+    pub fn prune_ghost_order(&mut self) {
+        self.ghost_order
+            .retain(|p| self.ghosts.contains_key(p) || self.kinetic_ghosts.contains_key(p));
+        let total = self.total_ghosts();
+        if total == 0 {
+            self.chalk_revealed = 0;
+        } else if usize::from(self.chalk_revealed) > total {
+            self.chalk_revealed = total as u16;
+        }
+    }
+
+    /// Bookkeep progressive reveal cursor after removing one ghost at `pos`.
+    pub fn on_ghost_removed(&mut self, pos: Pos) {
+        self.chalk_revealed = self.chalk_revealed.saturating_sub(1);
+        if !self.ghosts.contains_key(&pos) && !self.kinetic_ghosts.contains_key(&pos) {
+            self.ghost_order.retain(|&p| p != pos);
+        }
+        if self.total_ghosts() == 0 {
+            self.chalk_revealed = 0;
+            self.ghost_order.clear();
+        }
     }
 
     /// Relocate the starter `alcove_workbench` inside `zones.living` whenever the
