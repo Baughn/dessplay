@@ -37,6 +37,7 @@
             || (lib.hasSuffix ".xml" path)
             || (lib.hasSuffix ".css" path)
             || (lib.hasSuffix ".svg" path)
+            || (lib.hasSuffix ".ron" path)
             || (craneLib.filterCargoSources path type);
           name = "dessplay-source";
         };
