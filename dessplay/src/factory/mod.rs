@@ -91,9 +91,12 @@ pub struct WorkerView {
     pub kind: WorkerKind,
     /// Grid position.
     pub pos: Pos,
+    /// When actively mining a live upper-third chat cell, its `(col, row)` inside
+    /// the chat inner area so `ui/factory_view` draws Isako directly inside chat!
+    pub chat_pos: Option<(u16, u16)>,
     /// True iff currently inside `zones.living` (drives `easel` ↔ Unicode threshold switch!).
     pub in_living: bool,
-    /// True iff actively executing a hand-craft or mining strike.
+    /// True iff actively executing a hand-craft, mining strike, or build task.
     pub busy: bool,
 }
 
@@ -474,6 +477,12 @@ impl FactorySim {
         counts.get(&item).copied().unwrap_or(0)
     }
 
+    /// Build a read-only [`SimOutput`] snapshot of the current state without stepping
+    /// (convenience helper for replay frame rendering).
+    pub fn snapshot_view(&self) -> SimOutput {
+        self.snapshot_output(false)
+    }
+
     fn snapshot_output(&self, dirty: bool) -> SimOutput {
         let (total_supply_su, total_demand_su, any_overstressed) =
             self.world
@@ -516,6 +525,7 @@ impl FactorySim {
                 id: w.id,
                 kind: w.kind,
                 pos: w.pos,
+                chat_pos: w.active_chat_pos,
                 in_living: self.world.zones.living.contains(w.pos),
                 busy: w.active_craft.is_some()
                     || matches!(

@@ -646,10 +646,11 @@ impl Ui {
             }
             Focus::Chat | Focus::Subtitles => None,
         };
-        let chat_mining_paused = self.focus == Focus::Chat
-            || self.chat.selection_held()
-            || self.chat.scrollback().is_some()
-            || self.chat.is_searching();
+        // Chat is normally focused while watching, so focus does NOT pause
+        // upper-third mining; scrolling back, holding a selection, or
+        // searching cleanly hides Isako's chat holes so messages read intact.
+        let chat_mining_paused =
+            self.chat.selection_held() || self.chat.is_scrolled_back() || self.chat.is_searching();
         let mut chat_skip_rects: Vec<Rect> = images
             .iter()
             .map(|&image| super::houseguest::grow(image, 1))

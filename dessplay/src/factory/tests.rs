@@ -1040,7 +1040,7 @@ fn kinetic_shafts_and_belts_are_built_tile_by_tile() -> Result<(), String> {
         }
     }
 
-    // Also verify Recent Constructions log coalesced all 6 consecutive shafts and 4 consecutive belts!
+    // Also verify Recent Constructions log preserves Day-1 starters + coalesced 6 shafts & 4 belts!
     let log: Vec<(&str, u32)> = sim
         .recent_builds()
         .iter()
@@ -1048,10 +1048,182 @@ fn kinetic_shafts_and_belts_are_built_tile_by_tile() -> Result<(), String> {
         .collect();
     assert_eq!(
         log,
-        vec![("Shaft", 6), ("Belt", 4)],
-        "expected coalesced recent_builds [(Shaft, 6), (Belt, 4)], got {log:?}"
+        vec![
+            ("Alcove Workbench", 1),
+            ("Starter Mojo", 2),
+            ("Shaft", 6),
+            ("Belt", 4)
+        ],
+        "expected starter + coalesced recent_builds, got {log:?}"
     );
 
+    Ok(())
+}
+
+#[test]
+fn recent_builds_starts_with_starter_fixtures() -> Result<(), String> {
+    let sim = FactorySim::new(7, 78, 34).map_err(|e| e.0)?;
+    let log: Vec<(&str, u32)> = sim
+        .recent_builds()
+        .iter()
+        .map(|e| (e.name.as_str(), e.count))
+        .collect();
+    assert_eq!(
+        log,
+        vec![("Alcove Workbench", 1), ("Starter Mojo", 2)],
+        "fresh workshop must pre-seed Recent with Alcove Workbench + 2 Starter Mojos"
+    );
+    Ok(())
+}
+
+#[test]
+fn isako_invades_chat_with_chat_pos_and_grumbles_when_mining() -> Result<(), String> {
+    use crate::factory::catalog::BarkEvent;
+    use crate::factory::world::FxKind;
+
+    // 1. Live upper-third chat containing iron/stone/coal -> Isako invades chat with
+    //    `WorkerView::chat_pos == Some((col, row))` and emits `BarkEvent::ManualMining`.
+    let mut sim = FactorySim::new(99, 78, 34).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    let mut saw_chat_pos: Option<(u16, u16)> = None;
+    let mut saw_manual_bark = false;
+    for step in 0..80u64 {
+        let out = sim.step(&SimInput {
+            viewport: (78, 34),
+            now_ms: (step + 1) * SIM_TICK_MS,
+            chat_rows: chat.clone(),
+            active: true,
+        });
+        if let Some(cp) = out.workers.first().and_then(|w| w.chat_pos) {
+            saw_chat_pos = Some(cp);
+        }
+        if out.fx.iter().any(|fx| {
+            matches!(
+                fx.kind,
+                FxKind::Bark {
+                    event: BarkEvent::ManualMining,
+                    ..
+                }
+            )
+        }) {
+            saw_manual_bark = true;
+        }
+    }
+    assert!(
+        saw_chat_pos.is_some(),
+        "Isako must report WorkerView::chat_pos = Some((col, row)) while mining live chat"
+    );
+    assert!(
+        saw_manual_bark,
+        "Isako must emit BarkEvent::ManualMining while hand-mining chat logs"
+    );
+
+    // 2. Vowel-only chat (stone only) while seeking iron_ore -> emits `BarkEvent::MissingOre`!
+    let mut sim2 = FactorySim::new(100, 78, 34).map_err(|e| e.0)?;
+    let iron = sim2.catalog.item_id("iron_ore").ok_or("missing iron_ore")?;
+    let vowel_chat = scan_lines(&["aeiou aeiou aeiou", "eee aaa ooo uuu"]);
+    sim2.quarry.sync_rows(&vowel_chat);
+    sim2.brain.workers[0].stack.clear();
+    sim2.brain.workers[0]
+        .stack
+        .push(crate::factory::brain::Task::MineChat {
+            target_ore: Some(iron),
+            ores_needed: 4,
+            ticks_budget: 24,
+            cooldown: 0,
+        });
+    let mut saw_missing_bark = false;
+    let mut saw_vowel_chat_pos = false;
+    for _ in 0..20 {
+        sim2.step_one_tick(&vowel_chat);
+        let snap = sim2.snapshot_view();
+        if snap.workers[0].chat_pos.is_some() {
+            saw_vowel_chat_pos = true;
+        }
+        if snap.fx.iter().any(|fx| {
+            matches!(
+                fx.kind,
+                FxKind::Bark {
+                    event: BarkEvent::MissingOre,
+                    ..
+                }
+            )
+        }) {
+            saw_missing_bark = true;
+        }
+    }
+    assert!(saw_vowel_chat_pos);
+    assert!(
+        saw_missing_bark,
+        "mining vowel-only chat when seeking iron_ore must trigger BarkEvent::MissingOre"
+    );
+    sim2.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String> {
+    use crate::factory::catalog::BarkEvent;
+    use crate::factory::world::FxKind;
+
+    let mut sim = FactorySim::new(123, 78, 34).map_err(|e| e.0)?;
+    let stone = sim.catalog.stone_item;
+    // Give Isako 30 excess stone (properly accounted in ledger) with zero StorageCrates placed.
+    sim.brain.workers[0].add_item(stone, 30);
+    *sim.world.ledger.mined.entry(stone).or_insert(0) += 30;
+    sim.brain.workers[0].stack.clear();
+
+    let mut saw_floor_stash_bark = false;
+    let mut pile_pos = None;
+    for _ in 0..80 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.fx_ring.iter().any(|fx| {
+            matches!(
+                fx.kind,
+                FxKind::Bark {
+                    event: BarkEvent::FloorStash,
+                    ..
+                }
+            )
+        }) {
+            saw_floor_stash_bark = true;
+        }
+        if let Some((p, _)) = sim.world.find_floor_pile_for_item(stone) {
+            pile_pos = Some(p);
+            break;
+        }
+    }
+    let p = pile_pos.ok_or("expected Isako to drop excess stone onto a SurfaceTile::FloorPile")?;
+    assert!(
+        saw_floor_stash_bark,
+        "dropping a FloorPile must emit BarkEvent::FloorStash"
+    );
+
+    // Place a StorageCrate and verify FloorPile pickup + conservation stays exact!
+    let crate_id = sim
+        .catalog
+        .machine_id("storage_crate")
+        .ok_or("missing storage_crate")?;
+    let crate_item = sim.catalog.machine(crate_id).item;
+    *sim.world.ledger.recipe_out.entry(crate_item).or_insert(0) += 1;
+    let crate_pos = Pos::new(25, 10);
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, crate_id, crate_pos, None, None)
+            .is_some()
+    );
+    let took = sim.world.take_floor_pile(p, stone, 32);
+    assert!(took > 0);
+    sim.brain.workers[0].add_item(stone, took);
+    assert!(
+        matches!(
+            sim.world.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Empty)
+        ),
+        "emptied FloorPile must return tile to SurfaceTile::Empty"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
 }
 

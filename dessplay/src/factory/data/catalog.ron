@@ -692,6 +692,21 @@
 
     // Data-driven micro-barks (triggered strictly by real sim events).
     barks: [
+        (event: ManualMining, lines: [
+            "Pickaxing chat logs... I should be at my terminal.",
+            "Chipping raw letters by hand. Need a gantry rig.",
+            "Chalk dust in my glasses. Manual mining is beneath me.",
+        ]),
+        (event: MissingOre, lines: [
+            "No iron in the upper log. Just vowels and junk.",
+            "Wrong letters in chat. Sifting through filler.",
+            "Dry vein up here. Someone type some consonants.",
+        ]),
+        (event: FloorStash, lines: [
+            "No crates yet. Dumping excess ore on the floor.",
+            "Pockets full. Leaving a neat pile on the floor.",
+            "Still no storage crate. Floor stash it is.",
+        ]),
         (event: SlowHandCraft, lines: [
             "Ten seconds to hammer ONE plate. Caveman engineering.",
             "My wrists aren't hydraulic. Building a press next.",

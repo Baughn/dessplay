@@ -19,13 +19,14 @@ use tuirealm::ratatui::buffer::Buffer;
 use tuirealm::ratatui::layout::Rect;
 
 use crate::config::HouseguestMode;
+use crate::factory::brain::WorkerKind;
 use crate::factory::catalog::Catalog;
 use crate::factory::depot::{
     FactoryDepotManifest as LocalManifest, RemoteSyncSnapshot, RoleClaim as LocalRoleClaim,
 };
 use crate::factory::persist::DepotCounter as LocalDepotCounter;
 use crate::factory::trace::RawTraceChunk;
-use crate::factory::{FactorySim, HeaderTelemetry, SIM_TICK_MS, SimInput, SimOutput, WorkerView};
+use crate::factory::{FactorySim, SIM_TICK_MS, SimInput, SimOutput};
 
 /// SQLite `settings` KV key used to persist Houseguest v2's state (zero schema
 /// migration, mirroring v1's `"houseguest_ledger"`).
@@ -141,70 +142,8 @@ pub fn render_sim_frame(
     focus_punch: Option<Rect>,
     truecolor: bool,
 ) {
-    let (total_supply_su, total_demand_su, any_overstressed) =
-        sim.world
-            .networks
-            .iter()
-            .fold((0u32, 0u32, false), |(s, d, o), n| {
-                (
-                    s.saturating_add(n.supply_su),
-                    d.saturating_add(n.demand_su),
-                    o || n.overstressed,
-                )
-            });
-    let latest_bark = sim
-        .world
-        .fx_ring
-        .iter()
-        .rev()
-        .find_map(|fx| match &fx.kind {
-            crate::factory::world::FxKind::Bark { text, .. } => Some(text.clone()),
-            _ => None,
-        });
-    let telemetry = HeaderTelemetry {
-        tick: sim.world.tick,
-        mode: sim.brain.mode,
-        goal: sim.brain.active_goal_label.clone(),
-        escrow_bps: sim.world.macro_project.as_ref().map(|e| e.progress_bps()),
-        total_supply_su,
-        total_demand_su,
-        any_overstressed,
-        room_tier: sim.world.room_tier,
-        mojo_tier: sim.world.mojo_tier,
-        focus_q8: sim.world.focus_q8,
-        latest_bark,
-    };
-    let workers = sim
-        .brain
-        .workers
-        .iter()
-        .map(|w| WorkerView {
-            id: w.id,
-            kind: w.kind,
-            pos: w.pos,
-            in_living: sim.world.zones.living.contains(w.pos),
-            busy: w.active_craft.is_some()
-                || matches!(
-                    w.stack.last(),
-                    Some(
-                        crate::factory::brain::Task::MineChat { .. }
-                            | crate::factory::brain::Task::HandCraft { .. }
-                            | crate::factory::brain::Task::PlaceGhost { .. }
-                            | crate::factory::brain::Task::RemoveEntity { .. }
-                    )
-                ),
-        })
-        .collect();
-    let out = SimOutput {
-        dirty: false,
-        telemetry,
-        workers,
-        zones: sim.world.zones,
-        depleted_chat_masks: sim.quarry.depleted_masks(),
-        fx: sim.world.fx_ring.clone(),
-        living_props: sim.world.living_props.clone(),
-    };
-    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor);
+    let out = sim.snapshot_view();
+    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor, false);
 }
 
 /// Comparison key for [`RemoteSyncSnapshot`] excluding `shared_now_sec`, so
@@ -467,6 +406,15 @@ impl FactoryOverlay {
             self.last_step_ms = Some(now);
         }
 
+        let isako_chat = (!view.chat_mining_paused && !chat_band.is_empty())
+            .then(|| {
+                out.workers
+                    .iter()
+                    .find(|w| w.kind == WorkerKind::Isako)
+                    .and_then(|w| w.chat_pos.map(|pos| (pos, w.busy)))
+            })
+            .flatten();
+
         render::paint_workshop(
             buf,
             &self.sim,
@@ -474,6 +422,7 @@ impl FactoryOverlay {
             view.canvas,
             view.focus_punch,
             view.truecolor,
+            isako_chat.is_some(),
         );
 
         if !view.chat_mining_paused {
@@ -485,6 +434,17 @@ impl FactoryOverlay {
                 &view.chat_skip_rects,
                 view.truecolor,
             );
+            if let Some((chat_pos, busy)) = isako_chat {
+                chat_fx::paint_chat_isako(
+                    buf,
+                    chat_band,
+                    chat_pos,
+                    busy,
+                    (self.sim.world.tick & 1) == 1,
+                    &view.chat_skip_rects,
+                    view.truecolor,
+                );
+            }
         }
 
         self.last_output = Some(out);
@@ -609,13 +569,13 @@ mod tests {
     }
 
     #[test]
-    fn chat_depletion_preserves_every_original_character() {
-        let (mut buf, chat, canvas, _) = sample_buffer();
+    fn destructive_chat_mining_erases_letters_and_invades_chat() {
+        let (orig_buf, chat, canvas, _) = sample_buffer();
         let band = chat_fx::upper_third_inner(chat);
-        let original_symbols: Vec<String> = (band.top()..band.bottom())
+        let original_non_space = (band.top()..band.bottom())
             .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
-            .map(|(x, y)| buf.cell((x, y)).unwrap().symbol().to_owned())
-            .collect();
+            .filter(|&(x, y)| !orig_buf.cell((x, y)).unwrap().symbol().trim().is_empty())
+            .count();
 
         let mut overlay = FactoryOverlay::new(7).unwrap();
         let view = FactoryView {
@@ -629,17 +589,111 @@ mod tests {
             chat_skip_rects: Vec::new(),
             truecolor: true,
         };
+        let mut saw_isako_in_chat = false;
+        let mut last_buf = orig_buf.clone();
         for step in 0..80u64 {
-            overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
+            // Re-render fresh underlying chat text each frame (just like ratatui
+            // draws ChatPane before FactoryOverlay paints over it).
+            let mut frame_buf = orig_buf.clone();
+            overlay.paint(&mut frame_buf, &view, step * SIM_TICK_MS);
+            let band_text: String = (band.top()..band.bottom())
+                .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
+                .map(|(x, y)| frame_buf.cell((x, y)).unwrap().symbol())
+                .collect();
+            if band_text.contains("╭═") {
+                saw_isako_in_chat = true;
+            }
+            last_buf = frame_buf;
         }
 
-        let after_symbols: Vec<String> = (band.top()..band.bottom())
+        let remaining_non_space = (band.top()..band.bottom())
             .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
-            .map(|(x, y)| buf.cell((x, y)).unwrap().symbol().to_owned())
+            .filter(|&(x, y)| {
+                let sym = last_buf.cell((x, y)).unwrap().symbol();
+                !sym.trim().is_empty() && !matches!(sym, "╭" | "═" | "▐" | "/" | "\\" | "." | "*")
+            })
+            .count();
+        assert!(
+            remaining_non_space < original_non_space,
+            "destructive chat mining must visibly erase mined letters in the upper third ({remaining_non_space} < {original_non_space})"
+        );
+        assert!(
+            saw_isako_in_chat,
+            "Isako should physically invade the upper-third chat box while mining"
+        );
+    }
+
+    #[test]
+    fn scrollback_hides_chat_mining_holes_and_keeps_chat_text_intact() {
+        let (orig_buf, chat, canvas, _) = sample_buffer();
+        let band = chat_fx::upper_third_inner(chat);
+        let original_symbols: Vec<String> = (band.top()..band.bottom())
+            .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
+            .map(|(x, y)| orig_buf.cell((x, y)).unwrap().symbol().to_owned())
+            .collect();
+
+        let mut overlay = FactoryOverlay::new(7).unwrap();
+        let live_view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        for step in 0..40u64 {
+            let mut frame_buf = orig_buf.clone();
+            overlay.paint(&mut frame_buf, &live_view, step * SIM_TICK_MS);
+        }
+
+        // User scrolls back in chat (`chat_mining_paused = true`): holes & chat sprite vanish!
+        let scrolled_view = FactoryView {
+            chat_mining_paused: true,
+            ..live_view
+        };
+        let mut scrolled_buf = orig_buf.clone();
+        overlay.paint(&mut scrolled_buf, &scrolled_view, 40 * SIM_TICK_MS);
+
+        let scrolled_symbols: Vec<String> = (band.top()..band.bottom())
+            .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
+            .map(|(x, y)| scrolled_buf.cell((x, y)).unwrap().symbol().to_owned())
             .collect();
         assert_eq!(
-            original_symbols, after_symbols,
-            "chat mining must never erase or overwrite original chat characters"
+            original_symbols, scrolled_symbols,
+            "scrolling back in chat must hide Isako's holes and sprite so chat reads 100% intact"
+        );
+    }
+
+    #[test]
+    fn chat_focus_does_not_pause_mining_until_user_scrolls_back() {
+        use crate::config::Settings;
+        use crate::ui::app::Ui;
+        use dessplay_core::types::UserId;
+        use tuirealm::event::{Event, Key, KeyEvent, KeyModifiers};
+        let settings = Settings {
+            username: Some("kim".into()),
+            password: Some("pw".into()),
+            houseguest_mode: HouseguestMode::FactoryAlways,
+            ..Settings::default()
+        };
+        let mut ui = Ui::with_setup(UserId::new("kim"), settings, vec!["/media".into()], false);
+        assert!(!ui.factory_view(&[]).suppressed);
+        // Default focus is Chat at live tail -> chat mining must NOT be paused!
+        assert!(
+            !ui.factory_view(&[]).chat_mining_paused,
+            "Focus::Chat at the live tail must allow destructive upper-third mining"
+        );
+        // Pressing PageUp scrolls back -> chat mining MUST pause so holes hide!
+        let _ = ui.handle(Event::Keyboard(KeyEvent {
+            code: Key::PageUp,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            ui.factory_view(&[]).chat_mining_paused,
+            "scrolling back in chat must pause mining and hide chat holes"
         );
     }
 
@@ -924,23 +978,28 @@ mod tests {
             .unwrap();
         assert_eq!(floor_cell.bg, crate::ui::theme::TRUECOLOR_BACKGROUND);
 
-        let rendered: String = (canvas.top()..canvas.bottom())
-            .map(|y| {
-                (canvas.left()..canvas.right())
-                    .map(|x| buf_rgb.cell((x, y)).unwrap().symbol())
+        let living = overlay.sim().world.zones.living;
+        let living_rendered: String = (living.y..living.bottom())
+            .map(|row| {
+                let sy = canvas.top().saturating_add(row);
+                (living.x..living.right())
+                    .map(|col| {
+                        let sx = canvas.left().saturating_add(col);
+                        buf_rgb.cell((sx, sy)).unwrap().symbol()
+                    })
                     .collect::<String>()
             })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            !rendered.contains("Alcove")
-                && !rendered.contains("Studio")
-                && !rendered.contains("Sanctum"),
-            "Living Space border must not show Alcove/Studio/Sanctum text:\n{rendered}"
+            !living_rendered.contains("Alcove")
+                && !living_rendered.contains("Studio")
+                && !living_rendered.contains("Sanctum"),
+            "Living Space border must not show Alcove/Studio/Sanctum text:\n{living_rendered}"
         );
         assert!(
-            rendered.contains('╤'),
-            "Living Space bottom border must retain the embedded ╤ hatch:\n{rendered}"
+            living_rendered.contains('╤'),
+            "Living Space bottom border must retain the embedded ╤ hatch:\n{living_rendered}"
         );
     }
 

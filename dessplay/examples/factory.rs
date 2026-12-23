@@ -141,6 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let checkpoints: &[(u64, &str, bool)] = &[
         (
+            24,
+            "Spacious 78x34 | t = 6s (Isako Invading Chat Box + Starter Recent)",
+            false,
+        ),
+        (
             5 * 60 * 4,
             "Spacious 78x34 | t = 5m (Early Smelter & Gofer)",
             false,

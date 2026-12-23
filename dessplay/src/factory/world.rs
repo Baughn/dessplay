@@ -97,7 +97,13 @@ pub enum TunnelRole {
     Exit,
 }
 
-/// Surface layer tile (machines, belts, splitters, tunnels).
+/// Maximum items held in one [`SurfaceTile::FloorPile`].
+pub const FLOOR_PILE_CAP: u32 = 32;
+
+/// Maximum simultaneous [`SurfaceTile::FloorPile`] tiles on the workshop floor.
+pub const MAX_FLOOR_PILES: usize = 8;
+
+/// Surface layer tile (machines, belts, splitters, tunnels, floor piles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurfaceTile {
     /// Open walkable floor.
@@ -148,6 +154,14 @@ pub enum SurfaceTile {
         backing_item: ItemId,
         /// Carried item.
         item: Option<(ItemId, u8)>,
+    },
+    /// Loose stashed floor pile of excess/unneeded items (`<= 32` per tile,
+    /// `100%` mass-conserved in `assert_conservation`).
+    FloorPile {
+        /// Stashed item ID.
+        item: ItemId,
+        /// Number of items stacked on this tile (`1..=32`).
+        count: u32,
     },
 }
 
@@ -665,6 +679,20 @@ impl World {
             .entry(catalog.starter_kit.tool_item)
             .or_insert(0) += 1;
 
+        // Pre-seed Recent Constructions with Day-1 starter fixtures so the pane is informative at t = 0.
+        world.recent_builds.push_back(BuildLogEntry {
+            name: catalog.item(wb_item).name.clone(),
+            count: 1,
+            tick: 0,
+        });
+        if catalog.starter_kit.starter_mojos > 0 {
+            world.recent_builds.push_back(BuildLogEntry {
+                name: "Starter Mojo".to_string(),
+                count: u32::from(catalog.starter_kit.starter_mojos),
+                tick: 0,
+            });
+        }
+
         world
     }
 
@@ -704,9 +732,167 @@ impl World {
                     event,
                     text: text.to_string(),
                 },
-                16,
+                28,
             );
         }
+    }
+
+    /// Count active [`SurfaceTile::FloorPile`] tiles on the workshop grid.
+    pub fn floor_pile_count(&self) -> usize {
+        self.cells
+            .iter()
+            .filter(|c| matches!(c.surface, SurfaceTile::FloorPile { .. }))
+            .count()
+    }
+
+    /// Deposit up to `qty` units of `item` into a [`SurfaceTile::FloorPile`] at `pos`
+    /// (topping up an existing same-item pile up to `FLOOR_PILE_CAP`, or creating a
+    /// new pile on an empty tile if `< MAX_FLOOR_PILES`). Returns actual deposited count.
+    pub fn drop_floor_pile(&mut self, pos: Pos, item: ItemId, qty: u32) -> u32 {
+        if qty == 0 || pos.y == 0 || self.zones.living.contains(pos) {
+            return 0;
+        }
+        if self.zones.build_log.is_some_and(|bl| bl.contains(pos)) {
+            return 0;
+        }
+        let current_piles = self.floor_pile_count();
+        let Some(c) = self.cell_mut(pos) else {
+            return 0;
+        };
+        match &mut c.surface {
+            SurfaceTile::FloorPile {
+                item: existing,
+                count,
+            } if *existing == item && *count < FLOOR_PILE_CAP => {
+                let add = qty.min(FLOOR_PILE_CAP - *count);
+                *count += add;
+                add
+            }
+            SurfaceTile::Empty if current_piles < MAX_FLOOR_PILES => {
+                let add = qty.min(FLOOR_PILE_CAP);
+                c.surface = SurfaceTile::FloorPile { item, count: add };
+                add
+            }
+            _ => 0,
+        }
+    }
+
+    /// Withdraw up to `want` units of `item` from a [`SurfaceTile::FloorPile`] at `pos`.
+    /// Converts the tile back to [`SurfaceTile::Empty`] when emptied.
+    pub fn take_floor_pile(&mut self, pos: Pos, item: ItemId, want: u32) -> u32 {
+        if want == 0 {
+            return 0;
+        }
+        let Some(c) = self.cell_mut(pos) else {
+            return 0;
+        };
+        if let SurfaceTile::FloorPile {
+            item: existing,
+            count,
+        } = &mut c.surface
+            && *existing == item
+            && *count > 0
+        {
+            let take = (*count).min(want);
+            *count -= take;
+            if *count == 0 {
+                c.surface = SurfaceTile::Empty;
+            }
+            return take;
+        }
+        0
+    }
+
+    /// Find any [`SurfaceTile::FloorPile`] holding `item`, returning `(pos, count)`.
+    pub fn find_floor_pile_for_item(&self, item: ItemId) -> Option<(Pos, u32)> {
+        for y in 1..self.height {
+            for x in 0..self.width {
+                let p = Pos::new(x, y);
+                if let Some(SurfaceTile::FloorPile { item: it, count }) =
+                    self.cell(p).map(|c| c.surface)
+                    && it == item
+                    && count > 0
+                {
+                    return Some((p, count));
+                }
+            }
+        }
+        None
+    }
+
+    /// Find any existing [`SurfaceTile::FloorPile`], returning `(pos, item, count)`.
+    pub fn find_any_floor_pile(&self) -> Option<(Pos, ItemId, u32)> {
+        for y in 1..self.height {
+            for x in 0..self.width {
+                let p = Pos::new(x, y);
+                if let Some(SurfaceTile::FloorPile { item, count }) =
+                    self.cell(p).map(|c| c.surface)
+                    && count > 0
+                {
+                    return Some((p, item, count));
+                }
+            }
+        }
+        None
+    }
+
+    /// Choose a tidy open floor tile (or existing same-item pile with headroom)
+    /// near `near` for stashing excess ore when no StorageCrate has space.
+    pub fn find_drop_pos_for_pile(&self, near: Pos, item: ItemId) -> Option<Pos> {
+        let mut best_existing: Option<(u16, Pos)> = None;
+        let mut pile_count = 0usize;
+        for y in 1..self.height {
+            for x in 0..self.width {
+                let p = Pos::new(x, y);
+                if let Some(SurfaceTile::FloorPile { item: it, count }) =
+                    self.cell(p).map(|c| c.surface)
+                {
+                    pile_count += 1;
+                    if it == item && count < FLOOR_PILE_CAP {
+                        let d = p.manhattan(near);
+                        if best_existing.is_none_or(|(bd, _)| d < bd) {
+                            best_existing = Some((d, p));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, p)) = best_existing {
+            return Some(p);
+        }
+        if pile_count >= MAX_FLOOR_PILES {
+            return None;
+        }
+        let mut best: Option<(u16, Pos)> = None;
+        let y_lo = self.zones.production.y.max(1);
+        let y_hi = self.height.saturating_sub(1);
+        for y in y_lo..y_hi {
+            for x in 1..self.width.saturating_sub(1) {
+                let p = Pos::new(x, y);
+                if self.zones.living.contains(p)
+                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    || self.ghosts.contains_key(&p)
+                {
+                    continue;
+                }
+                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty)) {
+                    continue;
+                }
+                let near_machine = Dir::ALL.iter().any(|&d| {
+                    p.step(d, self.width, self.height)
+                        .and_then(|np| self.cell(np))
+                        .is_some_and(|c| matches!(c.surface, SurfaceTile::MachinePart { .. }))
+                });
+                if near_machine {
+                    continue;
+                }
+                let d = p.manhattan(near);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     /// Record a completed construction in `recent_builds` (capped at 8 entries).
@@ -950,6 +1136,12 @@ impl World {
                 }
                 c.surface = SurfaceTile::Empty;
             }
+            SurfaceTile::FloorPile { item, count } => {
+                if count > 0 {
+                    refund.push((item, count));
+                }
+                c.surface = SurfaceTile::Empty;
+            }
             SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
         }
         refund
@@ -973,7 +1165,7 @@ impl World {
                 PortIo::Bidir => true,
             },
             SurfaceTile::MachinePart { .. } => true,
-            SurfaceTile::Empty => false,
+            SurfaceTile::Empty | SurfaceTile::FloorPile { .. } => false,
         }
     }
 
@@ -1503,6 +1695,9 @@ impl World {
                         *actual.entry(it).or_insert(0) += 1;
                     }
                 }
+                SurfaceTile::FloorPile { item, count } => {
+                    *actual.entry(item).or_insert(0) += u64::from(count);
+                }
                 SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
             }
             if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
@@ -1627,7 +1822,8 @@ impl World {
                     Some(
                         SurfaceTile::Belt { .. }
                         | SurfaceTile::Splitter { .. }
-                        | SurfaceTile::Tunnel { .. },
+                        | SurfaceTile::Tunnel { .. }
+                        | SurfaceTile::FloorPile { .. },
                     ) => {
                         refunds.extend(self.remove_surface_tile_raw(p));
                     }
@@ -1820,7 +2016,7 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         SurfaceTile::Belt { item, .. }
         | SurfaceTile::Splitter { item, .. }
         | SurfaceTile::Tunnel { item, .. } => *item = None,
-        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::FloorPile { .. } => {}
     }
 }
 
@@ -1829,7 +2025,7 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         SurfaceTile::Belt { item, .. }
         | SurfaceTile::Splitter { item, .. }
         | SurfaceTile::Tunnel { item, .. } => *item = Some(val),
-        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::FloorPile { .. } => {}
     }
 }
 

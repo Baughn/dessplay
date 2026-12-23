@@ -110,6 +110,9 @@ pub enum Task {
     },
 }
 
+/// Cooldown between Isako's routine grumble barks (`40` ticks = `10s` at 4 Hz).
+const GRUMBLE_COOLDOWN_TICKS: u16 = 40;
+
 /// One autonomous agent in the unified `WorkerPool` (Isako or a Mojo).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worker {
@@ -119,6 +122,10 @@ pub struct Worker {
     pub kind: WorkerKind,
     /// Current grid coordinate (`world.zones.living.contains(pos)` drives threshold switch!).
     pub pos: Pos,
+    /// When actively mining a live upper-third chat cell, its `(col, row)` inside
+    /// the chat inner area so `ui/factory_view` draws Isako directly inside chat!
+    #[serde(default)]
+    pub active_chat_pos: Option<(u16, u16)>,
     /// Unbounded distinct-slug personal inventory (`BTreeMap` prevents slot-full softlocks).
     pub inventory: BTreeMap<ItemId, u32>,
     /// Equipped mining tool item (`Some(chalk_pickaxe)` / `Some(kinetic_hand_auger)` for Isako).
@@ -202,6 +209,7 @@ impl Brain {
             id: 0,
             kind: WorkerKind::Isako,
             pos: start,
+            active_chat_pos: None,
             inventory: BTreeMap::new(),
             equipped_tool: Some(catalog.starter_kit.tool_item),
             active_craft: None,
@@ -216,6 +224,7 @@ impl Brain {
                     start.x.saturating_sub(u16::from(i) + 1),
                     start.y.min(world.height.saturating_sub(1)),
                 ),
+                active_chat_pos: None,
                 inventory: BTreeMap::new(),
                 equipped_tool: None,
                 active_craft: None,
@@ -541,6 +550,7 @@ impl Brain {
                         id: self.workers.len() as WorkerId,
                         kind: WorkerKind::Mojo,
                         pos: start,
+                        active_chat_pos: None,
                         inventory: BTreeMap::new(),
                         equipped_tool: None,
                         active_craft: None,
@@ -946,10 +956,54 @@ impl Brain {
             }
         }
 
+        // 1b. Stash excess raw ore (> 24 units; keeps >= 12 in pocket so active crafts
+        //     never starve!) into a StorageCrate if one has room, or onto an open
+        //     FloorPile with a grumble when no crates exist yet!
+        let isako_pos = self.workers[0].pos;
+        if let Some((excess_item, excess_qty)) = self.find_excess_raw_ore_to_stash(catalog) {
+            if let Some((crate_uid, crate_pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    ) && m.accepts_input(catalog, excess_item)
+                })
+                .map(|m| (m.uid, m.pos))
+            {
+                let dep = excess_qty.min(16) as i32;
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Transfer {
+                    machine_uid: Some(crate_uid),
+                    item: excess_item,
+                    delta: dep,
+                    as_fuel: false,
+                });
+                w.stack.push(Task::MoveTo(crate_pos));
+                return;
+            }
+            if let Some(drop_pos) = world.find_drop_pos_for_pile(isako_pos, excess_item) {
+                if self.bark_cooldown == 0 {
+                    world.emit_bark(catalog, isako_pos, BarkEvent::FloorStash);
+                    self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                }
+                let dep = excess_qty.min(16) as i32;
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Transfer {
+                    machine_uid: None,
+                    item: excess_item,
+                    delta: dep,
+                    as_fuel: false,
+                });
+                w.stack.push(Task::MoveTo(drop_pos));
+                return;
+            }
+        }
+
         // 2. Execute highest-priority unreserved ghost across both surface & kinetic planes
         //    (Deconstruct=0 -> Generator=1 -> Shaft=2 -> Machine=3 -> Belt/Tunnel/Splitter=4),
         //    walking smoothly tile-by-tile via nearest-neighbor tie-breaking.
-        let isako_pos = self.workers[0].pos;
         let next_ghost: Option<(Pos, GhostOp)> = world
             .ghosts
             .iter()
@@ -1009,8 +1063,39 @@ impl Brain {
             }
         }
 
-        // 4. Otherwise tend any unbelted (NEEDS_GOFER) hungry machine, or take a short Living break.
+        // 4. Otherwise tend any unbelted (NEEDS_GOFER) hungry machine, sweep FloorPiles
+        //    into StorageCrates once crates exist, or take a short Living break.
         if self.push_gofer_hungry_machine(catalog, world) {
+            return;
+        }
+        if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
+            && let Some((crate_uid, crate_pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    ) && m.accepts_input(catalog, pile_item)
+                })
+                .map(|m| (m.uid, m.pos))
+        {
+            let take = pile_qty.min(16) as i32;
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(crate_uid),
+                item: pile_item,
+                delta: take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(crate_pos));
+            w.stack.push(Task::Transfer {
+                machine_uid: None,
+                item: pile_item,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(pile_pos));
             return;
         }
 
@@ -1073,6 +1158,20 @@ impl Brain {
                 as_fuel: false,
             });
             w.stack.push(Task::MoveTo(pos));
+            return true;
+        }
+
+        // A2. Pull from any stashed FloorPile holding `item`!
+        if let Some((pile_pos, avail)) = world.find_floor_pile_for_item(item) {
+            let take = avail.min(missing).min(16) as i32;
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: None,
+                item,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(pile_pos));
             return true;
         }
 
@@ -1487,6 +1586,39 @@ impl Brain {
             return;
         }
 
+        // Sweep loose FloorPiles into StorageCrates once a crate exists!
+        if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
+            && pile_pos.manhattan(isako_pos) <= leash
+            && let Some((crate_uid, crate_pos)) = world
+                .machines
+                .values()
+                .find(|m| {
+                    matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    ) && m.accepts_input(catalog, pile_item)
+                })
+                .map(|m| (m.uid, m.pos))
+        {
+            let take = pile_qty.min(carry_cap) as i32;
+            let w = &mut self.workers[wid];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(crate_uid),
+                item: pile_item,
+                delta: take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(crate_pos));
+            w.stack.push(Task::Transfer {
+                machine_uid: None,
+                item: pile_item,
+                delta: -take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(pile_pos));
+            return;
+        }
+
         // Idle wander near threshold / Isako.
         let rest = if mojo_pos.manhattan(isako_pos) > 8 {
             isako_pos
@@ -1513,8 +1645,12 @@ impl Brain {
         chat_rows: &[ChatScanRow],
     ) {
         let Some(top) = self.workers[wid].stack.last().cloned() else {
+            self.workers[wid].active_chat_pos = None;
             return;
         };
+        if !matches!(top, Task::MineChat { .. }) {
+            self.workers[wid].active_chat_pos = None;
+        }
 
         match top {
             Task::MoveTo(target) => {
@@ -1561,6 +1697,7 @@ impl Brain {
             } => {
                 self.recent_mine_ticks = self.recent_mine_ticks.saturating_add(1);
                 if ticks_budget <= 1 {
+                    self.workers[wid].active_chat_pos = None;
                     self.workers[wid].stack.pop();
                     return;
                 }
@@ -1569,6 +1706,15 @@ impl Brain {
                 }) = self.workers[wid].stack.last_mut()
                 {
                     *b -= 1;
+                }
+                // Keep Isako visibly inside the upper-third chat box aimed at the next
+                // unmined letter between pickaxe swings (None if west-seam fallback).
+                if let Some((r_idx, col, _)) =
+                    quarry.peek_target_cell(catalog, chat_rows, target_ore)
+                {
+                    self.workers[wid].active_chat_pos = Some((u16::from(col), u16::from(r_idx)));
+                } else {
+                    self.workers[wid].active_chat_pos = None;
                 }
                 if cooldown > 0 {
                     if let Some(Task::MineChat { cooldown: c, .. }) =
@@ -1593,6 +1739,12 @@ impl Brain {
                     self.workers[wid].add_item(hit.item, hit.qty);
                     *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
                     let pos = self.workers[wid].pos;
+                    if let Some((r_idx, col)) = hit.chat_cell {
+                        self.workers[wid].active_chat_pos =
+                            Some((u16::from(col), u16::from(r_idx)));
+                    } else {
+                        self.workers[wid].active_chat_pos = None;
+                    }
                     world.push_fx(
                         pos,
                         FxKind::Strike {
@@ -1600,11 +1752,23 @@ impl Brain {
                         },
                         2,
                     );
+                    // Frequent, unmistakable Isako grumbles while hand-mining chat logs.
+                    if wid == 0 && self.bark_cooldown == 0 {
+                        let wrong_ore = target_ore.is_some_and(|want| want != hit.item);
+                        let ev = if wrong_ore {
+                            BarkEvent::MissingOre
+                        } else {
+                            BarkEvent::ManualMining
+                        };
+                        world.emit_bark(catalog, pos, ev);
+                        self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                    }
                     if target_ore.is_none() || target_ore == Some(hit.item) {
                         got_target = hit.qty.min(u32::from(u8::MAX)) as u8;
                     }
                 }
                 if ores_needed <= got_target {
+                    self.workers[wid].active_chat_pos = None;
                     self.workers[wid].stack.pop();
                 } else if let Some(Task::MineChat {
                     ores_needed: rem,
@@ -1647,7 +1811,7 @@ impl Brain {
                     if hand_ticks >= 24 && self.bark_cooldown == 0 {
                         let pos = self.workers[wid].pos;
                         world.emit_bark(catalog, pos, BarkEvent::SlowHandCraft);
-                        self.bark_cooldown = 120;
+                        self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                     }
                 }
                 if let Some(ac) = self.workers[wid].active_craft.as_mut() {
@@ -1893,10 +2057,10 @@ impl Brain {
                                 let trips = self.recent_gofer_trips.entry(uid).or_insert(0);
                                 *trips += 1;
                                 self.last_gofer_hint = Some((None, uid, item));
-                                if *trips >= 3 && self.bark_cooldown == 0 {
+                                if *trips >= 2 && self.bark_cooldown == 0 {
                                     let pos = self.workers[0].pos;
                                     world.emit_bark(catalog, pos, BarkEvent::HumanGofer);
-                                    self.bark_cooldown = 120;
+                                    self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                                 }
                             }
                         }
@@ -1925,10 +2089,30 @@ impl Brain {
                             self.workers[wid].add_item(item, taken);
                         }
                     }
-                } else if delta < 0 {
-                    // Partial incomplete belt dead-end pickup at worker's current pos.
+                } else if delta > 0 {
+                    // Drop excess items onto an open FloorPile at worker's current pos (100% conserved!).
                     let pos = self.workers[wid].pos;
-                    if let Some(c) = world.cell_mut(pos) {
+                    let want = delta as u32;
+                    let have = self.workers[wid].count(item).min(want);
+                    if have > 0 {
+                        let placed = world.drop_floor_pile(pos, item, have);
+                        if placed > 0 {
+                            self.workers[wid].take_item(item, placed);
+                            world.push_fx(pos, FxKind::CompileFlash, 2);
+                            if wid == 0 && self.bark_cooldown == 0 {
+                                world.emit_bark(catalog, pos, BarkEvent::FloorStash);
+                                self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                            }
+                        }
+                    }
+                } else if delta < 0 {
+                    // Pull from FloorPile first, otherwise partial incomplete belt dead-end pickup.
+                    let pos = self.workers[wid].pos;
+                    let want = delta.unsigned_abs();
+                    let from_pile = world.take_floor_pile(pos, item, want);
+                    if from_pile > 0 {
+                        self.workers[wid].add_item(item, from_pile);
+                    } else if let Some(c) = world.cell_mut(pos) {
                         let taken = match &mut c.surface {
                             SurfaceTile::Belt {
                                 item: slot @ Some(_),
@@ -1989,6 +2173,19 @@ impl Brain {
                 }
             }
         }
+    }
+
+    /// Find any raw ore in Isako's pockets above `24` units that can be stashed
+    /// into a StorageCrate or onto a `SurfaceTile::FloorPile`.
+    fn find_excess_raw_ore_to_stash(&self, catalog: &Catalog) -> Option<(ItemId, u32)> {
+        let isako = self.workers.first()?;
+        for ore in &catalog.ores {
+            let have = isako.count(ore.item);
+            if have > 24 {
+                return Some((ore.item, have - 12));
+            }
+        }
+        None
     }
 }
 

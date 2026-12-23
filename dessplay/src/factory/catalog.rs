@@ -217,6 +217,12 @@ pub enum MojoTier {
 /// Grounded simulation event category for data-driven micro-barks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BarkEvent {
+    /// Isako mines upper-third chat letters by hand with her pickaxe/auger.
+    ManualMining,
+    /// Target ore is missing from the upper-third chat log.
+    MissingOre,
+    /// Pockets full with no storage crate available: dumping excess ore on the floor.
+    FloorStash,
     /// Isako suffers a slow hand-craft (`>= 24` ticks).
     SlowHandCraft,
     /// Isako runs repeated manual gofer trips on an unbelted port.

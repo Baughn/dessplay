@@ -4202,6 +4202,11 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   pre-exported `easel` PNG compositor (`< 2 MiB` RAM, zero `resvg`), diegetic
   `╠╤╣` threshold switch, and full `catalog.ron` 60–90h expansion
   (`mojo_kira_kernel_v2`, Daikoku Relay I–IV & V+) with zero engine edits.
-- **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
-  `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
-  to visit with Yasako, hiking-trail benches).
+- **Phase 4+ (Future hooks):**
+  - Off-screen endgame destinations via the same `ProjectEscrow` +
+    `catalog.ron` + `Away` mechanism (e.g., theme park parts to visit with
+    Yasako, hiking-trail benches).
+  - **Periods → Seeds → Trees forestry chain (todo):** Periods (`.`) mined
+    from the upper third of chat yield `seed`s → Isako plants trees inside
+    the workshop to produce wood for crates and wooden furniture, or
+    sells/exports surplus seeds once she has enough trees.

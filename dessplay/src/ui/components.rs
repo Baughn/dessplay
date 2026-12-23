@@ -1567,6 +1567,13 @@ impl ChatPane {
         })
     }
 
+    /// True whenever the user has scrolled away from the live tail (by wheel,
+    /// page key, or anchor) so Houseguest v2 hides its upper-third chat holes
+    /// and lets the underlying chat log read intact.
+    pub(crate) fn is_scrolled_back(&self) -> bool {
+        self.left_tail.is_some() || self.scroll_anchor.is_some() || self.scroll_delta < 0
+    }
+
     /// Back to following the newest line (a click on the accordion).
     fn follow(&mut self) {
         self.scroll_anchor = None;

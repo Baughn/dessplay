@@ -1,10 +1,11 @@
-//! Non-destructive upper-third chat mining ("Lexical Geology") over the
+//! Destructive upper-third chat mining ("Lexical Geology") over the
 //! post-render `ratatui::Buffer`.
 //!
 //! Reads rendered characters from the upper third of `#chat-log-frame` (inside
 //! borders), skipping inline protocol images, unrevealed spoiler spans, and
-//! wide trailing cells. Depleted cells keep their original glyphs intact and
-//! are restyled in-place as readable carved bedrock slate.
+//! wide trailing cells. Mined cells are visibly erased (`' '`) while at the
+//! live tail (even when chat is focused) and cleanly revealed intact whenever
+//! the user scrolls back, selects text, or searches.
 
 use tuirealm::ratatui::buffer::Buffer;
 use tuirealm::ratatui::layout::{Position, Rect};
@@ -12,7 +13,7 @@ use tuirealm::ratatui::style::{Color, Modifier};
 
 use crate::factory::chat_mine::{ChatScanCell, ChatScanRow};
 use crate::factory::world::{FxEvent, FxKind};
-use crate::ui::cells::{untouchable, width};
+use crate::ui::cells::{Ink, put, untouchable, width};
 
 /// Compute the inner upper-third mining band of the chat pane (inside borders).
 /// Returns an empty rect if the chat pane is too small to mine cleanly.
@@ -124,8 +125,10 @@ pub(crate) fn scan_upper_third(buf: &Buffer, band: Rect, skip_rects: &[Rect]) ->
     rows
 }
 
-/// Apply non-destructive "Depleted Strata" styling and brief strike glints to
-/// the upper third of the chat pane. Original glyphs are NEVER erased.
+/// Apply destructive upper-third chat mining holes (`' '`) and bright active
+/// pickaxe strike sparks (`*`) over the post-render chat buffer. Skips
+/// protocol-image cells and unrevealed spoiler rects, and clears wide-glyph
+/// pairs together so no half-wide residue remains.
 pub(crate) fn apply_chat_depletion(
     buf: &mut Buffer,
     band: Rect,
@@ -137,11 +140,6 @@ pub(crate) fn apply_chat_depletion(
     if band.is_empty() {
         return;
     }
-    let bedrock_fg = if truecolor {
-        Color::Rgb(72, 79, 88)
-    } else {
-        Color::DarkGray
-    };
     let strike_fg = if truecolor {
         Color::Rgb(255, 211, 61)
     } else {
@@ -165,18 +163,41 @@ pub(crate) fn apply_chat_depletion(
             if skip_rects.iter().any(|rect| rect.contains(pos)) {
                 continue;
             }
-            let Some(cell) = buf.cell_mut((x, y)) else {
-                continue;
+            let cell_w = match buf.cell((x, y)) {
+                Some(cell) if !untouchable(cell) && !cell.symbol().trim().is_empty() => width(cell),
+                _ => continue,
             };
-            if untouchable(cell) || cell.symbol().trim().is_empty() {
-                continue;
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(" ");
+                cell.modifier.remove(
+                    Modifier::BOLD
+                        | Modifier::UNDERLINED
+                        | Modifier::CROSSED_OUT
+                        | Modifier::REVERSED,
+                );
             }
-            cell.set_fg(bedrock_fg);
-            cell.modifier.remove(Modifier::BOLD);
+            if cell_w > 1 {
+                let trail_x = x.saturating_add(1);
+                if trail_x < band.right()
+                    && !skip_rects
+                        .iter()
+                        .any(|rect| rect.contains(Position::new(trail_x, y)))
+                    && let Some(trail) = buf.cell_mut((trail_x, y))
+                    && !untouchable(trail)
+                {
+                    trail.set_symbol(" ");
+                    trail.modifier.remove(
+                        Modifier::BOLD
+                            | Modifier::UNDERLINED
+                            | Modifier::CROSSED_OUT
+                            | Modifier::REVERSED,
+                    );
+                }
+            }
         }
     }
 
-    // Highlight any active mining strike cell in-place without replacing its glyph.
+    // Paint bright pickaxe strike spark over active mined chat cell.
     for ev in fx {
         if let FxKind::Strike {
             chat_cell: Some((row_idx, col)),
@@ -191,13 +212,110 @@ pub(crate) fn apply_chat_depletion(
             if skip_rects.iter().any(|rect| rect.contains(pos)) {
                 continue;
             }
-            if let Some(cell) = buf.cell_mut((x, y))
-                && !untouchable(cell)
-                && !cell.symbol().trim().is_empty()
-            {
+            let cell_w = match buf.cell((x, y)) {
+                Some(cell) if !untouchable(cell) => width(cell),
+                _ => continue,
+            };
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol("*");
                 cell.set_fg(strike_fg);
                 cell.modifier.insert(Modifier::BOLD);
             }
+            if cell_w > 1 {
+                let trail_x = x.saturating_add(1);
+                if trail_x < band.right()
+                    && !skip_rects
+                        .iter()
+                        .any(|rect| rect.contains(Position::new(trail_x, y)))
+                    && let Some(trail) = buf.cell_mut((trail_x, y))
+                    && !untouchable(trail)
+                {
+                    trail.set_symbol(" ");
+                }
+            }
         }
+    }
+}
+
+/// Paint `2×2` Isako right inside the upper third of the chat pane next to the
+/// letter she is currently pickaxing (`chat_pos = (col, row)`), skipping
+/// protocol-image cells and unrevealed spoilers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_chat_isako(
+    buf: &mut Buffer,
+    band: Rect,
+    chat_pos: (u16, u16),
+    busy: bool,
+    tick_phase: bool,
+    skip_rects: &[Rect],
+    truecolor: bool,
+) {
+    if band.width < 2 || band.height < 1 {
+        return;
+    }
+    let (hair_fg, visor_fg, body_fg, tool_fg) = if truecolor {
+        (
+            Color::Rgb(95, 86, 112),
+            Color::Rgb(255, 68, 85),
+            Color::Rgb(201, 209, 217),
+            Color::Rgb(88, 166, 255),
+        )
+    } else {
+        (Color::White, Color::LightRed, Color::White, Color::Cyan)
+    };
+
+    let target_x = band.left().saturating_add(chat_pos.0);
+    let target_y = band.top().saturating_add(chat_pos.1);
+    let max_ix = band.right().saturating_sub(2);
+    // Stand immediately right of the struck letter when room allows, else left.
+    let ix = if target_x.saturating_add(1) <= max_ix {
+        target_x.saturating_add(1)
+    } else {
+        target_x.saturating_sub(2).max(band.left())
+    };
+    let iy = if band.height >= 2 {
+        target_y
+            .min(band.bottom().saturating_sub(2))
+            .max(band.top())
+    } else {
+        band.top()
+    };
+
+    let tool = if busy {
+        if tick_phase { '/' } else { '\\' }
+    } else {
+        '.'
+    };
+    let cells = [
+        (ix, iy, '╭', Ink::new(hair_fg, Modifier::BOLD)),
+        (
+            ix.saturating_add(1),
+            iy,
+            '═',
+            Ink::new(visor_fg, Modifier::BOLD),
+        ),
+        (
+            ix,
+            iy.saturating_add(1),
+            '▐',
+            Ink::new(body_fg, Modifier::empty()),
+        ),
+        (
+            ix.saturating_add(1),
+            iy.saturating_add(1),
+            tool,
+            Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
+        ),
+    ];
+
+    for (x, y, ch, ink) in cells {
+        if x < band.left() || x >= band.right() || y < band.top() || y >= band.bottom() {
+            continue;
+        }
+        let pos = Position::new(x, y);
+        if skip_rects.iter().any(|rect| rect.contains(pos)) {
+            continue;
+        }
+        let _ = put(buf, i32::from(x), i32::from(y), ch, ink);
     }
 }

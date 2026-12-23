@@ -146,6 +146,41 @@ impl ChatQuarry {
         None
     }
 
+    /// Peek the exact next unmined chat cell `(row_idx, col, ore_id)` that
+    /// [`Self::mine_strike`] would target (returns `None` when chat is quiet or
+    /// fully depleted and west-seam deep-bore would be used instead).
+    pub fn peek_target_cell(
+        &self,
+        catalog: &Catalog,
+        incoming: &[ChatScanRow],
+        preferred_ore: Option<ItemId>,
+    ) -> Option<(u8, u8, ItemId)> {
+        let mut best: Option<(u8, u8, ItemId)> = None;
+        for (r_idx, row) in incoming.iter().enumerate() {
+            let Some(qrow) = self.rows.get(r_idx) else {
+                continue;
+            };
+            for &cell in row.cells.iter().rev() {
+                if cell.col >= 126 {
+                    continue;
+                }
+                if (qrow.depleted_cols & (1u128 << cell.col)) != 0 {
+                    continue;
+                }
+                let Some(ore) = Self::classify_cell(catalog, cell) else {
+                    continue;
+                };
+                if preferred_ore.is_none() || preferred_ore == Some(ore) {
+                    return Some((r_idx as u8, cell.col, ore));
+                }
+                if best.is_none() {
+                    best = Some((r_idx as u8, cell.col, ore));
+                }
+            }
+        }
+        best
+    }
+
     /// Extract ore matching `preferred_ore` (or any unmined glyph if `None`)
     /// from the visible chat rows; falls back cleanly to the west-seam
     /// sub-strata deep-bore when chat is quiet or depleted.
