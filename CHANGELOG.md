@@ -53,6 +53,12 @@ Add new days at the top. Add new entries at the bottom of existing days.
   there is space for it. It counts everything in the workshop, with what Isako
   is carrying herself in parentheses (`Iron Ore 14 (2)`), and turns the page
   every 15 seconds when the list is too long to fit.
+- Changed: Isako can now carry only 4 kinds of things and 16 in all. The rest
+  goes into storage in her alcove, which she fetches from when a craft needs
+  more than one load, or into a nearby crate, or onto the ground if she is far
+  from both. The Inventory box now lists just what she is carrying.
+- Fixed: Isako no longer stops working for good an hour or so in, stuck at
+  "Hand Auger (0%)". Workshops where she already has will pick up again.
 
 ## 2026-12-23
 

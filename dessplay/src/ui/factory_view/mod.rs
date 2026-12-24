@@ -1383,17 +1383,29 @@ mod tests {
     }
 
     #[test]
-    fn inventory_sits_directly_above_recent_when_there_is_space() {
-        let frame = |h: u16, punch: Option<Rect>, stock: &[(&str, u32, u32)], tick: u64| {
+    fn inventory_shows_what_isako_carries_directly_above_recent() {
+        let frame = |h: u16, punch: Option<Rect>, comms: usize| {
             let canvas = Rect::new(0, 0, 78, h);
             let mut buf = Buffer::empty(canvas);
             let mut sim = FactorySim::new(0x0001_5A40, 78, h).unwrap();
-            for &(slug, carried, by_mojo) in stock {
+            for (slug, carried, by_mojo) in [
+                ("iron_ore", 2, 12),
+                ("coal", 0, 8),
+                ("crushed_copper", 10, 0),
+                ("credit_scrip", 90, 0),
+            ] {
                 let id = sim.catalog.item_id(slug).unwrap();
                 sim.brain.workers[0].add_item(id, carried);
                 sim.brain.workers[1].add_item(id, by_mojo);
             }
-            sim.world.tick = tick;
+            sim.slipstream.comms = vec![
+                crate::factory::depot::CommsEntry {
+                    speaker_user: "kim".to_string(),
+                    text: "Nominal.".to_string(),
+                    wall_ms: 0,
+                };
+                comms
+            ];
             render_sim_frame(&mut buf, &sim, canvas, punch, true);
             (0..h)
                 .map(|y| {
@@ -1403,59 +1415,31 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let stock = [
-            ("iron_ore", 2, 12),
-            ("coal", 0, 8),
-            ("crushed_copper", 12, 1234),
-        ];
-        let rows = frame(40, None, &stock, 0);
-        let find = |needle: &str| rows.iter().position(|r| r.contains(needle));
-        let all = rows.join("\n");
-        let title = find("─ Inventory ─").unwrap_or_else(|| panic!("no Inventory:\n{all}"));
-        let recent = find("─ Recent ─").unwrap();
-        assert!(title < recent && rows[recent - 1].contains('└'), "{all}");
-        assert!(all.contains("Iron Ore 14 (2)"), "{all}");
-        assert!(
-            all.contains("Coal 8  "),
-            "no parentheses when she has none:\n{all}"
-        );
-        assert!(
-            all.contains("… 1246 (12)│"),
-            "long names give way to counts:\n{all}"
-        );
-
-        // More kinds than rows: every one of them turns up on some page.
-        let kinds = [
-            "stone",
-            "tree_seed",
-            "wood_log",
-            "iron_ore",
-            "coal",
-            "copper_ore",
-            "zinc_ore",
-            "kira_shard",
-            "wood_plank",
-            "leather",
-            "sail_cloth",
-            "iron_ingot",
-            "cogwheel",
-        ];
-        let many: Vec<_> = kinds.iter().map(|k| (*k, 1, 0)).collect();
-        let pages: String = (0..5)
-            .map(|p| frame(40, None, &many, p * 60).join("\n"))
-            .collect();
-        assert!(pages.contains(" Inventory 1/"), "{pages}");
-        for name in ["Andesite 1", "Kira Shard 1", "Sail Cloth 1", "Cogwheel 1"] {
-            assert!(pages.contains(name), "{name} never shown:\n{pages}");
+        // Slipstream Comms push the HUD up; every row of pocket must survive that.
+        for h in [33, 40] {
+            for comms in [0, 2] {
+                let rows = frame(h, None, comms);
+                let all = rows.join("\n");
+                let find = |needle: &str| rows.iter().position(|r| r.contains(needle));
+                assert_eq!(find("Slipstream Comms").is_some(), comms > 0);
+                let title =
+                    find("─ Inventory 12/16 ─").unwrap_or_else(|| panic!("no Inventory:\n{all}"));
+                assert_eq!(find("─ Recent ─"), Some(title + 6), "{all}");
+                assert!(rows[title + 5].contains("└──────"), "{all}");
+                assert!(all.contains("Iron Ore 2 "), "{all}");
+                assert!(all.contains("Crushed Copper 10"), "{all}");
+                assert!(!all.contains("Coal"), "a Mojo carries that:\n{all}");
+                assert!(!all.contains("Scrip"), "money is in the header:\n{all}");
+            }
         }
 
         // No space, no panel; and a focused pane shows through it.
-        let short = frame(28, None, &stock, 0).join("\n");
+        let short = frame(28, None, 0).join("\n");
         assert!(
             short.contains("Recent") && !short.contains("Inventory"),
             "{short}"
         );
-        let punched = frame(40, Some(Rect::new(0, 10, 78, 30)), &stock, 0).join("\n");
+        let punched = frame(40, Some(Rect::new(0, 10, 78, 30)), 0).join("\n");
         assert!(
             !punched.contains("Inventory") && !punched.contains("Recent"),
             "{punched}"

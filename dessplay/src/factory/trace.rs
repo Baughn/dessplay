@@ -24,7 +24,7 @@ use crate::factory::persist::LocalDepotBridge;
 use crate::factory::world::{KineticNetworkInfo, World};
 
 /// Trace wire payload format version.
-pub const TRACE_FORMAT_VERSION: u16 = 6;
+pub const TRACE_FORMAT_VERSION: u16 = 7;
 
 /// Hard per-batch compressed ceiling matching `dessplay-rendezvous` (`32 KiB`).
 pub const MAX_TRACE_BATCH_BYTES: usize = 32 * 1024;

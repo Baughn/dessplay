@@ -302,9 +302,9 @@ impl MachineInstance {
                 let cur = self.inputs.get(&item).copied().unwrap_or(0);
                 cur < u32::from(batch_size).saturating_mul(4)
             }
-            MachineBehavior::Generator { .. }
-            | MachineBehavior::ChatMiner { .. }
-            | MachineBehavior::Utility { .. } => false,
+            MachineBehavior::Generator { .. } | MachineBehavior::ChatMiner { .. } => false,
+            // The workbench doubles as the alcove's storage, which takes anything.
+            MachineBehavior::Utility { .. } => self.kind == catalog.starter_kit.workbench_machine,
         }
     }
 
@@ -1115,7 +1115,7 @@ impl World {
             .find(|&y| (hud.x..hud.right()).any(|x| taken(Pos::new(x, y))));
         if let Some(y) = lowest_taken {
             let top = y + 1;
-            let top = if recent.y - top >= MIN_INVENTORY_H {
+            let top = if recent.y - top >= INVENTORY_H {
                 top
             } else {
                 recent.y
@@ -2775,7 +2775,7 @@ impl World {
             }
         }
 
-        // Re-stamp workbench at `new_pos` and stash any refunds cleanly in `wb.outputs`.
+        // Re-stamp workbench at `new_pos` and stash any refunds in the alcove's storage.
         for dy in 0..sz.1 {
             for dx in 0..sz.0 {
                 let p = Pos::new(new_pos.x + u16::from(dx), new_pos.y + u16::from(dy));
@@ -2791,7 +2791,7 @@ impl World {
         if let Some(wb) = self.machines.get_mut(&wb_uid) {
             wb.pos = new_pos;
             for (id, qty) in refunds {
-                *wb.outputs.entry(id).or_insert(0) += qty;
+                *wb.inputs.entry(id).or_insert(0) += qty;
             }
         }
     }
@@ -3013,6 +3013,77 @@ impl World {
         items
     }
 
+    /// The alcove's storage: the workbench's own input buffer. Unlike crates it has no
+    /// limit, so there is always somewhere to put things down.
+    pub fn alcove_storage(&self, catalog: &Catalog) -> Option<(u32, Pos)> {
+        self.machines
+            .values()
+            .find(|m| m.kind == catalog.starter_kit.workbench_machine)
+            .map(|m| (m.uid, m.pos))
+    }
+
+    /// Units of `item` stored in the alcove.
+    pub fn alcove_stock(&self, catalog: &Catalog, item: ItemId) -> u32 {
+        self.alcove_storage(catalog)
+            .and_then(|(uid, _)| self.machines.get(&uid)?.inputs.get(&item).copied())
+            .unwrap_or(0)
+    }
+
+    /// Put `qty` of `item` into the alcove's storage.
+    pub fn store_in_alcove(&mut self, catalog: &Catalog, item: ItemId, qty: u32) {
+        if qty > 0
+            && let Some((uid, _)) = self.alcove_storage(catalog)
+            && let Some(m) = self.machines.get_mut(&uid)
+        {
+            *m.inputs.entry(item).or_insert(0) += qty;
+        }
+    }
+
+    /// Take up to `qty` of `item` out of the alcove's storage.
+    pub fn take_from_alcove(&mut self, catalog: &Catalog, item: ItemId, qty: u32) -> u32 {
+        let Some((uid, _)) = self.alcove_storage(catalog) else {
+            return 0;
+        };
+        let Some(slot) = self
+            .machines
+            .get_mut(&uid)
+            .and_then(|m| m.inputs.get_mut(&item))
+        else {
+            return 0;
+        };
+        let taken = qty.min(*slot);
+        *slot -= taken;
+        taken
+    }
+
+    /// Whether things can be put into `m` and taken out again: crates and the alcove.
+    pub fn is_storage(&self, catalog: &Catalog, m: &MachineInstance) -> bool {
+        m.kind == catalog.starter_kit.workbench_machine
+            || matches!(
+                catalog.machine(m.kind).behavior,
+                MachineBehavior::Storage { .. }
+            )
+    }
+
+    /// A Storage crate with room for `item`.
+    pub fn crate_for(&self, catalog: &Catalog, item: ItemId) -> Option<(u32, Pos)> {
+        self.machines
+            .values()
+            .find(|m| {
+                matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Storage { .. }
+                ) && m.accepts_input(catalog, item)
+            })
+            .map(|m| (m.uid, m.pos))
+    }
+
+    /// Somewhere to put `item` away: a crate with room for it, or else the alcove.
+    pub fn storage_for(&self, catalog: &Catalog, item: ItemId) -> Option<(u32, Pos)> {
+        self.crate_for(catalog, item)
+            .or_else(|| self.alcove_storage(catalog))
+    }
+
     /// Helper: find the starter workbench's grid coordinate.
     pub fn workbench_pos(&self, catalog: &Catalog) -> Pos {
         self.machines
@@ -3063,10 +3134,10 @@ pub fn compute_build_log_rect(w: u16, h: u16, footer_h: u16) -> Option<Rect> {
     ))
 }
 
-/// Shortest `Inventory` box worth showing (borders included).
-pub const MIN_INVENTORY_H: u16 = 5;
-/// Tallest `Inventory` box (borders included).
-const MAX_INVENTORY_H: u16 = 12;
+/// Height of the `Inventory` box: a row for each kind Isako can carry, and borders.
+pub const INVENTORY_H: u16 = crate::factory::brain::POCKET_KINDS as u16 + 2;
+/// Rows reserved above it if possible, for when `[ Slipstream Comms ]` pushes the HUD up.
+const HUD_LIFT: u16 = 3;
 /// East dock rows left free above `Inventory`: a `5×3` machine and its clearance.
 const MIN_EAST_DOCK_H: u16 = 5;
 
@@ -3100,8 +3171,8 @@ fn compute_hud_rect(catalog: &Catalog, w: u16, h: u16) -> Option<Rect> {
         .unwrap_or_else(|| living_size(None, w, h).1);
     // One row of clearance on either side of the dock.
     let top = HEADER_Y + tallest + 1 + MIN_EAST_DOCK_H + 1;
-    let inv_h = recent.y.saturating_sub(top).min(MAX_INVENTORY_H);
-    let inv_h = if inv_h >= MIN_INVENTORY_H { inv_h } else { 0 };
+    let inv_h = recent.y.saturating_sub(top).min(INVENTORY_H + HUD_LIFT);
+    let inv_h = if inv_h >= INVENTORY_H { inv_h } else { 0 };
     Some(Rect::new(
         recent.x,
         recent.y - inv_h,

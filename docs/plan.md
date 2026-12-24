@@ -4224,7 +4224,15 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   "rightmost letter per row only" rule misread the user's report: the complaint
   was about mining letters she couldn't walk to, not about holes mid-sentence.
 - **Inventory box (2026-12-24, 0 protocol bump):** whole-workshop stock above
-  `Recent`, on floor reserved as one HUD column (`ZoneRects::hud`).
+  `Recent`, on floor reserved as one HUD column (`ZoneRects::hud`). Contents
+  superseded by the next entry.
+- **Carry limit and alcove storage (2026-12-24, 0 protocol bump,
+  `TRACE_FORMAT_VERSION` 7):** Isako carries 4 kinds and 16 items; the alcove
+  workbench stores the rest; the Inventory box shows only what she carries. Also
+  fixes her stopping for good at the first macro project.
+  **Open:** with no chat at all she stalls at the Gantry (69%), waiting for
+  copper ore the west seam doesn't have. The design's answer, sifting stone in
+  the Crusher (`sift_copper`), exists as a recipe but nothing makes her use it.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

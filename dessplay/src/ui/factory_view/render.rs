@@ -1985,32 +1985,33 @@ fn paint_hud_column(
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
-    use crate::factory::world::{DEFAULT_BUILD_LOG_FOOTER_H, Rect as Zone, compute_build_log_rect};
+    use crate::factory::world::{
+        DEFAULT_BUILD_LOG_FOOTER_H, INVENTORY_H, Rect as Zone, compute_build_log_rect,
+    };
     // `Recent` sits at the foot of `zones.hud`, lifted further only when
-    // `[ Slipstream Comms ]` adds extra footer rows. `Inventory` absorbs that lift:
-    // its top edge stays on the reserved floor's.
-    let Some(recent) = compute_build_log_rect(
+    // `[ Slipstream Comms ]` adds extra footer rows. If that lift would push
+    // `Inventory` out of the reserved floor, `Recent` gets shorter instead.
+    let Some(mut recent) = compute_build_log_rect(
         canvas.width,
         canvas.height,
         footer_h.max(DEFAULT_BUILD_LOG_FOOTER_H),
     ) else {
         return;
     };
-    paint_build_log(buf, sim, recent, canvas, focus_punch, pal);
     if let Some(hud) = out.zones.hud
-        && hud.x == recent.x
-        && hud.w == recent.w
-        && recent.y >= hud.y.saturating_add(3)
+        && (hud.x, hud.w) == (recent.x, recent.w)
+        && hud.h >= recent.h + INVENTORY_H
     {
-        let zone = Zone::new(hud.x, hud.y, hud.w, recent.y - hud.y);
+        let bottom = recent.bottom();
+        recent.y = recent.y.max(hud.y + INVENTORY_H);
+        recent.h = bottom.saturating_sub(recent.y);
+        let zone = Zone::new(hud.x, recent.y - INVENTORY_H, hud.w, INVENTORY_H);
         paint_inventory(buf, sim, zone, canvas, focus_punch, pal);
     }
+    paint_build_log(buf, sim, recent, canvas, focus_punch, pal);
 }
 
-/// How long each page stays up when `Inventory` doesn't fit (15s).
-const INVENTORY_PAGE_TICKS: u64 = 60;
-
-/// Workshop stock, with what Isako carries herself in parentheses: `o Iron Ore 14 (2)`.
+/// What Isako is carrying: `o Iron Ore 14`, a row for each kind.
 fn paint_inventory(
     buf: &mut Buffer,
     sim: &FactorySim,
@@ -2019,21 +2020,21 @@ fn paint_inventory(
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
-    let rows = usize::from(zone.h.saturating_sub(2)).max(1);
-    let inner_w = usize::from(zone.w.saturating_sub(2));
-    let lines = sim.inventory();
-    let pages = lines.len().div_ceil(rows).max(1);
-    let page = (sim.world.tick / INVENTORY_PAGE_TICKS) as usize % pages;
-    let title = if pages > 1 {
-        format!(" Inventory {}/{pages} ", page + 1)
-    } else {
-        " Inventory ".to_string()
+    let Some(isako) = sim.brain.workers.first() else {
+        return;
     };
+    let title = format!(
+        " Inventory {}/{} ",
+        isako.carried_total(&sim.catalog),
+        crate::factory::brain::POCKET_ITEMS
+    );
     paint_hud_box(buf, zone, &title, canvas, focus_punch, pal);
 
     let x0 = canvas.left().saturating_add(zone.x + 1);
     let max_x = canvas.left().saturating_add(zone.right().saturating_sub(1));
     let top = canvas.top().saturating_add(zone.y + 1);
+    let rows = usize::from(zone.h.saturating_sub(2));
+    let inner_w = usize::from(zone.w.saturating_sub(2));
     let mut put = |x: u16, y: u16, text: &str, fg: Color| {
         paint_str(
             buf,
@@ -2048,20 +2049,14 @@ fn paint_inventory(
         );
         x.saturating_add(text.chars().count() as u16)
     };
-    if lines.is_empty() {
+    if isako.carried_total(&sim.catalog) == 0 {
         put(x0, top, " (empty)", pal.dim);
-        return;
     }
-    for (y, line) in (top..).zip(lines.iter().skip(page * rows).take(rows)) {
-        let def = sim.catalog.item(line.item);
-        let total = format!(" {}", line.total);
-        let carried = if line.carried > 0 {
-            format!(" ({})", line.carried)
-        } else {
-            String::new()
-        };
-        // Counts always show in full; a long name gives way.
-        let name_w = inner_w.saturating_sub(2 + total.len() + carried.len());
+    for (y, (item, qty)) in (top..).zip(isako.pockets(&sim.catalog).take(rows)) {
+        let def = sim.catalog.item(item);
+        let count = format!(" {qty}");
+        // The count always shows in full; a long name gives way.
+        let name_w = inner_w.saturating_sub(2 + count.len());
         let name = if def.name.chars().count() > name_w {
             let mut clipped: String = def.name.chars().take(name_w.saturating_sub(1)).collect();
             clipped.push('…');
@@ -2076,8 +2071,7 @@ fn paint_inventory(
             pal.item_color(&def.color),
         );
         let x = put(x, y, &name, pal.dim);
-        let x = put(x, y, &total, pal.text);
-        put(x, y, &carried, pal.dim);
+        put(x, y, &count, pal.text);
     }
 }
 

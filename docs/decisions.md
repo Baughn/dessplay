@@ -6794,7 +6794,7 @@ replay faithfully on the build that recorded them.
 Rule: same proposal, Bottom-right HUD.
 
 - **Whole workshop, Isako's share in parentheses** (user's choice, over either
-  one alone).
+  one alone). *Superseded the same day, see the next section.*
 - **One reserved column, not two boxes.** `ZoneRects::hud` covers `Recent` and
   `Inventory` together, so every rule about not building or walking there holds
   for both. It keeps its old name, `build_log`, in saves.
@@ -6802,6 +6802,32 @@ Rule: same proposal, Bottom-right HUD.
   have made her tear down crates in existing workshops, and a machine under the
   HUD can't be walked up to. So it shrinks, or stays away, until there is space.
 - **Catalog order and slow pages**, rather than sorting by count: rows that
-  trade places draw the eye.
+  trade places draw the eye. *(No pages since the carry limit.)*
 - **Rocks under the HUD are out of reach.** Laying `Recent` over one when the
   terminal grew could already leave her walking up to it forever.
+
+## Isako's carry limit and the alcove's storage (2026-12-24)
+
+Rule: same proposal, "What Isako can carry".
+
+- **Seen in practice, whole-workshop stock was too long a list, and she was
+  carrying nearly all of it** (user's report). So the box shows only her pockets,
+  and the pockets have a limit: 4 kinds, for the 4 rows, and 16 items (user's
+  numbers).
+- **Scrip doesn't count.** Prices run to 90, so counted as items she could never
+  pay them. The header already shows it.
+- **Alcove storage has no limit.** The largest crafts and project batches must
+  always fit somewhere, or she could lock herself out of finishing them.
+- **Rubble instead of a trip per by-product.** Digging to buried ore turns up
+  mostly stone. Carrying every piece home would make mining nearly all walking.
+- **Wanted things never go on the ground or into the project.** `Brain::wanted`
+  holds what the current job is gathering. Without it, she put down one
+  ingredient to make room for the next, or the project took it.
+- **`TRACE_FORMAT_VERSION` 7**, since trace keyframes contain the whole `Brain`,
+  now with `wanted` in it.
+- **The freeze at "Hand Auger (0%)".** For the project she made parts until she
+  held a batch of 4, but escrow only took what was above her reserve, and 4
+  wasn't. Both sides thought they were done, for good. She now delivers batches
+  to the alcove, and escrow leaves only the reserve and what the job has staged.
+  `isako_keeps_supplying_projects_with_what_she_can_carry` runs whole evenings,
+  because the existing tests all stopped before the first project.

@@ -918,10 +918,10 @@ fn kinetic_shafts_and_belts_are_built_tile_by_tile() -> Result<(), String> {
     let mut sim = FactorySim::new(0x711E_B11D, 78, 34).map_err(|e| e.0)?;
     let shaft_item = sim.catalog.shaft_item;
     let belt_item = sim.catalog.belt_t1_item;
-    sim.brain.workers[0].add_item(shaft_item, 16);
-    *sim.world.ledger.recipe_out.entry(shaft_item).or_insert(0) += 16;
-    sim.brain.workers[0].add_item(belt_item, 16);
-    *sim.world.ledger.recipe_out.entry(belt_item).or_insert(0) += 16;
+    sim.brain.workers[0].add_item(shaft_item, 8);
+    *sim.world.ledger.recipe_out.entry(shaft_item).or_insert(0) += 8;
+    sim.brain.workers[0].add_item(belt_item, 8);
+    *sim.world.ledger.recipe_out.entry(belt_item).or_insert(0) += 8;
 
     // Position Isako right next to the start of a 6-tile shaft line + 4-tile belt line.
     sim.brain.workers[0].pos = Pos::new(9, 6);
@@ -1167,10 +1167,12 @@ fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String>
     use crate::factory::world::FxKind;
 
     let mut sim = FactorySim::new(123, 78, 34).map_err(|e| e.0)?;
-    let stone = sim.catalog.stone_item;
-    // Give Isako 30 excess stone (properly accounted in ledger) with zero StorageCrates placed.
-    sim.brain.workers[0].add_item(stone, 30);
-    *sim.world.ledger.mined.entry(stone).or_insert(0) += 30;
+    // Out at the chat seam, a long way from the alcove and with no crates, she has a
+    // full load of junk but needs somewhere to put the stone she's sent to mine.
+    let leather = sim.catalog.leather_item;
+    sim.brain.workers[0].add_item(leather, 14);
+    *sim.world.ledger.depot_imported.entry(leather).or_insert(0) += 14;
+    sim.brain.workers[0].pos = Pos::new(8, 10);
     sim.brain.workers[0].stack.clear();
 
     let mut saw_floor_stash_bark = false;
@@ -1189,12 +1191,12 @@ fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String>
         }) {
             saw_floor_stash_bark = true;
         }
-        if let Some((p, _)) = sim.world.find_floor_pile_for_item(stone) {
+        if let Some((p, _)) = sim.world.find_floor_pile_for_item(leather) {
             pile_pos = Some(p);
             break;
         }
     }
-    let p = pile_pos.ok_or("expected Isako to drop excess stone onto a SurfaceTile::FloorPile")?;
+    let p = pile_pos.ok_or("expected Isako to drop her load onto a SurfaceTile::FloorPile")?;
     assert!(
         saw_floor_stash_bark,
         "dropping a FloorPile must emit BarkEvent::FloorStash"
@@ -1213,9 +1215,9 @@ fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String>
             .place_machine_raw(&sim.catalog, crate_id, crate_pos, None, None)
             .is_some()
     );
-    let took = sim.world.take_floor_pile(p, stone, 32);
+    let took = sim.world.take_floor_pile(p, leather, 32);
     assert!(took > 0);
-    sim.brain.workers[0].add_item(stone, took);
+    sim.brain.workers[0].add_item(leather, took);
     assert!(
         matches!(
             sim.world.cell(p).map(|c| c.surface),
@@ -1225,6 +1227,39 @@ fn floor_pile_stash_and_pickup_conserve_mass_and_grumble() -> Result<(), String>
     );
     sim.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// With a crate close by, that's where the junk goes, not on the ground.
+#[test]
+fn full_pockets_are_emptied_into_a_crate_nearby() -> Result<(), String> {
+    let mut sim = FactorySim::new(123, 78, 34).map_err(|e| e.0)?;
+    let leather = sim.catalog.leather_item;
+    let crate_id = sim.catalog.machine_id("storage_crate").ok_or("no crate")?;
+    let crate_item = sim.catalog.machine(crate_id).item;
+    *sim.world.ledger.recipe_out.entry(crate_item).or_insert(0) += 1;
+    sim.world
+        .place_machine_raw(&sim.catalog, crate_id, Pos::new(12, 10), None, None)
+        .ok_or("no space for the crate")?;
+    sim.brain.workers[0].add_item(leather, 14);
+    *sim.world.ledger.depot_imported.entry(leather).or_insert(0) += 14;
+    sim.brain.workers[0].pos = Pos::new(8, 10);
+    sim.brain.workers[0].stack.clear();
+    for _ in 0..80 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        assert!(sim.world.find_floor_pile_for_item(leather).is_none());
+        let stored = sim
+            .world
+            .machines
+            .values()
+            .find(|m| m.kind == crate_id)
+            .and_then(|m| m.inputs.get(&leather));
+        if stored == Some(&14) {
+            assert_eq!(sim.brain.workers[0].count(leather), 0);
+            return Ok(());
+        }
+    }
+    Err("the crate was never used".to_string())
 }
 
 #[test]
@@ -2318,6 +2353,7 @@ proptest! {
                 active: true,
             });
             prop_assert!(out.dirty);
+            assert_pockets_within_limits(&sim).map_err(TestCaseError::fail)?;
 
             // Verify every placed machine is strictly in-bounds and non-overlapping.
             for m in sim.world.machines.values() {
@@ -2362,6 +2398,7 @@ proptest! {
 
         for tick in 0..3_500u64 {
             sim.step_one_tick(&chat);
+            assert_pockets_within_limits(&sim).map_err(TestCaseError::fail)?;
             if tick % 100 == 0 {
                 let c = sim.assert_conservation();
                 prop_assert!(c.is_ok(), "scaled E2E conservation failed at tick {}: {:?}", tick, c);
@@ -3830,7 +3867,7 @@ proptest! {
     #[test]
     fn proptest_hud_column_fits_every_canvas(w in 20u16..=160, h in 12u16..=80, tier in 1u8..=3) {
         use crate::factory::world::{
-            DEFAULT_BUILD_LOG_FOOTER_H, MIN_INVENTORY_H, compute_build_log_rect, compute_zones,
+            DEFAULT_BUILD_LOG_FOOTER_H, INVENTORY_H, compute_build_log_rect, compute_zones,
         };
         let cat = Catalog::load_default().map_err(|e| TestCaseError::fail(e.0))?;
         let zones = compute_zones(&cat, w, h, tier);
@@ -3839,7 +3876,7 @@ proptest! {
         if let (Some(hud), Some(recent)) = (zones.hud, recent) {
             prop_assert_eq!((hud.x, hud.w, hud.bottom()), (recent.x, recent.w, recent.bottom()));
             let inventory_h = recent.y - hud.y;
-            prop_assert!(inventory_h == 0 || inventory_h >= MIN_INVENTORY_H);
+            prop_assert!(inventory_h == 0 || inventory_h >= INVENTORY_H);
             if inventory_h > 0 {
                 prop_assert!(zones.east_dock.h >= 5, "no room for a dock: {zones:?}");
                 prop_assert!(zones.east_dock.y > zones.living.bottom());
@@ -3900,37 +3937,141 @@ proptest! {
     }
 }
 
+/// Isako never holds more than her pockets take, scrip aside.
+fn assert_pockets_within_limits(sim: &FactorySim) -> Result<(), String> {
+    use crate::factory::brain::{POCKET_ITEMS, POCKET_KINDS};
+    let isako = &sim.brain.workers[0];
+    let held: Vec<_> = isako.pockets(&sim.catalog).collect();
+    let total: u32 = held.iter().map(|&(_, q)| q).sum();
+    if held.len() > POCKET_KINDS || total > POCKET_ITEMS {
+        return Err(format!(
+            "tick {}: carrying {held:?} during {:?}",
+            sim.world.tick, isako.stack
+        ));
+    }
+    Ok(())
+}
+
+/// The upper third of a chat that moves on by a line every 45 seconds.
+fn evening_chat(tick: u64) -> Vec<crate::factory::chat_mine::ChatScanRow> {
+    let lines: Vec<String> = (0..8)
+        .map(|row| {
+            let n = tick / 180 + row;
+            let text = SAMPLE_WATCH_CHAT[n as usize * 7 % SAMPLE_WATCH_CHAT.len()];
+            format!("{text} {n}.")
+        })
+        .collect();
+    scan_lines(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Within her carry limit she must still get everything built, and keep supplying
+/// projects. (She used to stop for good an hour in, holding a batch of parts too
+/// small to be collected.)
 #[test]
-fn inventory_counts_the_whole_workshop_and_what_isako_carries() -> Result<(), String> {
-    let mut sim = FactorySim::new(7, 78, 40).map_err(|e| e.0)?;
-    let chat = scan_lines(SAMPLE_WATCH_CHAT);
-    for tick in 0..6_000 {
-        sim.step_one_tick(&chat);
-        if tick % 500 != 0 {
-            continue;
+fn isako_keeps_supplying_projects_with_what_she_can_carry() -> Result<(), String> {
+    for (seed, w, h) in [(42, 78, 34), (1234, 48, 24), (5, 100, 50)] {
+        let mut sim = FactorySim::new(seed, w, h).map_err(|e| e.0)?;
+        let mut chat = Vec::new();
+        for tick in 0..4 * 14_400u64 {
+            if tick % 180 == 0 {
+                chat = evening_chat(tick);
+                sim.quarry.sync_rows(&chat);
+            }
+            sim.step_one_tick(&chat);
+            assert_pockets_within_limits(&sim)?;
         }
-        let lines = sim.inventory();
-        assert!(lines.is_sorted_by_key(|l| l.item), "rows must not reorder");
-        for id in sim.catalog.items.iter().map(|d| d.id) {
-            let total = crate::factory::brain::total_available_stock(
-                &sim.catalog,
-                &sim.world,
-                &sim.brain.workers,
-                id,
-            );
-            let line = lines.iter().find(|l| l.item == id);
-            assert_eq!(line.map_or(0, |l| l.total), total);
-            assert_eq!(
-                line.map_or(0, |l| l.carried),
-                sim.brain.workers[0].count(id)
-            );
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        assert!(
+            sim.world.completed_milestones.len() >= 2,
+            "({w}x{h}) only {} projects done after 4 hours; now: {}",
+            sim.world.completed_milestones.len(),
+            sim.brain.action_chain(&sim.catalog, &sim.world)
+        );
+    }
+    Ok(())
+}
+
+/// A sawmill takes 20 parts of four kinds: more than she can carry in one go.
+#[test]
+fn big_crafts_are_staged_in_the_alcove() -> Result<(), String> {
+    use crate::factory::brain::Task;
+    let mut sim = FactorySim::new(7, 78, 40).map_err(|e| e.0)?;
+    let recipe = sim
+        .catalog
+        .recipes
+        .iter()
+        .find(|r| r.slug == "craft_sawmill")
+        .ok_or("no sawmill recipe")?
+        .clone();
+    for &(id, qty) in &recipe.inputs {
+        *sim.world.ledger.recipe_out.entry(id).or_insert(0) += u64::from(qty);
+        let in_pocket = qty.min(2);
+        sim.brain.workers[0].add_item(id, in_pocket);
+        let catalog = sim.catalog.clone();
+        sim.world.store_in_alcove(&catalog, id, qty - in_pocket);
+    }
+    let wb = sim.world.workbench_pos(&sim.catalog);
+    sim.brain.workers[0].stack = vec![Task::HandCraft { recipe: recipe.id }, Task::MoveTo(wb)];
+    let sawmill = recipe.outputs[0].0;
+    for _ in 0..200 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.brain.workers[0].count(sawmill) == 1 {
+            return Ok(());
         }
     }
-    assert!(
-        !sim.inventory().is_empty(),
-        "nothing in stock after 25 minutes"
-    );
-    Ok(())
+    Err("the sawmill was never crafted".to_string())
+}
+
+/// Workshops from before the limit have her holding everything she ever mined. She
+/// has to walk it to the alcove: nothing may vanish, and nothing may teleport.
+#[test]
+fn overfull_pockets_are_emptied_into_the_alcove_on_foot() -> Result<(), String> {
+    let mut sim = FactorySim::new(7, 78, 40).map_err(|e| e.0)?;
+    for slug in [
+        "stone",
+        "coal",
+        "iron_ore",
+        "zinc_ore",
+        "copper_ore",
+        "leather",
+    ] {
+        let id = sim.catalog.item_id(slug).ok_or("no such item")?;
+        sim.brain.workers[0].add_item(id, 30);
+        *sim.world.ledger.mined.entry(id).or_insert(0) += 30;
+    }
+    // She was out at the chat seam, on the far side of the workshop.
+    let far_away = Pos::new(4, 30);
+    sim.brain.workers[0].pos = far_away;
+    sim.brain.workers[0].stack.clear();
+    let mut sim = FactorySim::restore_base64(
+        &sim.save_base64().map_err(|e| e.to_string())?,
+        sim.catalog.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let coal = sim.catalog.coal_item;
+    let bench = sim.world.workbench_pos(&sim.catalog);
+    assert!(far_away.manhattan(bench) > 20);
+    for _ in 0..400 {
+        let (stock, pos) = (
+            sim.world.alcove_stock(&sim.catalog, coal),
+            sim.brain.workers[0].pos,
+        );
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let now = sim.brain.workers[0].pos;
+        assert!(pos.manhattan(now) <= 2, "jumped from {pos:?} to {now:?}");
+        if sim.world.alcove_stock(&sim.catalog, coal) > stock {
+            assert!(
+                now.manhattan(bench) <= 1,
+                "stored coal from {now:?}, but the bench is at {bench:?}"
+            );
+        }
+        if assert_pockets_within_limits(&sim).is_ok() {
+            return Ok(());
+        }
+    }
+    assert_pockets_within_limits(&sim)
 }
 
 /// The HUD may land on a rock when the terminal grows. She must neither pick it

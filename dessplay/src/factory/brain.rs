@@ -146,7 +146,8 @@ pub struct Worker {
     /// the chat inner area so `ui/factory_view` draws Isako directly inside chat!
     #[serde(default)]
     pub active_chat_pos: Option<(u16, u16)>,
-    /// Unbounded distinct-slug personal inventory (`BTreeMap` prevents slot-full softlocks).
+    /// Personal inventory. Isako's is limited to [`POCKET_KINDS`] and [`POCKET_ITEMS`];
+    /// the alcove's unlimited storage is what prevents slot-full softlocks.
     pub inventory: BTreeMap<ItemId, u32>,
     /// Equipped mining tool item (`Some(chalk_pickaxe)` / `Some(kinetic_hand_auger)` for Isako).
     pub equipped_tool: Option<ItemId>,
@@ -165,13 +166,50 @@ pub struct Worker {
     pub threshold_ticks: u8,
 }
 
+/// How many kinds of item Isako can carry at once.
+pub const POCKET_KINDS: usize = 4;
+/// How many items Isako can carry at once, all kinds together.
+pub const POCKET_ITEMS: u32 = 16;
+/// She only drops things on the floor when real storage is further away than this.
+const FAR_FROM_STORAGE: u16 = 20;
+
+/// Where something is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// In Isako's own pockets, to be placed, sold or fed to a machine.
+    InHand,
+    /// At the workbench, which draws on her pockets and the alcove's storage alike.
+    AtBench,
+}
+
 impl Worker {
-    /// Total carried units across all slugs.
-    pub fn carried_total(&self) -> u32 {
-        self.inventory.values().copied().sum()
+    /// What takes up pocket space, in catalog order. Scrip is money and doesn't.
+    pub fn pockets(&self, catalog: &Catalog) -> impl Iterator<Item = (ItemId, u32)> {
+        let credit = catalog.credit_item;
+        self.inventory
+            .iter()
+            .map(|(&id, &qty)| (id, qty))
+            .filter(move |&(id, qty)| id != credit && qty > 0)
     }
 
-    /// Add `qty` of `item` to worker inventory.
+    /// Total carried units, scrip aside.
+    pub fn carried_total(&self, catalog: &Catalog) -> u32 {
+        self.pockets(catalog).map(|(_, qty)| qty).sum()
+    }
+
+    /// How many more of `item` fit in Isako's pockets.
+    /// (Mojos have their own, smaller, per-trip limits.)
+    pub fn room_for(&self, catalog: &Catalog, item: ItemId) -> u32 {
+        if self.kind != WorkerKind::Isako || item == catalog.credit_item {
+            return u32::MAX;
+        }
+        if self.count(item) == 0 && self.pockets(catalog).count() >= POCKET_KINDS {
+            return 0;
+        }
+        POCKET_ITEMS.saturating_sub(self.carried_total(catalog))
+    }
+
+    /// Add `qty` of `item` without checking for room: see `Brain::give` for that.
     pub fn add_item(&mut self, item: ItemId, qty: u32) {
         if qty > 0 {
             *self.inventory.entry(item).or_insert(0) += qty;
@@ -229,6 +267,10 @@ pub struct Brain {
     /// (for concise `Action: Windmill › Wood Plank › Chop Tree` HUD readout).
     #[serde(skip)]
     pub active_dep_chain: Vec<ItemId>,
+    /// What the job in progress is collecting, and how much of it the current
+    /// recipes take: not to be left on the floor, nor swept into the project.
+    #[serde(default)]
+    pub wanted: BTreeMap<ItemId, u32>,
 }
 
 impl Brain {
@@ -282,7 +324,195 @@ impl Brain {
             celebrated_first_belt: false,
             depot_export_accum: 0,
             active_dep_chain: Vec::new(),
+            wanted: BTreeMap::new(),
         }
+    }
+
+    /// What Isako can use at the workbench: her pockets and the alcove's storage.
+    fn at_bench(&self, catalog: &Catalog, world: &World, item: ItemId) -> u32 {
+        self.workers[0]
+            .count(item)
+            .saturating_add(world.alcove_stock(catalog, item))
+    }
+
+    /// Take `qty` of `item` at the workbench, out of her pockets first.
+    fn take_at_bench(&mut self, catalog: &Catalog, world: &mut World, item: ItemId, qty: u32) {
+        let from_pocket = self.workers[0].take_item(item, qty);
+        world.take_from_alcove(catalog, item, qty - from_pocket);
+    }
+
+    /// Hand a worker something they can't turn down. What doesn't fit lands on the
+    /// floor beside them, or in the alcove's storage if there's no floor for it.
+    fn give(&mut self, wid: usize, catalog: &Catalog, world: &mut World, item: ItemId, qty: u32) {
+        let fits = qty.min(self.workers[wid].room_for(catalog, item));
+        self.workers[wid].add_item(item, fits);
+        let mut left = qty - fits;
+        let pos = self.workers[wid].pos;
+        if left > 0 && !world.zones.living.contains(pos) {
+            left -= world.drop_floor_pile(pos, item, left);
+            if left > 0
+                && let Some(near) = world.find_drop_pos_for_pile(pos, item)
+                && near.manhattan(pos) <= 3
+            {
+                left -= world.drop_floor_pile(near, item, left);
+            }
+        }
+        world.store_in_alcove(catalog, item, left);
+    }
+
+    /// Pocket freshly mined ore and return how much was kept. Ore she is after is
+    /// taken as long as it fits; anything else only if that leaves room for the
+    /// rest of what she came for. What she can't carry is left behind as rubble.
+    fn collect_ore(
+        &mut self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &mut World,
+        hit: (ItemId, u32),
+        target: Option<ItemId>,
+        still_needed: u32,
+    ) -> u32 {
+        let (item, qty) = hit;
+        let w = &mut self.workers[wid];
+        let mut room = w.room_for(catalog, item);
+        if let Some(target) = target
+            && target != item
+            && w.kind == WorkerKind::Isako
+        {
+            room = room.saturating_sub(still_needed);
+            let new_kinds = usize::from(w.count(item) == 0) + usize::from(w.count(target) == 0);
+            if w.pockets(catalog).count() + new_kinds > POCKET_KINDS && w.count(item) == 0 {
+                room = 0;
+            }
+        }
+        let kept = qty.min(room);
+        w.add_item(item, kept);
+        if kept > 0 {
+            *world.ledger.mined.entry(item).or_insert(0) += u64::from(kept);
+        }
+        kept
+    }
+
+    /// Queue a walk to put `items` down in the alcove.
+    fn push_store_in_alcove(&mut self, catalog: &Catalog, world: &World, items: &[(ItemId, u32)]) {
+        let Some((uid, _)) = world.alcove_storage(catalog) else {
+            return;
+        };
+        self.push_put_down(Some(uid), world.workbench_pos(catalog), items);
+    }
+
+    /// Queue a walk to `pos` to put `items` into `machine_uid`, or on the floor.
+    fn push_put_down(&mut self, machine_uid: Option<u32>, pos: Pos, items: &[(ItemId, u32)]) {
+        let w = &mut self.workers[0];
+        for &(item, qty) in items {
+            w.stack.push(Task::Transfer {
+                machine_uid,
+                item,
+                delta: qty as i32,
+                as_fuel: false,
+            });
+        }
+        w.stack.push(Task::MoveTo(pos));
+    }
+
+    /// Queue whatever it takes to have `qty` of `item`, which must be at the bench
+    /// already, in hand.
+    fn push_fetch_from_alcove(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        item: ItemId,
+        qty: u32,
+    ) -> bool {
+        let missing = qty
+            .min(POCKET_ITEMS)
+            .saturating_sub(self.workers[0].count(item));
+        if missing == 0 || self.make_room(catalog, world, item, missing) {
+            return true;
+        }
+        let Some((uid, pos)) = world.alcove_storage(catalog) else {
+            return false;
+        };
+        let take = self.trip_size(catalog, world, item, missing);
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Transfer {
+            machine_uid: Some(uid),
+            item,
+            delta: -(take as i32),
+            as_fuel: false,
+        });
+        w.stack.push(Task::MoveTo(pos));
+        true
+    }
+
+    /// How many of `item` to pick up when `missing` are needed: enough for every
+    /// blueprint tile waiting for one, if they fit.
+    fn trip_size(&self, catalog: &Catalog, world: &World, item: ItemId, missing: u32) -> u32 {
+        let waiting = world
+            .ghosts
+            .values()
+            .chain(world.kinetic_ghosts.values())
+            .filter(|g| g.required_item(catalog) == Some(item))
+            .count() as u32;
+        missing
+            .max(waiting)
+            .min(self.workers[0].room_for(catalog, item))
+    }
+
+    /// If Isako can't pocket `qty` more of `item`, queue putting other things down
+    /// and return `true`. What the current job doesn't want goes first, to the
+    /// nearest storage (or the floor, if that's a long walk); the rest only goes to
+    /// the alcove, where the workbench can still reach it.
+    ///
+    /// Every trip empties at least one pocket, so this can't go on forever.
+    fn make_room(&mut self, catalog: &Catalog, world: &mut World, item: ItemId, qty: u32) -> bool {
+        let w = &self.workers[0];
+        let qty = qty.min(POCKET_ITEMS.saturating_sub(w.count(item)));
+        if w.room_for(catalog, item) >= qty {
+            return false;
+        }
+        let others: Vec<(ItemId, u32)> = w.pockets(catalog).filter(|&(id, _)| id != item).collect();
+        let (wanted, unwanted): (Vec<_>, Vec<_>) = others
+            .iter()
+            .copied()
+            .partition(|(id, _)| self.wanted.contains_key(id));
+        let units = |items: &[(ItemId, u32)]| items.iter().map(|&(_, q)| q).sum::<u32>();
+        let enough = !unwanted.is_empty()
+            && units(&wanted) + w.count(item) + qty <= POCKET_ITEMS
+            && wanted.len() < POCKET_KINDS;
+        if !enough {
+            self.push_store_in_alcove(catalog, world, &others);
+            return !self.workers[0].stack.is_empty();
+        }
+
+        let here = w.pos;
+        let accepted_by = |m: &crate::factory::world::MachineInstance| -> Vec<(ItemId, u32)> {
+            unwanted
+                .iter()
+                .copied()
+                .filter(|&(id, _)| m.accepts_input(catalog, id))
+                .collect()
+        };
+        let nearest = world
+            .machines
+            .values()
+            .filter(|m| world.is_storage(catalog, m) && !accepted_by(m).is_empty())
+            .min_by_key(|m| (m.pos.manhattan(here), m.uid));
+        let far = nearest.map_or(0, |m| m.pos.manhattan(here));
+        if far > FAR_FROM_STORAGE
+            && let Some(&(id, qty)) = unwanted.iter().max_by_key(|&&(_, q)| q)
+            && let Some(spot) = world.find_drop_pos_for_pile(here, id)
+            && spot.manhattan(here) <= far / 2
+        {
+            self.push_put_down(None, spot, &[(id, qty)]);
+            return true;
+        }
+        if let Some(m) = nearest {
+            let (uid, pos, items) = (m.uid, m.pos, accepted_by(m));
+            self.push_put_down(Some(uid), pos, &items);
+            return true;
+        }
+        false
     }
 
     /// Tally all items currently held by workers (inventory + tools + in-progress hand-crafts)
@@ -481,8 +711,9 @@ impl Brain {
                 .collect();
 
             for (item, mut rem) in needed_items {
-                let reserve = operational_reserve(catalog, item);
-                // Sweep surplus from Storage crates first (keeps belts moving!).
+                let staged = self.wanted.get(&item).copied().unwrap_or(0);
+                let reserve = operational_reserve(catalog, item).max(staged);
+                // Sweep surplus from the alcove and Storage crates (keeps belts moving!).
                 for m in world.machines.values_mut() {
                     if rem == 0 {
                         break;
@@ -490,7 +721,8 @@ impl Brain {
                     if !matches!(
                         catalog.machine(m.kind).behavior,
                         MachineBehavior::Storage { .. } | MachineBehavior::DepotPort { .. }
-                    ) {
+                    ) && m.kind != catalog.starter_kit.workbench_machine
+                    {
                         continue;
                     }
                     let have = m.inputs.get(&item).copied().unwrap_or(0);
@@ -500,19 +732,6 @@ impl Brain {
                         if let Some(slot) = m.inputs.get_mut(&item) {
                             *slot -= take;
                         }
-                        *escrow.delivered.entry(item).or_insert(0) += take;
-                        rem -= take;
-                    }
-                }
-                // Sweep surplus from Isako's inventory above reserve.
-                if rem > 0
-                    && let Some(isako) = self.workers.first_mut()
-                {
-                    let have = isako.count(item);
-                    let surplus = have.saturating_sub(reserve);
-                    let take = surplus.min(rem);
-                    if take > 0 {
-                        isako.take_item(item, take);
                         *escrow.delivered.entry(item).or_insert(0) += take;
                         rem -= take;
                     }
@@ -598,7 +817,7 @@ impl Brain {
             MilestoneKind::ToolUnlock(tool_item) => {
                 if let Some(isako) = self.workers.first_mut() {
                     if let Some(old_tool) = isako.equipped_tool.replace(tool_item) {
-                        isako.add_item(old_tool, 1);
+                        world.store_in_alcove(catalog, old_tool, 1);
                     }
                     *world.ledger.recipe_out.entry(tool_item).or_insert(0) += 1;
                 }
@@ -637,10 +856,8 @@ impl Brain {
             }
             MilestoneKind::PropGrant(prop_id) => {
                 let prop = catalog.prop(prop_id);
-                if let Some(old_prop) = world.living_props.insert(prop.slot, prop_id)
-                    && let Some(isako) = self.workers.first_mut()
-                {
-                    isako.add_item(catalog.prop(old_prop).item, 1);
+                if let Some(old_prop) = world.living_props.insert(prop.slot, prop_id) {
+                    world.store_in_alcove(catalog, catalog.prop(old_prop).item, 1);
                 }
                 *world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
                 world.record_build(catalog.item(prop.item).name.clone(), false);
@@ -1079,6 +1296,15 @@ impl Brain {
     /// Assign the next concrete reactive task stack for Isako (`workers[0]`).
     fn assign_isako_task(&mut self, catalog: &Catalog, world: &mut World) {
         self.active_dep_chain.clear();
+        // Pockets fuller than they should be (from a save older than the limit): put it
+        // all away first.
+        let held: Vec<(ItemId, u32)> = self.workers[0].pockets(catalog).collect();
+        if held.len() > POCKET_KINDS || self.workers[0].carried_total(catalog) > POCKET_ITEMS {
+            self.push_store_in_alcove(catalog, world, &held);
+            if !self.workers[0].stack.is_empty() {
+                return;
+            }
+        }
         // 0. Timber Grove upkeep: plant seeds early until grove has >= 3 trees, and
         //    harvest mature trees when lumber is needed!
         let has_press = catalog
@@ -1091,8 +1317,23 @@ impl Brain {
             .any(|g| g.build_priority(catalog) <= 4);
         let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
         let isako_pos = self.workers[0].pos;
+        let seed = catalog.tree_seed_item;
         if world.tree_count() < 8
-            && self.workers[0].count(catalog.tree_seed_item) >= 1
+            && self.workers[0].count(seed) == 0
+            && !has_urgent_ghost
+            && !has_blocked_machine
+            && world.alcove_stock(catalog, seed) > 0
+            && world.find_grove_plant_pos().is_some()
+        {
+            let seeds = world
+                .alcove_stock(catalog, seed)
+                .min(8 - world.tree_count() as u32);
+            if self.push_fetch_from_alcove(catalog, world, seed, seeds) {
+                return;
+            }
+        }
+        if world.tree_count() < 8
+            && self.workers[0].count(seed) >= 1
             && let Some(plant_pos) = world.find_grove_plant_pos()
         {
             let w = &mut self.workers[0];
@@ -1109,6 +1350,9 @@ impl Brain {
             && total_available_stock(catalog, world, &self.workers, catalog.wood_log_item) < 24
             && let Some(mature_pos) = world.find_mature_tree()
         {
+            if self.make_room(catalog, world, catalog.wood_log_item, 4) {
+                return;
+            }
             let w = &mut self.workers[0];
             w.stack.push(Task::TendTree {
                 pos: mature_pos,
@@ -1122,11 +1366,12 @@ impl Brain {
         // 0b. Active Provisions consumption: step inside `zones.living` to enjoy held
         //     provisions, or order affordable coffee/tea/ramen from Trade Post when idle!
         if world.focus_buff_ticks == 0
-            && let Some(prov_item) = self.workers[0]
-                .inventory
-                .keys()
-                .copied()
-                .find(|&id| catalog.item(id).provision.is_some())
+            && let Some(prov_item) = catalog
+                .items
+                .iter()
+                .filter(|d| d.provision.is_some())
+                .map(|d| d.id)
+                .find(|&id| self.at_bench(catalog, world, id) > 0)
         {
             let rest_pos =
                 living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
@@ -1172,9 +1417,12 @@ impl Brain {
         if !has_urgent_ghost
             && !has_blocked_machine
             && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
-            && let Some((sell_id, sell_qty)) =
-                pick_surplus_to_sell_from_pocket(catalog, world, &self.workers)
+            && let Some((sell_id, sell_qty)) = pick_surplus_to_sell(catalog, world, &self.workers)
         {
+            if self.workers[0].count(sell_id) < sell_qty {
+                self.push_fetch_from_alcove(catalog, world, sell_id, sell_qty);
+                return;
+            }
             let w = &mut self.workers[0];
             w.stack.push(Task::Trade {
                 post_uid,
@@ -1194,13 +1442,13 @@ impl Brain {
             && let Some(prop_id) = next_affordable_living_prop(catalog, world)
         {
             let prop_item = catalog.prop(prop_id).item;
-            if self.workers[0].count(prop_item) >= 1 {
+            if self.at_bench(catalog, world, prop_item) >= 1 {
                 let target =
                     living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
-                self.workers[0].take_item(prop_item, 1);
+                self.take_at_bench(catalog, world, prop_item, 1);
                 let slot = catalog.prop(prop_id).slot;
                 if let Some(old) = world.living_props.insert(slot, prop_id) {
-                    self.workers[0].add_item(catalog.prop(old).item, 1);
+                    world.store_in_alcove(catalog, catalog.prop(old).item, 1);
                 }
                 world.record_build(catalog.item(prop_item).name.clone(), false);
                 let w = &mut self.workers[0];
@@ -1216,8 +1464,7 @@ impl Brain {
                 w.stack.push(Task::MoveTo(target));
                 return;
             }
-            let mut visited = BTreeSet::new();
-            if self.push_resolve_need(catalog, world, prop_item, 1, &mut visited) {
+            if self.resolve(catalog, world, prop_item, 1, Need::AtBench) {
                 return;
             }
         }
@@ -1228,7 +1475,7 @@ impl Brain {
             && !has_urgent_ghost
             && !has_blocked_machine
             && !world.has_bridge_or_ghost()
-            && (self.workers[0].count(catalog.bridge_item) >= 2
+            && (self.at_bench(catalog, world, catalog.bridge_item) >= 2
                 || total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item)
                     >= 8)
             && let Some(span) = world.find_river_bridge_span()
@@ -1241,50 +1488,6 @@ impl Brain {
                     },
                 );
                 world.record_ghost_pos(p);
-            }
-        }
-
-        // 1b. Stash excess raw ore (> 24 units; keeps >= 12 in pocket so active crafts
-        //     never starve!) into a StorageCrate if one has room, or onto an open
-        //     FloorPile with a grumble when no crates exist yet!
-        if let Some((excess_item, excess_qty)) = self.find_excess_raw_ore_to_stash(catalog) {
-            if let Some((crate_uid, crate_pos)) = world
-                .machines
-                .values()
-                .find(|m| {
-                    matches!(
-                        catalog.machine(m.kind).behavior,
-                        MachineBehavior::Storage { .. }
-                    ) && m.accepts_input(catalog, excess_item)
-                })
-                .map(|m| (m.uid, m.pos))
-            {
-                let dep = excess_qty.min(16) as i32;
-                let w = &mut self.workers[0];
-                w.stack.push(Task::Transfer {
-                    machine_uid: Some(crate_uid),
-                    item: excess_item,
-                    delta: dep,
-                    as_fuel: false,
-                });
-                w.stack.push(Task::MoveTo(crate_pos));
-                return;
-            }
-            if let Some(drop_pos) = world.find_drop_pos_for_pile(isako_pos, excess_item) {
-                if self.bark_cooldown == 0 {
-                    world.emit_bark(catalog, isako_pos, BarkEvent::FloorStash);
-                    self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
-                }
-                let dep = excess_qty.min(16) as i32;
-                let w = &mut self.workers[0];
-                w.stack.push(Task::Transfer {
-                    machine_uid: None,
-                    item: excess_item,
-                    delta: dep,
-                    as_fuel: false,
-                });
-                w.stack.push(Task::MoveTo(drop_pos));
-                return;
             }
         }
 
@@ -1333,8 +1536,7 @@ impl Brain {
                             return;
                         }
                         self.active_dep_chain.clear();
-                        let mut visited = BTreeSet::new();
-                        if self.push_resolve_need(catalog, world, req_item, 1, &mut visited)
+                        if self.resolve(catalog, world, req_item, 1, Need::InHand)
                             && !self.workers[0].stack.is_empty()
                         {
                             return;
@@ -1354,9 +1556,17 @@ impl Brain {
                 })
                 .next()
         }) {
+            // Projects are supplied from storage, so bring each batch to the alcove.
             let batch = need_rem.min(4);
-            let mut visited = BTreeSet::new();
-            if self.push_resolve_need(catalog, world, need_item, batch, &mut visited) {
+            let carried = self.workers[0].count(need_item);
+            if carried >= batch {
+                self.push_store_in_alcove(catalog, world, &[(need_item, carried)]);
+                return;
+            }
+            let more = world.alcove_stock(catalog, need_item) + batch;
+            if self.resolve(catalog, world, need_item, more, Need::AtBench)
+                && !self.workers[0].stack.is_empty()
+            {
                 return;
             }
         }
@@ -1367,18 +1577,13 @@ impl Brain {
             return;
         }
         if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
-            && let Some((crate_uid, crate_pos)) = world
-                .machines
-                .values()
-                .find(|m| {
-                    matches!(
-                        catalog.machine(m.kind).behavior,
-                        MachineBehavior::Storage { .. }
-                    ) && m.accepts_input(catalog, pile_item)
-                })
-                .map(|m| (m.uid, m.pos))
+            && let Some((crate_uid, crate_pos)) = world.storage_for(catalog, pile_item)
         {
-            let take = pile_qty.min(16) as i32;
+            let take = pile_qty.min(POCKET_ITEMS);
+            if self.make_room(catalog, world, pile_item, take) {
+                return;
+            }
+            let take = take as i32;
             let w = &mut self.workers[0];
             w.stack.push(Task::Transfer {
                 machine_uid: Some(crate_uid),
@@ -1395,6 +1600,15 @@ impl Brain {
             });
             w.stack.push(Task::MoveTo(pile_pos));
             return;
+        }
+
+        // Nothing left to do: empty her pockets before taking a break.
+        let held: Vec<(ItemId, u32)> = self.workers[0].pockets(catalog).collect();
+        if !held.is_empty() {
+            self.push_store_in_alcove(catalog, world, &held);
+            if !self.workers[0].stack.is_empty() {
+                return;
+            }
         }
 
         // Leisure swimming: when factory is humming smoothly in LifeAndUpkeep and a river
@@ -1427,19 +1641,38 @@ impl Brain {
         }
     }
 
+    /// Start a new job: get `qty` of `item` to where it is needed.
+    /// See [`Self::push_resolve_need`].
+    fn resolve(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        item: ItemId,
+        qty: u32,
+        need: Need,
+    ) -> bool {
+        self.wanted.clear();
+        self.push_resolve_need(catalog, world, item, qty, need, &mut BTreeSet::new())
+    }
+
     /// Cycle-safe backward-chaining BOM solver: pushes tasks onto `workers[0].stack`
     /// to obtain `qty` of `item` (using crates, machines, gofer bursts, hand-crafts, or chat mining).
+    ///
+    /// It gathers until pockets and alcove together hold enough, and only then takes
+    /// anything out of the alcove, so partial loads are never shuttled in and out.
     fn push_resolve_need(
         &mut self,
         catalog: &Catalog,
         world: &mut World,
         item: ItemId,
         qty: u32,
+        need: Need,
         visited: &mut BTreeSet<ItemId>,
     ) -> bool {
-        let have = self.workers[0].count(item);
+        self.wanted.entry(item).or_insert(0);
+        let have = self.at_bench(catalog, world, item);
         if have >= qty {
-            return true;
+            return need == Need::AtBench || self.push_fetch_from_alcove(catalog, world, item, qty);
         }
         if !visited.insert(item) {
             return false;
@@ -1471,7 +1704,10 @@ impl Brain {
             })
             .next()
         {
-            let take = avail.min(missing).min(16) as i32;
+            if self.make_room(catalog, world, item, avail.min(missing)) {
+                return true;
+            }
+            let take = avail.min(self.trip_size(catalog, world, item, missing)) as i32;
             let w = &mut self.workers[0];
             w.stack.push(Task::Transfer {
                 machine_uid: Some(uid),
@@ -1485,7 +1721,10 @@ impl Brain {
 
         // A2. Pull from any stashed FloorPile holding `item`!
         if let Some((pile_pos, avail)) = world.find_floor_pile_for_item(item) {
-            let take = avail.min(missing).min(16) as i32;
+            if self.make_room(catalog, world, item, avail.min(missing)) {
+                return true;
+            }
+            let take = avail.min(self.trip_size(catalog, world, item, missing)) as i32;
             let w = &mut self.workers[0];
             w.stack.push(Task::Transfer {
                 machine_uid: None,
@@ -1500,6 +1739,9 @@ impl Brain {
         // B. Scoop `item` directly off ANY belt carrying it (preferring backed-up /
         //    stalled belts first, then nearest live belt tile — Factorio `F`-pickup!).
         if let Some(bpos) = find_belt_item_to_scoop(world, item, self.workers[0].pos) {
+            if self.make_room(catalog, world, item, 1) {
+                return true;
+            }
             let w = &mut self.workers[0];
             w.stack.push(Task::Transfer {
                 machine_uid: None,
@@ -1515,6 +1757,9 @@ impl Brain {
         //     planting & growing `tree_seed`s over emergency credit purchases!
         if item == catalog.wood_log_item {
             if let Some(mature_pos) = world.find_mature_tree() {
+                if self.make_room(catalog, world, item, 4) {
+                    return true;
+                }
                 let w = &mut self.workers[0];
                 w.stack.push(Task::TendTree {
                     pos: mature_pos,
@@ -1574,7 +1819,14 @@ impl Brain {
                 }
             }
             // Otherwise mine `.` periods / west-seam for `tree_seed` to plant our grove!
-            return self.push_resolve_need(catalog, world, catalog.tree_seed_item, 1, visited);
+            return self.push_resolve_need(
+                catalog,
+                world,
+                catalog.tree_seed_item,
+                1,
+                Need::InHand,
+                visited,
+            );
         }
 
         // B3. Credit Scrip resolution: ensure Trade Post exists, then sell the lowest
@@ -1584,8 +1836,11 @@ impl Brain {
                 return self.ensure_trade_post_queued_or_place(catalog, world, visited);
             };
             if let Some((sell_id, sell_qty)) =
-                pick_item_to_sell_for_credits(catalog, world, &self.workers, missing)
+                pick_item_to_sell_for_credits(catalog, world, &self.workers, &self.wanted, missing)
             {
+                if self.workers[0].count(sell_id) < sell_qty {
+                    return self.push_fetch_from_alcove(catalog, world, sell_id, sell_qty);
+                }
                 let w = &mut self.workers[0];
                 w.stack.push(Task::Trade {
                     post_uid,
@@ -1595,10 +1850,17 @@ impl Brain {
                 w.stack.push(Task::MoveTo(post_pos));
                 return true;
             }
-            // No tradeable surplus in pocket yet -> gather affordable coal/iron_ore to sell!
+            // No tradeable surplus yet -> gather affordable coal/iron_ore to sell!
             let sell_ore = catalog.item_id("iron_ore").unwrap_or(catalog.coal_item);
             let need_ore = missing.clamp(4, 12);
-            return self.push_resolve_need(catalog, world, sell_ore, need_ore, visited);
+            return self.push_resolve_need(
+                catalog,
+                world,
+                sell_ore,
+                need_ore,
+                Need::InHand,
+                visited,
+            );
         }
 
         // B4. Market-traded non-mineable items (`leather`, `sail_cloth`, provisions):
@@ -1613,8 +1875,19 @@ impl Brain {
             };
             for &(in_id, in_qty) in &trade_r.inputs {
                 if self.workers[0].count(in_id) < in_qty {
-                    return self.push_resolve_need(catalog, world, in_id, in_qty, visited);
+                    return self.push_resolve_need(
+                        catalog,
+                        world,
+                        in_id,
+                        in_qty,
+                        Need::InHand,
+                        visited,
+                    );
                 }
+            }
+            let bought: u32 = trade_r.outputs.iter().map(|&(_, q)| q).sum();
+            if self.make_room(catalog, world, item, bought) {
+                return true;
             }
             let w = &mut self.workers[0];
             w.stack.push(Task::Trade {
@@ -1650,7 +1923,14 @@ impl Brain {
                     w.stack.push(Task::MoveTo(need.pos));
                     return true;
                 }
-                return self.push_resolve_need(catalog, world, need.fuel_item, burst, visited);
+                return self.push_resolve_need(
+                    catalog,
+                    world,
+                    need.fuel_item,
+                    burst,
+                    Need::InHand,
+                    visited,
+                );
             }
             if let Some((in_item, burst_qty)) = need.missing_input {
                 if self.workers[0].count(in_item) >= 1 {
@@ -1665,7 +1945,14 @@ impl Brain {
                     w.stack.push(Task::MoveTo(need.pos));
                     return true;
                 }
-                return self.push_resolve_need(catalog, world, in_item, burst_qty, visited);
+                return self.push_resolve_need(
+                    catalog,
+                    world,
+                    in_item,
+                    burst_qty,
+                    Need::InHand,
+                    visited,
+                );
             }
             // Machine is already fed & actively crafting: brief wait nearby.
             self.workers[0].stack.push(Task::Rest {
@@ -1690,8 +1977,19 @@ impl Brain {
                 .min_by_key(|r| r.tier)
         {
             for &(in_id, in_qty) in &r.inputs {
-                if self.workers[0].count(in_id) < in_qty {
-                    return self.push_resolve_need(catalog, world, in_id, in_qty, visited);
+                let staged = self.wanted.entry(in_id).or_insert(0);
+                *staged = (*staged).max(in_qty);
+            }
+            for &(in_id, in_qty) in &r.inputs {
+                if self.at_bench(catalog, world, in_id) < in_qty {
+                    return self.push_resolve_need(
+                        catalog,
+                        world,
+                        in_id,
+                        in_qty,
+                        Need::AtBench,
+                        visited,
+                    );
                 }
             }
             let wb = world.workbench_pos(catalog);
@@ -1711,6 +2009,9 @@ impl Brain {
                 && has_smelter
                 && let Some(rock_pos) = world.find_nearest_rock(self.workers[0].pos)
             {
+                if self.make_room(catalog, world, item, missing.min(8)) {
+                    return true;
+                }
                 let w = &mut self.workers[0];
                 w.stack.push(Task::RemoveEntity {
                     pos: rock_pos,
@@ -1723,7 +2024,11 @@ impl Brain {
                 1.min(world.width.saturating_sub(1)),
                 (world.height / 6).max(1),
             );
-            let ores_needed = missing.clamp(4, 12) as u8;
+            let ores_needed = missing.clamp(4, 12);
+            if self.make_room(catalog, world, item, ores_needed) {
+                return true;
+            }
+            let ores_needed = ores_needed as u8;
             let w = &mut self.workers[0];
             w.stack.push(Task::MineChat {
                 target_ore: Some(item),
@@ -1757,7 +2062,7 @@ impl Brain {
                 }
             }
             plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
-            return self.push_resolve_need(catalog, world, proc_def.item, 1, visited);
+            return self.push_resolve_need(catalog, world, proc_def.item, 1, Need::InHand, visited);
         }
 
         false
@@ -1778,7 +2083,7 @@ impl Brain {
         });
 
         // Pass 1: Relieve output-blocked downstream machines FIRST (draining full
-        // outputs into a StorageCrate/DepotPort if available, or into pocket so
+        // outputs into a StorageCrate/DepotPort if available, or else into the alcove, so
         // backed-up upstream belts immediately start moving again!).
         for &uid in &uids {
             let Some((pos, out_item, out_qty)) = world.machines.get(&uid).and_then(|m| {
@@ -1798,36 +2103,32 @@ impl Brain {
             }) else {
                 continue;
             };
-            let take = out_qty.min(16) as i32;
-            if let Some((crate_uid, crate_pos)) = world
-                .machines
-                .values()
-                .find(|m| {
-                    matches!(
-                        catalog.machine(m.kind).behavior,
-                        MachineBehavior::Storage { .. } | MachineBehavior::DepotPort { .. }
-                    ) && m.accepts_input(catalog, out_item)
-                })
-                .map(|m| (m.uid, m.pos))
-            {
-                let w = &mut self.workers[0];
-                w.stack.push(Task::Transfer {
-                    machine_uid: Some(crate_uid),
-                    item: out_item,
-                    delta: take,
-                    as_fuel: false,
-                });
-                w.stack.push(Task::MoveTo(crate_pos));
-                w.stack.push(Task::Transfer {
-                    machine_uid: Some(uid),
-                    item: out_item,
-                    delta: -take,
-                    as_fuel: false,
-                });
-                w.stack.push(Task::MoveTo(pos));
+            let take = out_qty.min(POCKET_ITEMS);
+            let port = world.machines.values().find(|m| {
+                matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::DepotPort { .. }
+                ) && m.accepts_input(catalog, out_item)
+            });
+            let Some((store_uid, store_pos)) = world
+                .crate_for(catalog, out_item)
+                .or_else(|| port.map(|m| (m.uid, m.pos)))
+                .or_else(|| world.alcove_storage(catalog))
+            else {
+                continue;
+            };
+            if self.make_room(catalog, world, out_item, take) {
                 return true;
             }
+            let take = take as i32;
             let w = &mut self.workers[0];
+            w.stack.push(Task::Transfer {
+                machine_uid: Some(store_uid),
+                item: out_item,
+                delta: take,
+                as_fuel: false,
+            });
+            w.stack.push(Task::MoveTo(store_pos));
             w.stack.push(Task::Transfer {
                 machine_uid: Some(uid),
                 item: out_item,
@@ -1866,8 +2167,7 @@ impl Brain {
                     w.stack.push(Task::MoveTo(pos));
                     return true;
                 }
-                let mut visited = BTreeSet::new();
-                return self.push_resolve_need(catalog, world, coal, 4, &mut visited);
+                return self.resolve(catalog, world, coal, 4, Need::InHand);
             }
             if let Some(rid) = recipe {
                 // Only gofer ports that have NO live connected belt!
@@ -1906,8 +2206,7 @@ impl Brain {
                             w.stack.push(Task::MoveTo(pos));
                             return true;
                         }
-                        let mut visited = BTreeSet::new();
-                        return self.push_resolve_need(catalog, world, in_id, burst, &mut visited);
+                        return self.resolve(catalog, world, in_id, burst, Need::InHand);
                     }
                 }
             }
@@ -1934,7 +2233,7 @@ impl Brain {
         let mojo_pos = self.workers[wid].pos;
 
         // First: if Mojo is already holding an item (e.g. after a cancelled transfer or mistake),
-        // return it cleanly to a hungry consumer, nearest Storage crate, or Isako (100% mass-conserved!).
+        // return it cleanly to a hungry consumer, a Storage crate, or the alcove (100% mass-conserved!).
         if let Some((&held_item, &held_qty)) = self.workers[wid].inventory.iter().next() {
             // Try feeding a burner if holding coal.
             if held_item == catalog.coal_item
@@ -1953,18 +2252,8 @@ impl Brain {
                 self.workers[wid].stack.push(Task::MoveTo(pos));
                 return;
             }
-            // Otherwise return to nearest Storage crate or hand to Isako.
-            if let Some((uid, pos)) = world
-                .machines
-                .values()
-                .find(|m| {
-                    matches!(
-                        catalog.machine(m.kind).behavior,
-                        MachineBehavior::Storage { .. }
-                    )
-                })
-                .map(|m| (m.uid, m.pos))
-            {
+            // Otherwise put it in a Storage crate or the alcove.
+            if let Some((uid, pos)) = world.storage_for(catalog, held_item) {
                 self.workers[wid].stack.push(Task::Transfer {
                     machine_uid: Some(uid),
                     item: held_item,
@@ -1972,11 +2261,7 @@ impl Brain {
                     as_fuel: false,
                 });
                 self.workers[wid].stack.push(Task::MoveTo(pos));
-                return;
             }
-            // Hand directly back to Isako cleanly.
-            self.workers[wid].take_item(held_item, held_qty);
-            self.workers[0].add_item(held_item, held_qty);
             return;
         }
 
@@ -2091,10 +2376,7 @@ impl Brain {
                 if q > 0 {
                     return Some((m.uid, m.pos, q));
                 }
-                if matches!(
-                    catalog.machine(m.kind).behavior,
-                    MachineBehavior::Storage { .. }
-                ) {
+                if world.is_storage(catalog, m) {
                     let sq = m.inputs.get(&coal).copied().unwrap_or(0);
                     let reserve = operational_reserve(catalog, coal);
                     if sq > reserve {
@@ -2123,19 +2405,10 @@ impl Brain {
             return;
         }
 
-        // Sweep loose FloorPiles into StorageCrates once a crate exists!
+        // Sweep loose FloorPiles into a StorageCrate, or the alcove.
         if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
             && pile_pos.manhattan(isako_pos) <= leash
-            && let Some((crate_uid, crate_pos)) = world
-                .machines
-                .values()
-                .find(|m| {
-                    matches!(
-                        catalog.machine(m.kind).behavior,
-                        MachineBehavior::Storage { .. }
-                    ) && m.accepts_input(catalog, pile_item)
-                })
-                .map(|m| (m.uid, m.pos))
+            && let Some((crate_uid, crate_pos)) = world.storage_for(catalog, pile_item)
         {
             let take = pile_qty.min(carry_cap) as i32;
             let w = &mut self.workers[wid];
@@ -2260,7 +2533,9 @@ impl Brain {
                 let deep_bore_q8 = tool.map_or(128, |t| t.deep_bore_q8.saturating_mul(4).max(128));
 
                 // Smoothly walk back to the east chat border when done or out of budget!
-                if ores_needed == 0 || ticks_budget <= 1 {
+                let pockets_full =
+                    target_ore.is_some_and(|t| self.workers[wid].room_for(catalog, t) == 0);
+                if ores_needed == 0 || ticks_budget <= 1 || pockets_full {
                     if self.walk_out_of_chat(wid, world, quarry, chat_rows) {
                         return;
                     }
@@ -2328,8 +2603,14 @@ impl Brain {
                         target.cell_col,
                         vein_mult,
                     ) {
-                        self.workers[wid].add_item(hit.item, hit.qty);
-                        *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
+                        let kept = self.collect_ore(
+                            wid,
+                            catalog,
+                            world,
+                            (hit.item, hit.qty),
+                            target_ore,
+                            u32::from(ores_needed),
+                        );
                         let pos = self.workers[wid].pos;
                         world.push_fx(
                             pos,
@@ -2350,7 +2631,7 @@ impl Brain {
                             self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                         }
                         if target_ore.is_none() || target_ore == Some(hit.item) {
-                            got_target = hit.qty.min(u32::from(u8::MAX)) as u8;
+                            got_target = kept.min(u32::from(u8::MAX)) as u8;
                         }
                     }
                     if let Some(Task::MineChat {
@@ -2383,8 +2664,14 @@ impl Brain {
                 if let Some(hit) =
                     quarry.mine_strike(catalog, &[], target_ore, vein_mult, deep_bore_q8)
                 {
-                    self.workers[wid].add_item(hit.item, hit.qty);
-                    *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
+                    let kept = self.collect_ore(
+                        wid,
+                        catalog,
+                        world,
+                        (hit.item, hit.qty),
+                        target_ore,
+                        u32::from(ores_needed),
+                    );
                     let pos = self.workers[wid].pos;
                     world.push_fx(
                         pos,
@@ -2398,7 +2685,7 @@ impl Brain {
                         self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                     }
                     if target_ore.is_none() || target_ore == Some(hit.item) {
-                        got_target = hit.qty.min(u32::from(u8::MAX)) as u8;
+                        got_target = kept.min(u32::from(u8::MAX)) as u8;
                     }
                 }
                 if ores_needed <= got_target {
@@ -2425,14 +2712,14 @@ impl Brain {
                     let has_all = r
                         .inputs
                         .iter()
-                        .all(|&(id, q)| self.workers[wid].count(id) >= q);
+                        .all(|&(id, q)| self.at_bench(catalog, world, id) >= q);
                     if !has_all {
                         self.workers[wid].stack.pop();
                         return;
                     }
                     let mut held = Vec::with_capacity(r.inputs.len());
                     for &(id, q) in &r.inputs {
-                        self.workers[wid].take_item(id, q);
+                        self.take_at_bench(catalog, world, id, q);
                         held.push((id, q));
                     }
                     self.workers[wid].active_craft = Some(ActiveCraft {
@@ -2456,7 +2743,7 @@ impl Brain {
                             *world.ledger.recipe_in.entry(id).or_insert(0) += u64::from(q);
                         }
                         for &(oid, oq) in &r.outputs {
-                            self.workers[wid].add_item(oid, oq);
+                            self.give(wid, catalog, world, oid, oq);
                             *world.ledger.recipe_out.entry(oid).or_insert(0) += u64::from(oq);
                         }
                         self.workers[wid].stack.pop();
@@ -2521,6 +2808,7 @@ impl Brain {
                     self.workers[wid].stack.pop();
                     return;
                 };
+                let mut replaced: Option<ItemId> = None;
                 let placed = match ghost.clone() {
                     GhostOp::BuildMachine {
                         kind,
@@ -2620,7 +2908,7 @@ impl Brain {
                         {
                             let old_item = catalog.machine(m.kind).item;
                             m.kind = kind;
-                            self.workers[wid].add_item(old_item, 1);
+                            replaced = Some(old_item);
                             true
                         } else {
                             false
@@ -2638,7 +2926,7 @@ impl Brain {
                             let old_item = *cur_b;
                             *cur_t = tier;
                             *cur_b = backing_item;
-                            self.workers[wid].add_item(old_item, 1);
+                            replaced = Some(old_item);
                             true
                         } else {
                             false
@@ -2648,6 +2936,9 @@ impl Brain {
                 };
                 if placed {
                     self.workers[wid].take_item(req_item, 1);
+                    if let Some(old_item) = replaced {
+                        self.give(wid, catalog, world, old_item, 1);
+                    }
                     world.push_fx(gpos, FxKind::CompileFlash, 2);
                     match &ghost {
                         GhostOp::BuildMachine { kind, .. } | GhostOp::UpgradeMachine { kind } => {
@@ -2713,7 +3004,7 @@ impl Brain {
                     refund = world.remove_surface_tile_raw(catalog, pos);
                 }
                 for (id, qty) in refund {
-                    self.workers[wid].add_item(id, qty);
+                    self.give(wid, catalog, world, id, qty);
                 }
                 self.workers[wid].stack.pop();
             }
@@ -2739,7 +3030,11 @@ impl Brain {
                                 self.workers[wid].take_item(item, have);
                                 *m.inputs.entry(item).or_insert(0) += have;
                             }
-                            if wid == 0 {
+                            let gofering = !matches!(
+                                catalog.machine(m.kind).behavior,
+                                MachineBehavior::Storage { .. } | MachineBehavior::Utility { .. }
+                            );
+                            if wid == 0 && gofering {
                                 let trips = self.recent_gofer_trips.entry(uid).or_insert(0);
                                 *trips += 1;
                                 self.last_gofer_hint = Some((None, uid, item));
@@ -2751,7 +3046,13 @@ impl Brain {
                             }
                         }
                     } else if delta < 0 {
-                        let want = delta.unsigned_abs();
+                        let want = delta
+                            .unsigned_abs()
+                            .min(self.workers[wid].room_for(catalog, item));
+                        let from_storage = world
+                            .machines
+                            .get(&uid)
+                            .is_some_and(|m| world.is_storage(catalog, m));
                         if let Some(m) = world.machines.get_mut(&uid) {
                             let mut taken = 0u32;
                             if let Some(out) = m.outputs.get_mut(&item)
@@ -2762,10 +3063,7 @@ impl Brain {
                                 taken += t;
                             }
                             if taken < want
-                                && matches!(
-                                    catalog.machine(m.kind).behavior,
-                                    MachineBehavior::Storage { .. }
-                                )
+                                && from_storage
                                 && let Some(slot) = m.inputs.get_mut(&item)
                             {
                                 let t = (*slot).min(want - taken);
@@ -2795,11 +3093,13 @@ impl Brain {
                     // Pull from FloorPile first, otherwise scoop `item` directly off a belt
                     // at `pos` (or 1-tile neighbor if the belt slid forward while walking!).
                     let pos = self.workers[wid].pos;
-                    let want = delta.unsigned_abs();
+                    let want = delta
+                        .unsigned_abs()
+                        .min(self.workers[wid].room_for(catalog, item));
                     let from_pile = world.take_floor_pile(pos, item, want);
                     if from_pile > 0 {
                         self.workers[wid].add_item(item, from_pile);
-                    } else if scoop_belt_item_near(world, pos, item) {
+                    } else if want > 0 && scoop_belt_item_near(world, pos, item) {
                         self.workers[wid].add_item(item, 1);
                     }
                 }
@@ -2846,7 +3146,7 @@ impl Brain {
                     }
                 } else if let Some(yields) = world.chop_mature_tree(catalog, pos) {
                     for (id, qty) in yields {
-                        self.workers[wid].add_item(id, qty);
+                        self.give(wid, catalog, world, id, qty);
                     }
                     world.push_fx(pos, FxKind::CompileFlash, 2);
                     if wid == 0 && self.bark_cooldown == 0 {
@@ -2907,7 +3207,7 @@ impl Brain {
                         }
                         let mut label = String::new();
                         for &(oid, oq) in &r.outputs {
-                            self.workers[wid].add_item(oid, oq);
+                            self.give(wid, catalog, world, oid, oq);
                             *world.ledger.recipe_out.entry(oid).or_insert(0) += u64::from(oq);
                             if label.is_empty() {
                                 label = format!("« +{oq} {}", catalog.item(oid).name);
@@ -2962,9 +3262,10 @@ impl Brain {
         let Some(prov) = catalog.item(item).provision else {
             return;
         };
-        if self.workers[0].take_item(item, 1) == 0 {
+        if self.at_bench(catalog, world, item) == 0 {
             return;
         }
+        self.take_at_bench(catalog, world, item, 1);
         *world.ledger.consumed_provisions.entry(item).or_insert(0) += 1;
         if prov.mojo_boost {
             world.mojo_buff_ticks = world.mojo_buff_ticks.max(prov.duration_ticks);
@@ -3040,22 +3341,6 @@ impl Brain {
         emitted
     }
 
-    /// Find any raw ore in Isako's pockets above `24` units that can be stashed
-    /// into a StorageCrate or onto a `SurfaceTile::FloorPile`.
-    fn find_excess_raw_ore_to_stash(&self, catalog: &Catalog) -> Option<(ItemId, u32)> {
-        let isako = self.workers.first()?;
-        for ore in &catalog.ores {
-            if ore.item == catalog.tree_seed_item {
-                continue;
-            }
-            let have = isako.count(ore.item);
-            if have > 24 {
-                return Some((ore.item, have - 12));
-            }
-        }
-        None
-    }
-
     /// Ensure a `trade_post` ghost exists (WITHOUT duplicating existing ghosts!) and
     /// either directly place it (if Isako already holds `1× trade_post`) or resolve
     /// its BOM. Prevents priority deadlocks when a Generator ghost wants `sail_cloth`.
@@ -3122,7 +3407,7 @@ impl Brain {
             w.stack.push(Task::MoveTo(tp_pos));
             return true;
         }
-        self.push_resolve_need(catalog, world, tp_item, 1, visited)
+        self.push_resolve_need(catalog, world, tp_item, 1, Need::InHand, visited)
     }
 
     /// Build a concise current-action / dependency-chain readout for Isako
@@ -3306,14 +3591,30 @@ fn find_trade_post(catalog: &Catalog, world: &World) -> Option<(u32, Pos)> {
         .map(|m| (m.uid, m.pos))
 }
 
-fn pick_surplus_to_sell_from_pocket(
+/// Everything Isako could take to the Trade Post: her pockets and the alcove.
+fn sellable_stock(catalog: &Catalog, world: &World, workers: &[Worker]) -> BTreeMap<ItemId, u32> {
+    let mut stock = workers
+        .first()
+        .map(|w| w.inventory.clone())
+        .unwrap_or_default();
+    if let Some((_, alcove)) = world
+        .alcove_storage(catalog)
+        .and_then(|(uid, _)| world.machines.get(&uid).map(|m| (uid, &m.inputs)))
+    {
+        for (&id, &qty) in alcove {
+            *stock.entry(id).or_insert(0) += qty;
+        }
+    }
+    stock
+}
+
+fn pick_surplus_to_sell(
     catalog: &Catalog,
     world: &World,
     workers: &[Worker],
 ) -> Option<(ItemId, u32)> {
-    let isako = workers.first()?;
     let mut best: Option<(u64, ItemId, u32)> = None;
-    for (&id, &qty) in &isako.inventory {
+    for (id, qty) in sellable_stock(catalog, world, workers) {
         let def = catalog.item(id);
         if !def.tradeable || def.export_value == 0 {
             continue;
@@ -3344,11 +3645,12 @@ fn pick_item_to_sell_for_credits(
     catalog: &Catalog,
     world: &World,
     workers: &[Worker],
+    wanted: &BTreeMap<ItemId, u32>,
     need_credits: u32,
 ) -> Option<(ItemId, u32)> {
-    let isako = workers.first()?;
-    let mut best: Option<(u64, ItemId, u32)> = None;
-    for (&id, &qty) in &isako.inventory {
+    // Things the job itself needs are only sold for want of anything else.
+    let mut best: Option<((bool, u64), ItemId, u32)> = None;
+    for (id, qty) in sellable_stock(catalog, world, workers) {
         let def = catalog.item(id);
         if !def.tradeable || def.export_value == 0 || qty == 0 {
             continue;
@@ -3364,7 +3666,10 @@ fn pick_item_to_sell_for_credits(
             continue;
         }
         let mv = marginal_value(catalog, world, workers, id).max(1);
-        let ratio = u64::from(def.export_value).saturating_mul(1000) / mv;
+        let ratio = (
+            !wanted.contains_key(&id),
+            u64::from(def.export_value).saturating_mul(1000) / mv,
+        );
         let needed_units = need_credits.div_ceil(u32::from(def.export_value));
         let sell_qty = (qty - keep).min(needed_units.max(1)).min(16);
         if best.is_none_or(|(br, _, _)| ratio > br) {
@@ -3795,6 +4100,13 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
             as_fuel,
         } => {
             let item_name = &catalog.item(*item).name;
+            if machine_uid.is_some() && *machine_uid == world.alcove_storage(catalog).map(|a| a.0) {
+                return if *delta > 0 {
+                    format!("Store {item_name} in Alcove")
+                } else {
+                    format!("Fetch {item_name} from Alcove")
+                };
+            }
             if *delta > 0 {
                 if let Some(uid) = machine_uid
                     && let Some(m) = world.machines.get(uid)
