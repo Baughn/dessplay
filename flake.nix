@@ -38,6 +38,7 @@
             || (lib.hasSuffix ".css" path)
             || (lib.hasSuffix ".svg" path)
             || (lib.hasSuffix ".ron" path)
+            || (lib.hasSuffix ".png" path)
             || (craneLib.filterCargoSources path type);
           name = "dessplay-source";
         };
