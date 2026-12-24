@@ -249,16 +249,18 @@ pub(crate) fn apply_chat_depletion(
     }
 }
 
-/// Paint upright, forward-looking `2×2` Isako right inside the upper third of
-/// the chat pane at her smooth-walked `chat_pos = (col, row)`, facing left
-/// toward the chat quarry (or right when clamped at the left edge) and
-/// optionally showing her carried item's single-letter `code`, skipping
-/// protocol-image cells and unrevealed spoilers.
+/// Paint upright, forward-looking `2×2` Isako inside the upper third of the chat
+/// pane, her pickaxe side on the cell she stands on (`chat_pos = (col, row)`).
+/// She faces left, or right when `strike` (the `(row, col)` being struck) is on
+/// her right, and never covers the struck letter's spark. Optionally shows her
+/// carried item's single-letter `code`; skips protocol-image cells and
+/// unrevealed spoilers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_chat_isako(
     buf: &mut Buffer,
     band: Rect,
     chat_pos: (u16, u16),
+    strike: Option<(u8, u8)>,
     busy: bool,
     carried_code: Option<(char, Color)>,
     tick_phase: bool,
@@ -282,13 +284,20 @@ pub(crate) fn paint_chat_isako(
     let target_x = band.left().saturating_add(chat_pos.0);
     let target_y = band.top().saturating_add(chat_pos.1);
     let max_ix = band.right().saturating_sub(2);
-    // Stand immediately right of the struck letter facing LEFT (`─▜` / `<▐`),
-    // or left of it facing RIGHT (`▛─` / `▐>`) if against the right edge.
-    let (ix, facing_left) = if target_x.saturating_add(1) <= max_ix {
-        (target_x.saturating_add(1), true)
+    // Facing LEFT (`─▜` / `<▐`) or RIGHT (`▛─` / `▐>`), with the hand on `chat_pos`.
+    let facing_left = strike.is_none_or(|(_, col)| u16::from(col) <= chat_pos.0);
+    let ix = if facing_left {
+        target_x
     } else {
-        (target_x.saturating_sub(2).max(band.left()), false)
-    };
+        target_x.saturating_sub(1)
+    }
+    .clamp(band.left(), max_ix.max(band.left()));
+    let spark = strike.map(|(row, col)| {
+        Position::new(
+            band.left().saturating_add(u16::from(col)),
+            band.top().saturating_add(u16::from(row)),
+        )
+    });
     let iy = if band.height >= 2 {
         target_y
             .min(band.bottom().saturating_sub(2))
@@ -298,7 +307,7 @@ pub(crate) fn paint_chat_isako(
     };
 
     let cells = if facing_left {
-        let strike = if busy {
+        let pick = if busy {
             if tick_phase { '<' } else { '─' }
         } else if carried_code.is_some() {
             '─'
@@ -316,7 +325,7 @@ pub(crate) fn paint_chat_isako(
             (
                 ix,
                 iy.saturating_add(1),
-                strike,
+                pick,
                 Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
             ),
             (
@@ -327,7 +336,7 @@ pub(crate) fn paint_chat_isako(
             ),
         ]
     } else {
-        let strike = if busy {
+        let pick = if busy {
             if tick_phase { '>' } else { '─' }
         } else if carried_code.is_some() {
             '─'
@@ -351,7 +360,7 @@ pub(crate) fn paint_chat_isako(
             (
                 ix.saturating_add(1),
                 iy.saturating_add(1),
-                strike,
+                pick,
                 Ink::new(if busy { tool_fg } else { body_fg }, Modifier::BOLD),
             ),
         ]
@@ -362,7 +371,7 @@ pub(crate) fn paint_chat_isako(
             continue;
         }
         let pos = Position::new(x, y);
-        if skip_rects.iter().any(|rect| rect.contains(pos)) {
+        if spark == Some(pos) || skip_rects.iter().any(|rect| rect.contains(pos)) {
             continue;
         }
         let _ = put(buf, i32::from(x), i32::from(y), ch, ink);
@@ -392,6 +401,7 @@ pub(crate) fn paint_chat_isako(
             && cx < band.right()
             && cy >= band.top()
             && cy < band.bottom()
+            && spark != Some(Position::new(cx, cy))
             && !skip_rects
                 .iter()
                 .any(|rect| rect.contains(Position::new(cx, cy)))

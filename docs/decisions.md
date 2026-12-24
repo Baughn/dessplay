@@ -1,6 +1,6 @@
 # DessPlay Decision Log
 
-Last updated: 2026-12-22
+Last updated: 2026-12-24
 
 The reasoning behind the rules in [design.md](design.md): the failure that
 motivated each one, the alternatives that were rejected, and the date it
@@ -6759,3 +6759,32 @@ words and cameos. *(2026-10-02: needs are now eased by how much she does of what
 chose, not the moment she chooses it; and comfort, fun and daydreams
 joined them, so every want but standing and sneezing answers a need;
 see [her mind is a table and a heading](#her-mind-is-a-table-and-a-heading-2026-10-02).)*
+
+## Isako mines on foot, through mineshafts (2026-12-24)
+
+Rule: [houseguest v2 proposal](proposals/2026-12-23-houseguest-v2.md), Chat Mining.
+
+The user reported her mining letters in the middle of sentences. That was read
+as "no holes mid-sentence", and only the rightmost letter of each row was left
+mineable, so a buried seed or metal cost the whole row to its right. The user
+corrected it: holes are fine, *magic* isn't. She may strike whatever she can
+walk up to, and should dig mineshafts two rows apart to reach buried ore.
+
+- **Any ore may be picked sideways**, not only precious ones (user's choice).
+- **Two intact rows between shafts** rather than one: every intact row still
+  touches a shaft, for a third less digging (user's choice).
+- **Crosscuts are allowed.** Making them prohibitively dear gave strictly
+  separate shafts but much more digging; the user is fine with crosscuts.
+- **No stored dig plan.** The cheapest dig is recomputed from the depletion
+  masks at each strike, so scrolling can't leave a stale one.
+
+## The Living Space has walls (2026-12-24)
+
+Rule: same proposal, Walking.
+
+Paths ignored the room's border, so she walked into the wall anywhere, and the
+crossing animation, always drawn at the hatch, made it look like a teleport.
+The walls are now obstacles for every worker, and the drawing and the pathing
+share one `ZoneRects::hatch()`, so they can't disagree about the door.
+`TRACE_FORMAT_VERSION` stays: the format is unchanged, and traces only ever
+replay faithfully on the build that recorded them.

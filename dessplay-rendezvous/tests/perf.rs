@@ -599,12 +599,13 @@ async fn ui_responsive_during_playback_and_download() {
 #[test]
 #[cfg(target_os = "linux")]
 fn houseguest_visit_cpu_is_negligible() {
-    use dessplay::config::Houseguest;
+    use dessplay::config::{Houseguest, HouseguestMode};
     use tuirealm::terminal::TerminalAdapter;
 
     let settings = Settings {
         username: Some("kim".into()),
         password: Some("hunter2".into()),
+        houseguest_mode: HouseguestMode::Classic,
         houseguest: Houseguest::After(Duration::from_secs(1)),
         ..Settings::default()
     };

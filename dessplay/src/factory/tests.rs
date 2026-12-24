@@ -3099,19 +3099,83 @@ fn buried_treasure_is_reached_by_mineshafts_not_by_clearing_rows() -> Result<(),
         .iter()
         .map(|m| m.count_ones())
         .collect();
-    let shafts: Vec<usize> = (0..dug.len())
+    let long: Vec<usize> = (0..dug.len())
         .filter(|&r| dug[r] as usize > W / 3)
         .collect();
-    assert!(!shafts.is_empty(), "expected a proper shaft: {dug:?}");
+    assert!(!long.is_empty(), "expected a proper shaft: {dug:?}");
     assert!(
-        shafts.windows(2).all(|p| (p[1] - p[0]) % 3 == 0),
-        "shafts must leave two rows between them: {dug:?}"
+        long.iter().all(|&r| quarry.rows[r].seq_id % 3 == 0),
+        "long digs belong on the shaft rows, two rows apart: {dug:?}"
     );
     // Four full shafts, one per three rows, would already reach everything.
     assert!(
         dug.iter().sum::<u32>() as usize <= 4 * W,
         "dug far more than the shafts need: {dug:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn buried_wide_glyphs_are_dug_out_whole() -> Result<(), String> {
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+    let kira = cat.item_id("kira_shard").ok_or("missing kira_shard")?;
+    let rows = scan_lines(&["aaaa神aaaa", "aaaaaaaaaa", "aa凛aa神aaa", "aaaaaaaaaa"]);
+    let mut quarry = ChatQuarry::default();
+    quarry.sync_rows(&rows);
+    let mut got = 0;
+    for _ in 0..60 {
+        if !quarry.has_unmined_ore(&cat, &rows, kira) {
+            break;
+        }
+        let hit = quarry
+            .mine_strike(&cat, &rows, Some(kira), 1, 256)
+            .ok_or("strike yielded nothing")?;
+        assert!(
+            hit.chat_cell.is_some(),
+            "fell back to the seam with kira left"
+        );
+        got += if hit.item == kira { hit.qty } else { 0 };
+    }
+    assert_eq!(got, 6, "three wide glyphs, double yield each");
+    let wide = |m: u128, c: u32| (m >> c) & 0b11;
+    let masks = quarry.depleted_masks();
+    for (r, c) in [(0, 4), (2, 2), (2, 6)] {
+        assert_eq!(wide(masks[r], c), 0b11, "half a glyph left at ({c}, {r})");
+    }
+    Ok(())
+}
+
+/// Old saves and resizes can leave someone standing in a wall.
+#[test]
+fn worker_caught_in_a_living_wall_gets_out() -> Result<(), String> {
+    use crate::factory::brain::Task;
+    let mut sim = FactorySim::new(3, 72, 32).map_err(|e| e.0)?;
+    let l = sim.world.zones.living;
+    let inside = Pos::new(l.x + 2, l.y + 2);
+    let outside = Pos::new(l.x - 4, l.y + 2);
+    for y in l.y..l.bottom() {
+        for x in l.x..l.right() {
+            let start = Pos::new(x, y);
+            if !sim.world.zones.is_living_wall(start) {
+                continue;
+            }
+            for goal in [inside, outside] {
+                sim.brain.workers[0].pos = start;
+                sim.brain.workers[0].stack = vec![
+                    Task::Rest {
+                        pos: goal,
+                        bark: None,
+                        ticks_left: 200,
+                    },
+                    Task::MoveTo(goal),
+                ];
+                for _ in 0..80 {
+                    sim.step_one_tick(&[]);
+                }
+                assert_eq!(sim.brain.workers[0].pos, goal, "stuck from {start:?}");
+            }
+        }
+    }
     Ok(())
 }
 

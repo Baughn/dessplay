@@ -630,10 +630,24 @@ impl FactoryOverlay {
                     let def = self.sim.catalog.item(id);
                     (def.code, render::item_color(&def.color, view.truecolor))
                 });
+                // The letter she's hitting right now: her sparks (unlike a miner
+                // rig's) come from right next to where she stands.
+                let strike = out.fx.iter().rev().find_map(|ev| match ev.kind {
+                    crate::factory::world::FxKind::Strike {
+                        chat_cell: Some((row, col)),
+                    } if u16::from(row).abs_diff(chat_pos.1)
+                        + u16::from(col).abs_diff(chat_pos.0)
+                        <= 2 =>
+                    {
+                        Some((row, col))
+                    }
+                    _ => None,
+                });
                 chat_fx::paint_chat_isako(
                     buf,
                     chat_band,
                     chat_pos,
+                    strike,
                     busy,
                     carried_code,
                     (self.sim.world.tick & 1) == 1,
@@ -831,6 +845,42 @@ mod tests {
             saw_isako_in_chat,
             "Isako should physically invade the upper-third chat box while mining"
         );
+    }
+
+    /// Wherever she digs (shaft, crosscut, gap), her sprite covers the cell she
+    /// stands on, looks towards the letter she hits, and leaves its spark visible.
+    #[test]
+    fn chat_isako_is_drawn_where_she_stands_facing_what_she_strikes() {
+        let band = Rect::new(3, 2, 20, 6);
+        for (strike, facing_left) in [
+            ((3u8, 9u8), true),
+            ((3, 11), false),
+            ((2, 10), true),
+            ((4, 10), true),
+        ] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 12));
+            for y in 0..12 {
+                buf.set_string(0, y, "a".repeat(30), Style::default());
+            }
+            let (sx, sy) = (3 + u16::from(strike.1), 2 + u16::from(strike.0));
+            buf.cell_mut((sx, sy)).unwrap().set_symbol("*");
+            chat_fx::paint_chat_isako(
+                &mut buf,
+                band,
+                (10, 3),
+                Some(strike),
+                true,
+                None,
+                true,
+                &[],
+                true,
+            );
+            let at = |x: u16, y: u16| buf.cell((x, y)).unwrap().symbol().to_owned();
+            assert_eq!(at(sx, sy), "*", "spark hidden for strike {strike:?}");
+            assert_eq!(at(13, 5), "─", "her visor is on her cell for {strike:?}");
+            let hair = if facing_left { at(14, 5) } else { at(12, 5) };
+            assert_eq!(hair, if facing_left { "▜" } else { "▛" }, "{strike:?}");
+        }
     }
 
     #[test]
