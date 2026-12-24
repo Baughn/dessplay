@@ -448,9 +448,9 @@ fn paint_living_space(
     pixel_living_active: bool,
 ) {
     let l = out.zones.living;
-    if l.w < 6 || l.h < 4 {
+    let Some(hatch) = out.zones.hatch() else {
         return;
-    }
+    };
     let rx = l.right().saturating_sub(1);
     let by = l.bottom().saturating_sub(1);
     let border_fg = match out.telemetry.room_tier {
@@ -499,8 +499,7 @@ fn paint_living_space(
 
     // Diegetic airlock threshold (`╤`, flashing bright cyan scanline `▒`/`░`
     // while any worker crosses the boundary between factory & Living Space).
-    let hatch_x = out.zones.threshold.x.clamp(l.x + 1, rx.saturating_sub(1));
-    if hatch_x < canvas.width && by > 0 && by < canvas.height {
+    if hatch.x < canvas.width && hatch.y > 0 && hatch.y < canvas.height {
         let crossing = out.workers.iter().any(|w| w.threshold_crossing);
         let (ch, fg) = if crossing {
             (if tick_phase { '▒' } else { '░' }, pal.compile_flash)
@@ -509,8 +508,8 @@ fn paint_living_space(
         };
         paint_cell(
             buf,
-            canvas.left().saturating_add(hatch_x),
-            canvas.top().saturating_add(by),
+            canvas.left().saturating_add(hatch.x),
+            canvas.top().saturating_add(hatch.y),
             ch,
             fg,
             pal.living_bg,

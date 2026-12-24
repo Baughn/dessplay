@@ -268,7 +268,7 @@ impl FactorySim {
         // Preserve quarry depletion masks when paused, modal-suppressed, or chat-focused
         // (empty `chat_rows` must never wipe depleted masks and allow infinite re-mining!).
         if input.active && !input.chat_rows.is_empty() {
-            self.quarry.sync_rows(&input.chat_rows);
+            self.sync_chat(&input.chat_rows);
         }
 
         // Record pre-step external inputs (ore summary, viewport/focus) before stepping.
@@ -317,6 +317,26 @@ impl FactorySim {
         self.slipstream
             .sync_from_local_depot(&self.depot, self.world.room_tier);
         self.snapshot_output(stepped)
+    }
+
+    /// Align the quarry with the chat now on screen, carrying anyone standing in it
+    /// along with their line as it scrolls.
+    pub(crate) fn sync_chat(&mut self, chat_rows: &[ChatScanRow]) {
+        let line_of = |row: u16| self.quarry.rows.get(usize::from(row)).map(|r| r.seq_id);
+        let lines: Vec<Option<u64>> = self
+            .brain
+            .workers
+            .iter()
+            .map(|w| w.active_chat_pos.and_then(|(_, row)| line_of(row)))
+            .collect();
+        self.quarry.sync_rows(chat_rows);
+        for (worker, line) in self.brain.workers.iter_mut().zip(lines) {
+            if let Some((_, row)) = worker.active_chat_pos.as_mut()
+                && let Some(now) = self.quarry.rows.iter().position(|r| Some(r.seq_id) == line)
+            {
+                *row = now as u16;
+            }
+        }
     }
 
     /// Advance exactly one deterministic `4 Hz` tick (used directly by tests and replay).

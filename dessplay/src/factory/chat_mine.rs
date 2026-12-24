@@ -5,7 +5,8 @@
 //! from the upper third of the rendered chat buffer (already skipping inline
 //! images, unrevealed spoilers, selections, and scrollback).
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,122 @@ pub struct QuarryRow {
     pub prefix_hash: u64,
 }
 
+/// Every `SHAFT_SPACING`th chat row is a preferred mineshaft: two intact rows
+/// between shafts, so each intact row touches exactly one of them.
+const SHAFT_SPACING: u64 = 3;
+/// Planning cost of digging out a letter on a shaft row.
+const SHAFT_DIG_COST: u32 = 4;
+/// Planning cost of digging out any other letter: worth it near a line's end, or
+/// for a short crosscut up or down from a shaft.
+const DIG_COST: u32 = 12;
+/// Planning cost of crossing a blank cell in a sealed pocket.
+const POCKET_COST: u32 = 1;
+
+/// The quarry as terrain. Unmined letters are rock; every other cell is open, but
+/// only the open cells connected on foot to the east margin are *walkable*.
+///
+/// Targeting and walking both read this one map, so a letter she can't walk up to
+/// can't be mined, and she can't walk through rock.
+struct QuarryMap {
+    h: usize,
+    /// Columns, including one always-open margin column on the east edge.
+    w: usize,
+    /// The unmined letter covering each cell (wide glyphs cover two).
+    rock: Vec<Option<ChatScanCell>>,
+    walkable: Vec<bool>,
+}
+
+impl QuarryMap {
+    /// `None` when there is no chat to walk in.
+    fn new(rows: &[QuarryRow], incoming: &[ChatScanRow]) -> Option<Self> {
+        let h = incoming.len().min(rows.len());
+        if h == 0 {
+            return None;
+        }
+        let end = |c: &ChatScanCell| usize::from(c.col) + usize::from(c.width.max(1));
+        let text_w = incoming[..h]
+            .iter()
+            .flat_map(|r| r.cells.iter().map(end))
+            .max()
+            .unwrap_or(1);
+        let w = (text_w + 1).clamp(2, 127);
+        let mut rock = vec![None; h * w];
+        for (r, (row, qrow)) in incoming.iter().zip(rows).enumerate() {
+            for &cell in &row.cells {
+                if cell.col >= 126
+                    || (qrow.depleted_cols & (1u128 << cell.col)) != 0
+                    || matches!(cell.ch, '\u{2500}'..='\u{259F}')
+                    || cell.ch.is_whitespace()
+                {
+                    continue;
+                }
+                for c in usize::from(cell.col)..end(&cell).min(w - 1) {
+                    rock[r * w + c] = Some(cell);
+                }
+            }
+        }
+        let mut map = Self {
+            h,
+            w,
+            rock,
+            walkable: vec![true; h * w],
+        };
+        // The whole margin column is open, so flooding from any of it finds everything.
+        let dist = map.walk_distances(w - 1);
+        map.walkable = dist.iter().map(|&d| d != u32::MAX).collect();
+        Some(map)
+    }
+
+    /// Orthogonal neighbours of cell `i`.
+    fn neighbours(&self, i: usize) -> impl Iterator<Item = usize> + use<> {
+        let (h, w) = (self.h, self.w);
+        let (r, c) = (i / w, i % w);
+        [
+            (r > 0).then(|| i - w),
+            (r + 1 < h).then(|| i + w),
+            (c > 0).then(|| i - 1),
+            (c + 1 < w).then(|| i + 1),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Walking distance from open cell `from` to everywhere (`u32::MAX`: no way there).
+    fn walk_distances(&self, from: usize) -> Vec<u32> {
+        let mut dist = vec![u32::MAX; self.h * self.w];
+        dist[from] = 0;
+        let mut q = VecDeque::from([from]);
+        while let Some(i) = q.pop_front() {
+            for n in self.neighbours(i) {
+                if self.rock[n].is_none() && dist[n] == u32::MAX {
+                    dist[n] = dist[i] + 1;
+                    q.push_back(n);
+                }
+            }
+        }
+        dist
+    }
+
+    /// Nearest walkable cell to `(col, row)`: itself, unless a scroll or rewrap
+    /// just dropped text on top of her.
+    fn footing(&self, (col, row): (u16, u16)) -> usize {
+        let c = usize::from(col).min(self.w - 1);
+        let r = usize::from(row).min(self.h - 1);
+        let here = r * self.w + c;
+        if self.walkable[here] {
+            return here;
+        }
+        (0..self.walkable.len())
+            .filter(|&i| self.walkable[i])
+            .min_by_key(|&i| (i / self.w).abs_diff(r) + (i % self.w).abs_diff(c))
+            .unwrap_or(self.w - 1)
+    }
+
+    fn pos(&self, i: usize) -> (u16, u16) {
+        ((i % self.w) as u16, (i / self.w) as u16)
+    }
+}
+
 /// Exposed chat-frontier target cell + reachable standing position for smooth walking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrontierTarget {
@@ -77,8 +194,6 @@ pub struct FrontierTarget {
     pub stand_col: u8,
     /// Reachable empty/border standing row next to the target letter.
     pub stand_row: u8,
-    /// Effective east border column width of the sampled chat rows (`>= 1`).
-    pub chat_width: u16,
     /// Ore class of the targeted exposed frontier letter.
     pub ore: ItemId,
 }
@@ -226,56 +341,6 @@ impl ChatQuarry {
         None
     }
 
-    /// Compute `(h, w, rightmost_end, reachable)` for the current upper-third chat quarry.
-    /// - `rightmost_end[r]`: exclusive end column of the rightmost remaining unmined glyph
-    ///   on row `r` (`0` if the entire row is depleted).
-    /// - `reachable`: open right-hand margin strictly to the right of every remaining glyph
-    ///   on each row (`c >= rightmost_end[r]`), making mid-sentence Swiss-cheese holes
-    ///   and cross-row vertical leaks structurally unrepresentable.
-    fn compute_frontier_grid(
-        &self,
-        incoming: &[ChatScanRow],
-    ) -> (usize, usize, Vec<usize>, Vec<bool>) {
-        let h = incoming.len().min(self.rows.len());
-        if h == 0 {
-            return (0, 0, Vec::new(), Vec::new());
-        }
-        let max_col = incoming
-            .iter()
-            .take(h)
-            .flat_map(|r| r.cells.iter())
-            .map(|c| usize::from(c.col).saturating_add(usize::from(c.width.max(1))))
-            .max()
-            .unwrap_or(1);
-        // Add 1 open margin column on the east edge so every row's rightmost letter
-        // is reachable from the workshop seam.
-        let w = (max_col + 1).clamp(2, 127);
-        let mut rightmost_end = vec![0usize; h];
-
-        for (r_idx, row) in incoming.iter().take(h).enumerate() {
-            let mask = self.rows[r_idx].depleted_cols;
-            for &cell in &row.cells {
-                if cell.col >= 126
-                    || (mask & (1u128 << cell.col)) != 0
-                    || matches!(cell.ch, '\u{2500}'..='\u{259F}')
-                {
-                    continue;
-                }
-                let c = usize::from(cell.col);
-                let cw = usize::from(cell.width.max(1));
-                rightmost_end[r_idx] = rightmost_end[r_idx].max((c + cw).min(w.saturating_sub(1)));
-            }
-        }
-
-        let mut reachable = vec![false; h * w];
-        for (r_idx, &end_c) in rightmost_end.iter().enumerate() {
-            for c in end_c..w {
-                reachable[r_idx * w + c] = true;
-            }
-        }
-        (h, w, rightmost_end, reachable)
-    }
-
     /// True iff at least one unmined cell matching `ore` exists anywhere in `incoming`.
     pub fn has_unmined_ore(
         &self,
@@ -297,12 +362,20 @@ impl ChatQuarry {
         false
     }
 
-    /// Select an exposed-frontier chat cell for `preferred_ore`:
-    /// - Only cells directly adjacent to the east-border flood-fill are mineable
-    ///   (tunneling behind unmined letters is structurally unrepresentable!).
-    /// - If `preferred_ore` is buried behind unmined stone/filler, targets the
-    ///   exposed frontier cell closest to the nearest buried `preferred_ore` so
-    ///   Isako physically digs through stone to reach it.
+    /// Where a worker standing at workshop row `y` steps into the chat: the open
+    /// margin on its east edge. `None` when there is no chat to enter.
+    pub fn seam_entry(&self, incoming: &[ChatScanRow], y: u16) -> Option<(u16, u16)> {
+        let map = QuarryMap::new(&self.rows, incoming)?;
+        Some(((map.w - 1) as u16, y.min((map.h - 1) as u16)))
+    }
+
+    /// Select the chat letter to strike next for `preferred_ore`, for a worker at
+    /// `cur_chat_pos` (default: just inside the east margin). Only letters next to
+    /// a cell she can walk to qualify:
+    /// - the nearest such letter of `preferred_ore`, if any;
+    /// - else, if some is buried, the next letter on the cheapest dig to it, which
+    ///   favours mineshafts along every [`SHAFT_SPACING`]th row over clearing rows;
+    /// - else the nearest letter of any kind.
     pub fn select_frontier_target(
         &self,
         catalog: &Catalog,
@@ -310,89 +383,97 @@ impl ChatQuarry {
         preferred_ore: Option<ItemId>,
         cur_chat_pos: Option<(u16, u16)>,
     ) -> Option<FrontierTarget> {
-        let (h, w, rightmost_end, _reachable) = self.compute_frontier_grid(incoming);
-        if h == 0 || w == 0 {
-            return None;
-        }
-        let mut exposed: Vec<FrontierTarget> = Vec::new();
-        let mut buried_pref: Vec<(u8, u8)> = Vec::new();
+        let map = QuarryMap::new(&self.rows, incoming)?;
+        let start = cur_chat_pos.map_or(map.w - 1, |p| map.footing(p));
+        let dist = map.walk_distances(start);
 
-        for (r_idx, row) in incoming.iter().take(h).enumerate() {
-            let mask = self.rows[r_idx].depleted_cols;
-            let row_end = rightmost_end[r_idx];
-            for &cell in &row.cells {
-                if cell.col >= 126
-                    || (mask & (1u128 << cell.col)) != 0
-                    || matches!(cell.ch, '\u{2500}'..='\u{259F}')
-                {
-                    continue;
+        // Nearest place to stand next to rock cell `i`, with its walking distance.
+        let stand_by = |i: usize| {
+            map.neighbours(i)
+                .filter(|&n| map.walkable[n])
+                .map(|n| (dist[n], n))
+                .min()
+        };
+        let target = |i: usize| -> Option<(u32, FrontierTarget)> {
+            let cell = map.rock[i]?;
+            let ore = Self::classify_cell(catalog, cell)?;
+            let (d, stand) = stand_by(i)?;
+            let (stand_col, stand_row) = map.pos(stand);
+            Some((
+                d,
+                FrontierTarget {
+                    cell_row: (i / map.w) as u8,
+                    cell_col: cell.col,
+                    stand_col: stand_col as u8,
+                    stand_row: stand_row as u8,
+                    ore,
+                },
+            ))
+        };
+        let nearest = |want: Option<ItemId>| {
+            (0..map.rock.len())
+                .filter_map(target)
+                .filter(|(_, t)| want.is_none_or(|w| w == t.ore))
+                .min_by_key(|(d, t)| (*d, Reverse(t.cell_col), t.cell_row))
+                .map(|(_, t)| t)
+        };
+
+        if let Some(direct) = nearest(preferred_ore) {
+            return Some(direct);
+        }
+        preferred_ore
+            .and_then(|want| self.next_dig_cell(catalog, &map, want))
+            .and_then(target)
+            .map(|(_, t)| t)
+            .or_else(|| nearest(None))
+    }
+
+    /// First rock cell to remove on the cheapest dig from walkable ground to a buried
+    /// `want`. Nothing is remembered between strikes: each one makes the chosen dig
+    /// cheaper by at least as much as any rival, so she sticks to it.
+    fn next_dig_cell(&self, catalog: &Catalog, map: &QuarryMap, want: ItemId) -> Option<usize> {
+        let n_cells = map.rock.len();
+        let mut cost = vec![u32::MAX; n_cells];
+        let mut from = vec![usize::MAX; n_cells];
+        let mut heap = BinaryHeap::new();
+        for i in (0..n_cells).filter(|&i| map.walkable[i]) {
+            cost[i] = 0;
+            heap.push(Reverse((0u32, i)));
+        }
+        while let Some(Reverse((d, i))) = heap.pop() {
+            if d > cost[i] {
+                continue;
+            }
+            if map.rock[i].and_then(|c| Self::classify_cell(catalog, c)) == Some(want) {
+                // Walk the dig back to where it leaves walkable ground.
+                let mut first = i;
+                while !map.walkable[from[first]] {
+                    first = from[first];
                 }
-                let Some(ore) = Self::classify_cell(catalog, cell) else {
-                    continue;
+                return Some(first);
+            }
+            for n in map.neighbours(i) {
+                // `seq_id` belongs to the line, so shafts stay put as chat scrolls.
+                let step = match map.rock[n] {
+                    None => POCKET_COST,
+                    Some(_) if self.rows[n / map.w].seq_id.is_multiple_of(SHAFT_SPACING) => {
+                        SHAFT_DIG_COST
+                    }
+                    Some(_) => DIG_COST,
                 };
-                let c = usize::from(cell.col);
-                let cw = usize::from(cell.width.max(1));
-                // Structurally expose ONLY the rightmost remaining unmined glyph on each row
-                // (standing in the open right margin at `row_end`), making mid-sentence
-                // Swiss-cheese holes and floating right-hand text unrepresentable!
-                if (c + cw).min(w.saturating_sub(1)) == row_end && row_end > 0 {
-                    exposed.push(FrontierTarget {
-                        cell_row: r_idx as u8,
-                        cell_col: cell.col,
-                        stand_col: row_end.min(126) as u8,
-                        stand_row: r_idx as u8,
-                        chat_width: w as u16,
-                        ore,
-                    });
-                } else if preferred_ore == Some(ore) {
-                    buried_pref.push((r_idx as u8, cell.col));
+                if d + step < cost[n] {
+                    cost[n] = d + step;
+                    from[n] = i;
+                    heap.push(Reverse((d + step, n)));
                 }
             }
         }
-
-        if exposed.is_empty() {
-            return None;
-        }
-        let ref_pos = cur_chat_pos.unwrap_or(((w.saturating_sub(1)) as u16, 0));
-        let dist_to_ref = |t: &FrontierTarget| -> u16 {
-            u16::from(t.stand_col).abs_diff(ref_pos.0) + u16::from(t.stand_row).abs_diff(ref_pos.1)
-        };
-
-        // 1. Prefer an exposed cell matching `preferred_ore` directly.
-        if let Some(best_direct) = exposed
-            .iter()
-            .filter(|t| preferred_ore.is_none() || preferred_ore == Some(t.ore))
-            .min_by_key(|t| (dist_to_ref(t), std::cmp::Reverse(t.cell_col), t.cell_row))
-        {
-            return Some(*best_direct);
-        }
-
-        // 2. If `preferred_ore` is buried behind solid letters, dig the exposed
-        //    frontier cell closest to the nearest buried vein!
-        if !buried_pref.is_empty()
-            && let Some(best_dig) = exposed.iter().min_by_key(|t| {
-                let min_d = buried_pref
-                    .iter()
-                    .map(|&(br, bc)| {
-                        u16::from(t.cell_col.abs_diff(bc)) + u16::from(t.cell_row.abs_diff(br))
-                    })
-                    .min()
-                    .unwrap_or(u16::MAX);
-                (min_d, dist_to_ref(t), std::cmp::Reverse(t.cell_col))
-            })
-        {
-            return Some(*best_dig);
-        }
-
-        // 3. Otherwise chip the nearest exposed frontier letter.
-        exposed
-            .iter()
-            .min_by_key(|t| (dist_to_ref(t), std::cmp::Reverse(t.cell_col), t.cell_row))
-            .copied()
+        None
     }
 
-    /// Advance a worker smoothly (`<= max_steps` tiles) from `from` toward `goal`
-    /// through cleared/empty chat cells without ever teleporting.
+    /// Advance a worker smoothly (`<= max_steps` tiles) from `from` toward the open
+    /// cell `goal`, along cells she can walk. If a scroll or rewrap buried her, she
+    /// first scrambles straight out to the nearest open ground.
     pub fn step_chat_walk(
         &self,
         incoming: &[ChatScanRow],
@@ -400,87 +481,31 @@ impl ChatQuarry {
         goal: (u16, u16),
         max_steps: usize,
     ) -> (u16, u16) {
-        if from == goal || max_steps == 0 {
-            return from;
-        }
-        let (h, w, _rightmost_end, reachable) = self.compute_frontier_grid(incoming);
-        if h > 0 && w > 0 {
-            let sr = usize::from(from.1).min(h - 1);
-            let sc = usize::from(from.0).min(w - 1);
-            let gr = usize::from(goal.1).min(h - 1);
-            let gc = usize::from(goal.0).min(w - 1);
-            if sr == gr && sc == gc {
-                return goal;
-            }
-            // BFS from `goal` backwards so we can walk `max_steps` forward from `(sr, sc)`.
-            let mut dist = vec![u16::MAX; h * w];
-            let mut q = VecDeque::new();
-            dist[gr * w + gc] = 0;
-            q.push_back((gr, gc));
-            while let Some((r, c)) = q.pop_front() {
-                let d = dist[r * w + c].saturating_add(1);
-                let neighbors = [
-                    (r.wrapping_sub(1), c, r > 0),
-                    (r + 1, c, r + 1 < h),
-                    (r, c.wrapping_sub(1), c > 0),
-                    (r, c + 1, c + 1 < w),
-                ];
-                for (nr, nc, ok) in neighbors {
-                    if !ok {
-                        continue;
-                    }
-                    let nidx = nr * w + nc;
-                    if (reachable[nidx] || (nr == sr && nc == sc)) && dist[nidx] == u16::MAX {
-                        dist[nidx] = d;
-                        q.push_back((nr, nc));
-                    }
+        let Some(map) = QuarryMap::new(&self.rows, incoming) else {
+            return goal;
+        };
+        let footing = map.footing(from);
+        if map.pos(footing) != from {
+            let (gx, gy) = map.pos(footing);
+            let (mut x, mut y) = from;
+            for _ in 0..max_steps {
+                if x != gx {
+                    x = if x < gx { x + 1 } else { x - 1 };
+                } else if y != gy {
+                    y = if y < gy { y + 1 } else { y - 1 };
                 }
             }
-            if dist[sr * w + sc] < u16::MAX {
-                let mut r = sr;
-                let mut c = sc;
-                for _ in 0..max_steps {
-                    if r == gr && c == gc {
-                        break;
-                    }
-                    let cur_d = dist[r * w + c];
-                    let neighbors = [
-                        (r.wrapping_sub(1), c, r > 0),
-                        (r + 1, c, r + 1 < h),
-                        (r, c.wrapping_sub(1), c > 0),
-                        (r, c + 1, c + 1 < w),
-                    ];
-                    if let Some((nr, nc, _)) = neighbors
-                        .into_iter()
-                        .filter(|&(nr, nc, ok)| ok && dist[nr * w + nc] < cur_d)
-                        .min_by_key(|&(nr, nc, _)| dist[nr * w + nc])
-                    {
-                        r = nr;
-                        c = nc;
-                    } else {
-                        break;
-                    }
-                }
-                return (c as u16, r as u16);
-            }
+            return (x, y);
         }
-        // Fallback: direct clamped Manhattan step (`<= max_steps` tiles total).
-        let mut cx = from.0;
-        let mut cy = from.1;
+        let dist = map.walk_distances(map.footing(goal));
+        let mut at = footing;
         for _ in 0..max_steps {
-            if cx < goal.0 {
-                cx += 1;
-            } else if cx > goal.0 {
-                cx -= 1;
-            } else if cy < goal.1 {
-                cy += 1;
-            } else if cy > goal.1 {
-                cy -= 1;
-            } else {
+            let Some(next) = map.neighbours(at).find(|&n| dist[n] < dist[at]) else {
                 break;
-            }
+            };
+            at = next;
         }
-        (cx, cy)
+        map.pos(at)
     }
 
     /// Mine one specific exposed cell `(row_idx, col)` that a worker has walked up to.
@@ -513,19 +538,6 @@ impl ChatQuarry {
         })
     }
 
-    /// Peek the exact next exposed-frontier chat cell `(row_idx, col, ore_id)` that
-    /// [`Self::mine_strike`] would target (returns `None` when chat is quiet or
-    /// fully depleted and west-seam deep-bore would be used instead).
-    pub fn peek_target_cell(
-        &self,
-        catalog: &Catalog,
-        incoming: &[ChatScanRow],
-        preferred_ore: Option<ItemId>,
-    ) -> Option<(u8, u8, ItemId)> {
-        self.select_frontier_target(catalog, incoming, preferred_ore, None)
-            .map(|t| (t.cell_row, t.cell_col, t.ore))
-    }
-
     /// Extract ore from the exposed chat frontier (or west-seam sub-strata
     /// deep-bore when chat is quiet or depleted).
     pub fn mine_strike(
@@ -536,7 +548,7 @@ impl ChatQuarry {
         vein_mult: u8,
         deep_bore_q8: u16,
     ) -> Option<MineHit> {
-        // 1. Respect the exposed east-border frontier (never tunnel behind unmined letters!).
+        // 1. Strike a letter reachable on foot from the east margin.
         if let Some(target) = self.select_frontier_target(catalog, incoming, preferred_ore, None)
             && let Some(hit) = self.mine_exposed_cell(
                 catalog,

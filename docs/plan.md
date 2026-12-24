@@ -4218,6 +4218,11 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   suppression under modals or intersecting `focus_punch`; diegetic `╤`
   threshold crossing scanline (`LivingPose` + `threshold_crossing`), and
   `examples/factory -- --export-living-png` visual verification hook.
+- **Movement fixes (2026-12-24, 0 protocol bump):** Living Space walls are solid
+  except at `ZoneRects::hatch()`; chat mining works strictly on foot over one
+  `QuarryMap`, with mineshafts (two rows apart) and crosscuts to buried ore. The earlier
+  "rightmost letter per row only" rule misread the user's report: the complaint
+  was about mining letters she couldn't walk to, not about holes mid-sentence.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

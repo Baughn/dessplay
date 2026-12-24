@@ -43,6 +43,12 @@ Add new days at the top. Add new entries at the bottom of existing days.
   recovers cleanly into a writable workshop after pre-upgrade save format
   changes instead of starting fresh on every launch, and flushes immediately
   when playback pauses or you switch houseguest modes.
+- Fixed: Isako and her Mojos now walk in and out of her Living Space through
+  the hatch, instead of slipping through a wall and popping up at the door.
+- Changed: Isako now mines any chat letter she can actually walk up to, and digs
+  mineshafts and short crosscuts to reach buried seeds, copper, zinc, and Kira
+  shards instead of clearing whole rows. She also enters the chat level with
+  where she stands, rides along when it scrolls, and always walks back out.
 
 ## 2026-12-23
 

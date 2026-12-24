@@ -2455,7 +2455,7 @@ fn isako_enters_living_space_and_triggers_threshold_crossing() -> Result<(), Str
     let mut saw_desk = false;
     let mut saw_sofa = false;
 
-    for _ in 0..40 {
+    for _ in 0..80 {
         sim.step_one_tick(&chat);
         let snap = sim.snapshot_view();
         let isako = snap.workers[0];
@@ -2514,7 +2514,7 @@ fn isako_enters_living_space_and_triggers_threshold_crossing() -> Result<(), Str
     let mut saw_exit_crossing = false;
     let mut saw_visor_on_exit = false;
     let mut settled_outside = false;
-    for _ in 0..25 {
+    for _ in 0..50 {
         sim.step_one_tick(&chat);
         let snap = sim.snapshot_view();
         let isako = snap.workers[0];
@@ -2960,48 +2960,158 @@ fn emergency_goal_label_never_sticks_after_evacuation_or_overstress_clears() -> 
     Ok(())
 }
 
-#[test]
-fn chat_mining_cannot_leak_through_interword_spaces_into_mid_sentence() -> Result<(), String> {
-    let cat = Catalog::load_default().map_err(|e| e.0)?;
-    let iron = cat.item_id("iron_ore").ok_or("missing iron_ore")?;
-    let coal = cat.item_id("coal").ok_or("missing coal")?;
-    let stone = cat.stone_item;
-    // Uneven multi-word chat lines mimicking real sessions (`sakuga.`, `check...`, `here.`).
-    let lines = [
-        "kim: AMAZING animation here.",
-        "quickshot: so nice sakuga.",
-        "baughn: WHAT?! that twist...",
-        "kim: 12:34 timestamp check...",
-        "nero: iron copper coal stone.",
-    ];
-    let rows = scan_lines(&lines);
-    let mut quarry = ChatQuarry::default();
-    quarry.sync_rows(&rows);
-
-    let targets = [Some(iron), Some(stone), Some(coal), None];
-    for strike in 0..45usize {
-        let want = targets[strike % targets.len()];
-        let _ = quarry.mine_strike(&cat, &rows, want, 1, 256);
-        let masks = quarry.depleted_masks();
-        for (r_idx, (row, &mask)) in rows.iter().zip(masks.iter()).enumerate() {
-            let max_unmined = row
-                .cells
-                .iter()
-                .filter(|c| c.col < 126 && (mask & (1u128 << c.col)) == 0)
-                .map(|c| c.col)
-                .max();
-            if let Some(rightmost_unmined) = max_unmined {
-                for cell in &row.cells {
-                    if cell.col < rightmost_unmined && (mask & (1u128 << cell.col)) != 0 {
-                        return Err(format!(
-                            "Swiss-cheese hole after strike {strike} on row {r_idx}: depleted col {} left of unmined col {rightmost_unmined}",
-                            cell.col
-                        ));
-                    }
-                }
+/// Independent model of the chat as terrain: cells she can walk to from the east
+/// margin, moving orthogonally over blank or mined-out cells.
+fn walkable_chat_cells(
+    lines: &[String],
+    masks: &[u128],
+) -> std::collections::BTreeSet<(usize, usize)> {
+    let w = lines.iter().map(|l| l.len()).max().unwrap_or(0) + 1;
+    let open = |r: usize, c: usize| {
+        lines[r].as_bytes().get(c).is_none_or(|&b| b == b' ') || masks[r] & (1u128 << c) != 0
+    };
+    let mut seen = std::collections::BTreeSet::from([(0, w - 1)]);
+    let mut todo = vec![(0usize, w - 1)];
+    while let Some((r, c)) = todo.pop() {
+        for (nr, nc) in [
+            (r.wrapping_sub(1), c),
+            (r + 1, c),
+            (r, c.wrapping_sub(1)),
+            (r, c + 1),
+        ] {
+            if nr < lines.len() && nc < w && open(nr, nc) && seen.insert((nr, nc)) {
+                todo.push((nr, nc));
             }
         }
     }
+    seen
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(64),
+        .. ProptestConfig::default()
+    })]
+
+    /// No magic: she walks in from the chat's east edge and back out again, never
+    /// through letters, and strikes only letters next to where she stands, whatever
+    /// she is after and however chat scrolls meanwhile.
+    #[test]
+    fn proptest_chat_mining_is_done_on_foot(
+        lines in prop::collection::vec("[a-z]{1,3}: [aeistgcx.!7 ]{0,40}[a-z.!]", 6..24),
+        shown in 1usize..=12,
+        scroll_every in 6usize..40,
+        ore in 0usize..7,
+        workshop_y in 1u16..20,
+    ) {
+        use crate::factory::brain::Task;
+
+        let mut sim = FactorySim::new(7, 78, 34).map_err(|e| TestCaseError::fail(e.0))?;
+        let target_ore = Some(sim.catalog.ores[ore].item);
+        let shown = shown.min(lines.len());
+        let mut top = 0usize;
+        let mut view = lines[..shown].to_vec();
+        let scan = |v: &[String]| scan_lines(&v.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut rows = scan(&view);
+        sim.sync_chat(&rows);
+        let isako = &mut sim.brain.workers[0];
+        isako.pos = Pos::new(1, workshop_y);
+        isako.stack = vec![Task::MineChat {
+            target_ore,
+            ores_needed: 12,
+            ticks_budget: 160,
+            cooldown: 0,
+        }];
+
+        for tick in 1..400usize {
+            if tick % scroll_every == 0 && top + shown < lines.len() {
+                top += 1;
+                view = lines[top..top + shown].to_vec();
+                rows = scan(&view);
+                sim.sync_chat(&rows);
+            }
+            let east = view.iter().map(String::len).max().unwrap_or(0) as u16;
+            let was = sim.brain.workers[0].active_chat_pos;
+            let masks = sim.quarry.depleted_masks();
+            let ground = walkable_chat_cells(&view, &masks);
+            // A scroll may drop fresh text on her; then she's only scrambling out.
+            let on_ground = |p: (u16, u16)| ground.contains(&(usize::from(p.1), usize::from(p.0)));
+
+            sim.step_one_tick(&rows);
+
+            let now = sim.brain.workers[0].active_chat_pos;
+            match (was, now) {
+                (Some(a), Some(b)) => {
+                    prop_assert!(a.0.abs_diff(b.0) + a.1.abs_diff(b.1) <= 2, "jumped {a:?} -> {b:?}");
+                    prop_assert!(!on_ground(a) || on_ground(b), "walked into rock {a:?} -> {b:?}");
+                }
+                (None, Some(b)) => prop_assert!(b.0 + 2 >= east, "appeared at {b:?}, edge {east}"),
+                (Some(a), None) => prop_assert!(a.0 >= east, "vanished at {a:?}, edge {east}"),
+                (None, None) => {}
+            }
+            for (r, (old, new)) in masks.iter().zip(sim.quarry.depleted_masks()).enumerate() {
+                for c in (0..127usize).filter(|c| (new & !old) & (1u128 << c) != 0) {
+                    let Some(p) = now else {
+                        return Err(TestCaseError::fail("mined without being there"));
+                    };
+                    let (px, py) = (usize::from(p.0), usize::from(p.1));
+                    prop_assert!(
+                        on_ground(p) && px.abs_diff(c) + py.abs_diff(r) == 1,
+                        "struck ({c}, {r}) from {p:?}"
+                    );
+                }
+            }
+            if sim.brain.workers[0].stack.is_empty() {
+                break;
+            }
+        }
+        sim.assert_conservation().map_err(|e| TestCaseError::fail(e.to_string()))?;
+    }
+}
+
+#[test]
+fn buried_treasure_is_reached_by_mineshafts_not_by_clearing_rows() -> Result<(), String> {
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+    let kira = cat.item_id("kira_shard").ok_or("missing kira_shard")?;
+    // Solid rock, with one shard deep inside every row.
+    const W: usize = 60;
+    let lines: Vec<String> = (0..12usize)
+        .map(|r| {
+            let at = 2 + (r * 5) % 13;
+            format!("{}!{}", "a".repeat(at), "a".repeat(W - 1 - at))
+        })
+        .collect();
+    let rows = scan_lines(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut quarry = ChatQuarry::default();
+    quarry.sync_rows(&rows);
+
+    let mut strikes = 0usize;
+    while quarry.has_unmined_ore(&cat, &rows, kira) {
+        quarry
+            .mine_strike(&cat, &rows, Some(kira), 1, 256)
+            .ok_or("strike yielded nothing")?;
+        strikes += 1;
+        assert!(strikes <= 12 * W, "never finished digging");
+    }
+
+    let dug: Vec<u32> = quarry
+        .depleted_masks()
+        .iter()
+        .map(|m| m.count_ones())
+        .collect();
+    let shafts: Vec<usize> = (0..dug.len())
+        .filter(|&r| dug[r] as usize > W / 3)
+        .collect();
+    assert!(!shafts.is_empty(), "expected a proper shaft: {dug:?}");
+    assert!(
+        shafts.windows(2).all(|p| (p[1] - p[0]) % 3 == 0),
+        "shafts must leave two rows between them: {dug:?}"
+    );
+    // Four full shafts, one per three rows, would already reach everything.
+    assert!(
+        dug.iter().sum::<u32>() as usize <= 4 * W,
+        "dug far more than the shafts need: {dug:?}"
+    );
     Ok(())
 }
 
@@ -3572,4 +3682,81 @@ fn rich_midgame_world_roundtrips_and_tolerates_missing_defaulted_ron_fields() ->
         .assert_conservation()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(64),
+        .. ProptestConfig::default()
+    })]
+
+    /// The Living Space has walls: whoever goes in or out (Isako or a Mojo),
+    /// from and to anywhere, does it on foot through the drawn hatch.
+    #[test]
+    fn proptest_workers_cross_living_walls_only_through_the_hatch(
+        seed in any::<u64>(),
+        w in 45u16..=100,
+        h in 20u16..=50,
+        room_tier in 1u8..=3,
+        wid in 0usize..=1,
+        outside in (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+        inside in any::<prop::sample::Index>(),
+    ) {
+        use crate::factory::brain::Task;
+        use crate::factory::world::compute_zones;
+
+        let cat = Catalog::load_default().map_err(|e| TestCaseError::fail(e.0))?;
+        let mut sim = FactorySim::with_catalog(cat, seed, w, h);
+        sim.world.zones = compute_zones(&sim.catalog, w, h, room_tier);
+        let zones = sim.world.zones;
+        let l = zones.living;
+        let hatch = Pos::new(l.x + l.w / 2, l.bottom() - 1);
+
+        // Stay right of the river: whether *that* can be crossed is another test's business.
+        let floor: Vec<Pos> = (1..h)
+            .flat_map(|y| (w / 3..w).map(move |x| Pos::new(x, y)))
+            .filter(|&p| {
+                !l.contains(p)
+                    && zones.build_log.is_none_or(|b| !b.contains(p))
+                    && !matches!(sim.world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+            })
+            .collect();
+        let room: Vec<Pos> = (l.y + 1..l.bottom() - 1)
+            .flat_map(|y| (l.x + 1..l.right() - 1).map(move |x| Pos::new(x, y)))
+            .collect();
+        let start = *outside.0.get(&floor);
+        let end = *outside.1.get(&floor);
+        let rest = *inside.get(&room);
+
+        sim.brain.workers[wid].pos = start;
+        for goal in [rest, end] {
+            sim.brain.workers[wid].stack = vec![
+                Task::Rest { pos: goal, bark: None, ticks_left: 200 },
+                Task::MoveTo(goal),
+            ];
+            // Room for a dumb Mojo's half-speed waddle.
+            for _ in 0..usize::from(w + h) * 4 {
+                let prev = sim.brain.workers[wid].pos;
+                if prev == goal {
+                    break;
+                }
+                sim.step_one_tick(&[]);
+                let cur = sim.brain.workers[wid].pos;
+                prop_assert!(
+                    prev.x.abs_diff(cur.x) <= 1 && prev.y.abs_diff(cur.y) <= 1,
+                    "jumped {prev:?} -> {cur:?}"
+                );
+                let on_wall = l.contains(cur) && !room.contains(&cur);
+                prop_assert!(!on_wall || cur == hatch, "in the wall at {cur:?}, hatch {hatch:?}");
+                if l.contains(prev) != l.contains(cur) {
+                    prop_assert!(
+                        prev == hatch || cur == hatch,
+                        "crossed the wall {prev:?} -> {cur:?}, hatch {hatch:?}"
+                    );
+                    prop_assert_eq!(prev.x, cur.x, "squeezed diagonally past the door jamb");
+                }
+            }
+            prop_assert_eq!(sim.brain.workers[wid].pos, goal, "never arrived");
+        }
+    }
 }

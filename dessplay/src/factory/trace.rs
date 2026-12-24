@@ -638,7 +638,7 @@ impl TraceReplayer {
                     };
                     self.current_chat = reconstruct_chat_rows(&self.catalog, row_hashes, ore_cells);
                     if !self.current_chat.is_empty() {
-                        sim.quarry.sync_rows(&self.current_chat);
+                        sim.sync_chat(&self.current_chat);
                     }
                 }
                 TraceRecord::Delta(TraceDelta::ViewportOrFocus {

@@ -625,6 +625,32 @@ pub struct ZoneRects {
     pub build_log: Option<Rect>,
 }
 
+impl ZoneRects {
+    /// The one opening in the Living Space walls: the bottom-wall cell above
+    /// [`Self::threshold`]. `None` when the room is too small to have walls.
+    ///
+    /// Drawing, walking and the crossing animation all share this cell.
+    pub fn hatch(&self) -> Option<Pos> {
+        let l = self.living;
+        (l.w >= 6 && l.h >= 4).then(|| {
+            Pos::new(
+                self.threshold.x.clamp(l.x + 1, l.right() - 2),
+                l.bottom() - 1,
+            )
+        })
+    }
+
+    /// Whether `p` is solid Living Space wall (the border ring minus the hatch).
+    pub fn is_living_wall(&self, p: Pos) -> bool {
+        let l = self.living;
+        self.hatch().is_some_and(|hatch| {
+            l.contains(p)
+                && p != hatch
+                && (p.x == l.x || p.x == l.right() - 1 || p.y == l.y || p.y == l.bottom() - 1)
+        })
+    }
+}
+
 /// Complete serializable headless factory world state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct World {

@@ -2183,6 +2183,29 @@ impl Brain {
         }
     }
 
+    /// Walk a worker who is inside the chat back to its east margin. Returns `true`
+    /// while still on the way; afterwards the worker is out in the workshop.
+    fn walk_out_of_chat(
+        &mut self,
+        wid: usize,
+        world: &World,
+        quarry: &ChatQuarry,
+        chat_rows: &[ChatScanRow],
+    ) -> bool {
+        let worker = &mut self.workers[wid];
+        if let Some(cur) = worker.active_chat_pos
+            && let Some(exit) = quarry.seam_entry(chat_rows, cur.1)
+            && cur.0 < exit.0
+        {
+            let next = quarry.step_chat_walk(chat_rows, cur, exit, 2);
+            worker.active_chat_pos = Some(next);
+            worker.pos.y = next.1.clamp(1, world.height.saturating_sub(1));
+            return true;
+        }
+        worker.active_chat_pos = None;
+        false
+    }
+
     /// Advance the top task on `workers[wid].stack` by 1 tick with cheap `still_valid` guards.
     fn step_worker(
         &mut self,
@@ -2239,22 +2262,9 @@ impl Brain {
 
                 // Smoothly walk back to the east chat border when done or out of budget!
                 if ores_needed == 0 || ticks_budget <= 1 {
-                    if let Some(cur) = self.workers[wid].active_chat_pos {
-                        let exit_x = chat_rows
-                            .iter()
-                            .flat_map(|r| r.cells.iter())
-                            .map(|c| u16::from(c.col) + u16::from(c.width.max(1)))
-                            .max()
-                            .unwrap_or(cur.0);
-                        if cur.0 < exit_x {
-                            let next = quarry.step_chat_walk(chat_rows, cur, (exit_x, cur.1), 2);
-                            self.workers[wid].active_chat_pos = Some(next);
-                            if next.0 < exit_x {
-                                return;
-                            }
-                        }
+                    if self.walk_out_of_chat(wid, world, quarry, chat_rows) {
+                        return;
                     }
-                    self.workers[wid].active_chat_pos = None;
                     self.workers[wid].stack.pop();
                     return;
                 }
@@ -2265,11 +2275,14 @@ impl Brain {
                     *b -= 1;
                 }
 
-                // Target an exposed east-frontier cell in upper-third chat (never tunneling!).
+                // Target a letter in upper-third chat that she can walk up to, entering
+                // through the east margin level with where she stands in the workshop.
                 // If the desired ore exists nowhere in upper-third chat and Isako already
                 // probed chat (~16 ticks), fall through cleanly to west-seam deep-bore so a
                 // period-free or vowel-free chat can never stall progression!
-                let cur_cp = self.workers[wid].active_chat_pos;
+                let cur_cp = self.workers[wid]
+                    .active_chat_pos
+                    .or_else(|| quarry.seam_entry(chat_rows, self.workers[wid].pos.y));
                 let chat_has_target =
                     target_ore.is_none_or(|want| quarry.has_unmined_ore(catalog, chat_rows, want));
                 let target_in_west_seam = target_ore.is_some_and(|want| {
@@ -2283,23 +2296,10 @@ impl Brain {
                     && ticks_budget > 24
                     && ticks_budget <= 144;
                 if !prefer_west_seam
+                    && let Some(cur) = cur_cp
                     && let Some(target) =
                         quarry.select_frontier_target(catalog, chat_rows, target_ore, cur_cp)
                 {
-                    // Enter smoothly from the east border adjacent to the workshop seam!
-                    let cur = match cur_cp {
-                        Some(p) => p,
-                        None => {
-                            let entry = (
-                                target.chat_width.saturating_sub(1),
-                                u16::from(target.stand_row),
-                            );
-                            self.workers[wid].active_chat_pos = Some(entry);
-                            self.workers[wid].pos.y = u16::from(target.stand_row)
-                                .clamp(1, world.height.saturating_sub(1));
-                            entry
-                        }
-                    };
                     let goal = (u16::from(target.stand_col), u16::from(target.stand_row));
                     let dist = cur.0.abs_diff(goal.0) + cur.1.abs_diff(goal.1);
                     // Physically walk through empty/cleared chat cells (<= 2 tiles/tick) before mining!
@@ -2366,8 +2366,10 @@ impl Brain {
                     return;
                 }
 
-                // Quiet-chat west-seam sub-strata deep-bore fallback (stays at workshop border).
-                self.workers[wid].active_chat_pos = None;
+                // Quiet-chat west-seam sub-strata deep-bore fallback (at the workshop border).
+                if self.walk_out_of_chat(wid, world, quarry, chat_rows) {
+                    return;
+                }
                 if cooldown > 0 {
                     if let Some(Task::MineChat { cooldown: c, .. }) =
                         self.workers[wid].stack.last_mut()
@@ -3858,14 +3860,20 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
     }
 }
 
-/// Advance one tile from `cur` toward `target`, avoiding both `zones.build_log`
-/// AND unbridged `SurfaceTile::Water` (allowing stepping onto `target` itself ONLY
-/// when `target` is a `Water` tile for leisure swimming, or walking directly across
-/// `SurfaceTile::Bridge`). Uses O(1) direct step when clear and a bounded BFS when
-/// routing around the curved river or `Recent` box.
+/// Advance one tile from `cur` toward `target` on foot: around `zones.build_log`,
+/// unbridged `SurfaceTile::Water` (unless `target` itself is a `Water` tile, for a
+/// swim) and the Living Space walls, which open only at [`ZoneRects::hatch`].
+///
+/// Every step lies on a shortest path, so repeated calls never oscillate: either
+/// the whole straight walk is clear (and nothing can be shorter), or a BFS from
+/// the goal picks a strictly closer tile. Returns `None` on arrival, or when the
+/// goal can't be reached.
+///
+/// [`ZoneRects::hatch`]: crate::factory::world::ZoneRects::hatch
 fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> {
     let max_x = world.width.saturating_sub(1);
     let max_y = world.height.saturating_sub(1);
+    let cur = Pos::new(cur.x.min(max_x), cur.y.min(max_y));
     let clamped = Pos::new(target.x.min(max_x), target.y.min(max_y));
     let bl = world.zones.build_log;
     let goal = match bl {
@@ -3874,33 +3882,6 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
     };
     if cur == goal {
         return None;
-    }
-
-    let is_water = |p: Pos| matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water));
-    let can_stand = |p: Pos| bl.is_none_or(|r| !r.contains(p)) && (!is_water(p) || p == goal);
-
-    // Fast path 1: O(1) direct greedy step if clear of `build_log` and `Water`.
-    if bl.is_none_or(|r| !r.contains(cur)) {
-        let direct = step_toward(cur, goal, max_x, max_y);
-        if can_stand(direct) {
-            let diag = direct.x != cur.x && direct.y != cur.y;
-            let corner_water =
-                diag && is_water(Pos::new(direct.x, cur.y)) && is_water(Pos::new(cur.x, direct.y));
-            if !corner_water {
-                return Some(direct);
-            }
-        }
-        // Fast path 2: O(1) corner detour around `build_log` when not blocked by `Water`!
-        if let Some(next) = step_avoiding_rect(cur, goal, bl, max_x, max_y)
-            && can_stand(next)
-        {
-            let diag = next.x != cur.x && next.y != cur.y;
-            let corner_water =
-                diag && is_water(Pos::new(next.x, cur.y)) && is_water(Pos::new(cur.x, next.y));
-            if !corner_water {
-                return Some(next);
-            }
-        }
     }
 
     // Escape `bl` immediately if a viewport resize landed on top of the worker.
@@ -3914,22 +3895,48 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
         return Some(step_toward(cur, exit, max_x, max_y));
     }
 
-    // Exact full-grid BFS from `goal` backwards to `cur` around `build_log` & unbridged `Water`
-    // (only reached when walking directly against the curved river; never cuts off prematurely!).
+    // On a canvas so small that the hatch would open onto nothing, there are no walls.
+    let walled = world
+        .zones
+        .hatch()
+        .is_some_and(|hatch| hatch.x <= max_x && hatch.y < max_y);
+    let is_wall = |p: Pos| walled && world.zones.is_living_wall(p);
+    let is_water = |p: Pos| matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water));
+    let can_stand =
+        |p: Pos| p == goal || (bl.is_none_or(|r| !r.contains(p)) && !is_water(p) && !is_wall(p));
+    // No squeezing diagonally between two water tiles, or past a wall's corner or door jamb.
+    // Symmetric in `a` and `b`, so the BFS below may run backwards.
+    let can_step = |a: Pos, b: Pos| {
+        if a.x == b.x || a.y == b.y {
+            return true;
+        }
+        let (c, d) = (Pos::new(b.x, a.y), Pos::new(a.x, b.y));
+        !(is_water(c) && is_water(d)) && !is_wall(c) && !is_wall(d)
+    };
+
+    // Fast path: the entire straight walk is clear.
+    let first = step_toward(cur, goal, max_x, max_y);
+    let mut at = cur;
+    let clear = loop {
+        let next = step_toward(at, goal, max_x, max_y);
+        if !can_stand(next) || !can_step(at, next) {
+            break false;
+        }
+        if next == goal {
+            break true;
+        }
+        at = next;
+    };
+    if clear {
+        return Some(first);
+    }
+
+    // Full-grid BFS from `goal` back to `cur`.
     let w = usize::from(world.width);
     let h = usize::from(world.height);
-    let mut dist = vec![u16::MAX; w * h];
-    let mut q = std::collections::VecDeque::new();
     let idx_of = |p: Pos| usize::from(p.y) * w + usize::from(p.x);
-    dist[idx_of(goal)] = 0;
-    q.push_back(goal);
-
-    while let Some(p) = q.pop_front() {
-        if p == cur {
-            break;
-        }
-        let next_d = dist[idx_of(p)].saturating_add(1);
-        for (dx, dy) in [
+    let neighbours = |p: Pos| {
+        [
             (-1i32, 0i32),
             (1, 0),
             (0, -1),
@@ -3938,161 +3945,38 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
             (1, -1),
             (-1, 1),
             (1, 1),
-        ] {
-            let nx = i32::from(p.x) + dx;
-            let ny = i32::from(p.y) + dy;
-            if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
-                continue;
-            }
-            let np = Pos::new(nx as u16, ny as u16);
-            if np != cur && !can_stand(np) {
-                continue;
-            }
-            // Don't squeeze diagonally between two water tiles.
-            if dx != 0 && dy != 0 && is_water(Pos::new(np.x, p.y)) && is_water(Pos::new(p.x, np.y))
-            {
-                continue;
-            }
+        ]
+        .into_iter()
+        .filter_map(move |(dx, dy)| {
+            let x = u16::try_from(i32::from(p.x) + dx).ok()?;
+            let y = u16::try_from(i32::from(p.y) + dy).ok()?;
+            (x <= max_x && y <= max_y).then_some(Pos::new(x, y))
+        })
+    };
+    let mut dist = vec![u16::MAX; w * h];
+    let mut q = std::collections::VecDeque::new();
+    dist[idx_of(goal)] = 0;
+    q.push_back(goal);
+    while let Some(p) = q.pop_front() {
+        if p == cur {
+            break;
+        }
+        let next_d = dist[idx_of(p)].saturating_add(1);
+        for np in neighbours(p) {
             let nidx = idx_of(np);
-            if dist[nidx] == u16::MAX {
+            if dist[nidx] == u16::MAX && (np == cur || can_stand(np)) && can_step(p, np) {
                 dist[nidx] = next_d;
                 q.push_back(np);
             }
         }
     }
 
+    // Unreachable (e.g. the corner island before its bridge) leaves `cur_d` at `MAX`;
+    // nothing next to `cur` is closer then, so `MoveTo` pops cleanly.
     let cur_d = dist[idx_of(cur)];
-    if cur_d == u16::MAX {
-        // Target is unreachable across unbridged water (e.g. corner island before bridge)
-        // -> pop `MoveTo` cleanly without walking on water or freezing!
-        return None;
-    }
-    let mut best: Option<(u16, u16, Pos)> = None;
-    for (dx, dy) in [
-        (-1i32, 0i32),
-        (1, 0),
-        (0, -1),
-        (0, 1),
-        (-1, -1),
-        (1, -1),
-        (-1, 1),
-        (1, 1),
-    ] {
-        let nx = i32::from(cur.x) + dx;
-        let ny = i32::from(cur.y) + dy;
-        if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
-            continue;
-        }
-        let np = Pos::new(nx as u16, ny as u16);
-        if !can_stand(np) {
-            continue;
-        }
-        if dx != 0 && dy != 0 && is_water(Pos::new(np.x, cur.y)) && is_water(Pos::new(cur.x, np.y))
-        {
-            continue;
-        }
-        let d = dist[idx_of(np)];
-        if d < cur_d {
-            let key = (d, np.manhattan(goal), np);
-            if best.is_none_or(|b| key < b) {
-                best = Some(key);
-            }
-        }
-    }
-    best.map(|(_, _, p)| p)
-}
-
-/// Advance one Chebyshev tile from `cur` toward `target` while routing cleanly
-/// around the reserved `avoid` rectangle (`zones.build_log`) with zero oscillation.
-/// Returns `None` once arrived at the clamped/projected goal.
-#[allow(dead_code)]
-pub(crate) fn step_avoiding_rect(
-    cur: Pos,
-    target: Pos,
-    avoid: Option<Rect>,
-    max_x: u16,
-    max_y: u16,
-) -> Option<Pos> {
-    let clamped = Pos::new(target.x.min(max_x), target.y.min(max_y));
-    let Some(bl) = avoid else {
-        if cur == clamped {
-            return None;
-        }
-        return Some(step_toward(cur, clamped, max_x, max_y));
-    };
-
-    // Project a goal lying inside `bl` to the nearest legal tile just outside `bl`.
-    let goal = if bl.contains(clamped) {
-        project_outside_rect(clamped, bl, max_x, max_y)
-    } else {
-        clamped
-    };
-    if cur == goal {
-        return None;
-    }
-
-    // If a viewport shrink left the worker inside `bl`, step straight toward the nearest exit.
-    if bl.contains(cur) {
-        let exit = project_outside_rect(cur, bl, max_x, max_y);
-        if cur == exit {
-            return None;
-        }
-        return Some(step_toward(cur, exit, max_x, max_y));
-    }
-
-    // Direct greedy step if clear of `bl`.
-    let direct = step_toward(cur, goal, max_x, max_y);
-    if !bl.contains(direct) {
-        return Some(direct);
-    }
-
-    // Route deterministically around the optimal outside corner of `bl` (guarantees
-    // strictly decreasing distance around the rectangle with zero oscillation!).
-    let mut corners: Vec<Pos> = Vec::with_capacity(4);
-    if bl.x > 0 && bl.y > 0 {
-        corners.push(Pos::new(bl.x - 1, bl.y - 1));
-    }
-    if bl.right() <= max_x && bl.y > 0 {
-        corners.push(Pos::new(bl.right(), bl.y - 1));
-    }
-    if bl.x > 0 && bl.bottom() <= max_y {
-        corners.push(Pos::new(bl.x - 1, bl.bottom()));
-    }
-    if bl.right() <= max_x && bl.bottom() <= max_y {
-        corners.push(Pos::new(bl.right(), bl.bottom()));
-    }
-    if let Some(best_corner) = corners
-        .into_iter()
-        .filter(|&c| c != cur && !bl.contains(c) && !bl.contains(step_toward(cur, c, max_x, max_y)))
-        .min_by_key(|&c| {
-            (
-                u32::from(cur.manhattan(c)) + u32::from(c.manhattan(goal)),
-                cur.manhattan(c),
-                c.x,
-                c.y,
-            )
-        })
-    {
-        return Some(step_toward(cur, best_corner, max_x, max_y));
-    }
-
-    // Fallback: any legal cardinal sidestep outside `bl` minimizing distance to `goal`.
-    let mut best_step: Option<(u16, Pos)> = None;
-    for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-        let nx = i32::from(cur.x) + dx;
-        let ny = i32::from(cur.y) + dy;
-        if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
-            continue;
-        }
-        let cand = Pos::new(nx as u16, ny as u16);
-        if !bl.contains(cand) {
-            let d = cand.manhattan(goal);
-            if best_step.is_none_or(|(bd, _)| d < bd) {
-                best_step = Some((d, cand));
-            }
-        }
-    }
-    best_step.map(|(_, p)| p)
+    neighbours(cur)
+        .filter(|&np| dist[idx_of(np)] < cur_d && can_stand(np) && can_step(cur, np))
+        .min_by_key(|&np| (dist[idx_of(np)], np.manhattan(goal), np))
 }
 
 fn step_toward(cur: Pos, goal: Pos, max_x: u16, max_y: u16) -> Pos {
