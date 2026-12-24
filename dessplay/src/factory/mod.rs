@@ -33,9 +33,8 @@ use crate::factory::depot::{
     CommsEntry, FactoryDepotManifest, RemoteSyncSnapshot, SlipstreamState,
 };
 use crate::factory::layout::handle_resize;
-use crate::factory::persist::{
-    FACTORY_SAVE_VERSION, FactorySaveEnvelope, LocalDepotBridge, PersistError,
-};
+pub use crate::factory::persist::{FACTORY_SAVE_VERSION, PersistError};
+use crate::factory::persist::{FactorySaveEnvelope, LocalDepotBridge};
 use crate::factory::trace::{RawTraceChunk, TraceRecorder};
 pub use crate::factory::world::BuildLogEntry;
 use crate::factory::world::{FxEvent, GhostOp, KineticNetworkInfo, Pos, Rect, World, ZoneRects};
@@ -454,10 +453,9 @@ impl FactorySim {
         self.world.assert_conservation(&self.catalog, &extra)
     }
 
-    /// Serialize full state to a compact base64 postcard string (`< 15 KiB`).
+    /// Serialize full state to a compact base64 string (16-byte `DSF1` header +
+    /// deflate-compressed RON, `< 15 KiB` steady state).
     pub fn save_base64(&self) -> Result<String, PersistError> {
-        let brain_blob = postcard::to_allocvec(&self.brain)
-            .map_err(|e| PersistError(format!("brain encode error: {e}")))?;
         let env = FactorySaveEnvelope {
             version: FACTORY_SAVE_VERSION,
             catalog_hash: self.catalog.hash,
@@ -465,20 +463,18 @@ impl FactorySim {
             world: self.world.clone(),
             quarry: self.quarry.clone(),
             depot: self.depot.clone(),
-            brain_blob,
+            brain: self.brain.clone(),
         };
         env.encode_base64()
     }
 
-    /// Restore full state from a base64 postcard string produced by [`Self::save_base64`].
+    /// Restore full state from a base64 save string produced by [`Self::save_base64`].
     pub fn restore_base64(encoded: &str, catalog: Catalog) -> Result<Self, PersistError> {
         let env = FactorySaveEnvelope::decode_base64(encoded, catalog.hash)?;
-        let brain: Brain = postcard::from_bytes(&env.brain_blob)
-            .map_err(|e| PersistError(format!("brain decode error: {e}")))?;
         Ok(Self {
             catalog,
             world: env.world,
-            brain,
+            brain: env.brain,
             quarry: env.quarry,
             depot: env.depot,
             slipstream: SlipstreamState::default(),

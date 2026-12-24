@@ -39,6 +39,10 @@ Add new days at the top. Add new entries at the bottom of existing days.
   houseguest off stays Off, and Osaka remains selectable in Settings →
   Houseguest—and Isako now grows a larger riverbank grove along a wider
   meandering lower river.
+- Fixed: Isako's Workshop progress now survives routine catalog updates and
+  recovers cleanly into a writable workshop after pre-upgrade save format
+  changes instead of starting fresh on every launch, and flushes immediately
+  when playback pauses or you switch houseguest modes.
 
 ## 2026-12-23
 

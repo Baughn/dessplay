@@ -3354,3 +3354,222 @@ fn river_curves_southeast_down_to_action_line_after_resize() -> Result<(), Strin
     sim_built.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn cosmetic_catalog_edit_preserves_save_restore() -> Result<(), String> {
+    let mut sim = FactorySim::new(401, 72, 32).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..120 {
+        sim.step_one_tick(&chat);
+    }
+    let saved = sim.save_base64().map_err(|e| e.to_string())?;
+
+    // Cosmetic catalog.ron edit: rename display name & tweak a bark line (same slugs & footprints!).
+    let edited_ron = crate::factory::catalog::DEFAULT_CATALOG_RON
+        .replace("name: \"Assembler\"", "name: \"Auto-Assembler\"")
+        .replace(
+            "\"Factory's nominal. Taking a dip.\"",
+            "\"Factory's humming. Quick river dip.\"",
+        );
+    assert_ne!(edited_ron, crate::factory::catalog::DEFAULT_CATALOG_RON);
+    let edited_cat = Catalog::from_ron(&edited_ron).map_err(|e| e.0)?;
+    assert_eq!(
+        edited_cat.hash, sim.catalog.hash,
+        "cosmetic display-name and bark edits must NOT change structural Catalog::hash"
+    );
+
+    let mut restored = FactorySim::restore_base64(&saved, edited_cat).map_err(|e| e.to_string())?;
+    assert_eq!(restored.world.tick, sim.world.tick);
+    assert_eq!(restored.world.machines.len(), sim.world.machines.len());
+    for _ in 0..20 {
+        restored.step_one_tick(&chat);
+    }
+    restored.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<(), String> {
+    use crate::factory::persist::{
+        FACTORY_SAVE_HEADER_LEN, FACTORY_SAVE_MAGIC, FACTORY_SAVE_VERSION, FactorySaveEnvelope,
+        PersistError,
+    };
+    use base64::Engine as _;
+
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+
+    // 1. Pre-DSF1 legacy postcard save -> IncompatibleLegacy, MUST NOT preserve on disk!
+    let legacy_b64 =
+        base64::engine::general_purpose::STANDARD.encode(b"\x07\x00legacy_postcard_blob");
+    let Err(err_legacy) = FactorySaveEnvelope::decode_base64(&legacy_b64, cat.hash) else {
+        return Err("legacy blob must fail decode".to_string());
+    };
+    assert!(
+        matches!(err_legacy, PersistError::IncompatibleLegacy { .. }),
+        "expected IncompatibleLegacy, got {err_legacy:?}"
+    );
+    assert!(!err_legacy.should_preserve_existing_save());
+
+    // 2. Older DSF1 version (< FACTORY_SAVE_VERSION) -> IncompatibleLegacy, NOT preserved!
+    let mut old_hdr = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
+    old_hdr.extend_from_slice(&FACTORY_SAVE_MAGIC);
+    old_hdr.extend_from_slice(&(FACTORY_SAVE_VERSION - 1).to_le_bytes());
+    old_hdr.extend_from_slice(&cat.hash.to_le_bytes());
+    let old_b64 = base64::engine::general_purpose::STANDARD.encode(&old_hdr);
+    let Err(err_old) = FactorySaveEnvelope::decode_base64(&old_b64, cat.hash) else {
+        return Err("older version must fail decode".to_string());
+    };
+    assert!(matches!(err_old, PersistError::IncompatibleLegacy { .. }));
+    assert!(!err_old.should_preserve_existing_save());
+
+    // 3. Future DSF1 version (FACTORY_SAVE_VERSION + 1) -> NewerVersion, MUST preserve!
+    let mut newer_hdr = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
+    newer_hdr.extend_from_slice(&FACTORY_SAVE_MAGIC);
+    newer_hdr.extend_from_slice(&(FACTORY_SAVE_VERSION + 1).to_le_bytes());
+    newer_hdr.extend_from_slice(&cat.hash.to_le_bytes());
+    let newer_b64 = base64::engine::general_purpose::STANDARD.encode(&newer_hdr);
+    let Err(err_newer) = FactorySaveEnvelope::decode_base64(&newer_b64, cat.hash) else {
+        return Err("future version must fail decode".to_string());
+    };
+    assert_eq!(
+        err_newer,
+        PersistError::NewerVersion {
+            found: FACTORY_SAVE_VERSION + 1,
+            supported: FACTORY_SAVE_VERSION,
+        }
+    );
+    assert!(err_newer.should_preserve_existing_save());
+
+    // 4. Matching version, mismatched catalog hash -> CatalogChanged, NOT preserved!
+    let mut bad_hash = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
+    bad_hash.extend_from_slice(&FACTORY_SAVE_MAGIC);
+    bad_hash.extend_from_slice(&FACTORY_SAVE_VERSION.to_le_bytes());
+    bad_hash.extend_from_slice(&(cat.hash ^ 0x1234).to_le_bytes());
+    let bad_hash_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_hash);
+    let Err(err_cat) = FactorySaveEnvelope::decode_base64(&bad_hash_b64, cat.hash) else {
+        return Err("mismatched catalog hash must fail decode".to_string());
+    };
+    assert!(matches!(err_cat, PersistError::CatalogChanged { .. }));
+    assert!(!err_cat.should_preserve_existing_save());
+
+    // 5. Matching header, garbage deflate body -> Corrupt, NOT preserved!
+    let mut corrupt = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN + 4);
+    corrupt.extend_from_slice(&FACTORY_SAVE_MAGIC);
+    corrupt.extend_from_slice(&FACTORY_SAVE_VERSION.to_le_bytes());
+    corrupt.extend_from_slice(&cat.hash.to_le_bytes());
+    corrupt.extend_from_slice(b"\xff\xfe\xfd\xfc");
+    let corrupt_b64 = base64::engine::general_purpose::STANDARD.encode(&corrupt);
+    let Err(err_corrupt) = FactorySaveEnvelope::decode_base64(&corrupt_b64, cat.hash) else {
+        return Err("corrupt body must fail decode".to_string());
+    };
+    assert!(matches!(err_corrupt, PersistError::Corrupt(_)));
+    assert!(!err_corrupt.should_preserve_existing_save());
+    Ok(())
+}
+
+#[test]
+fn rich_midgame_world_roundtrips_and_tolerates_missing_defaulted_ron_fields() -> Result<(), String>
+{
+    use crate::factory::persist::FACTORY_SAVE_HEADER_LEN;
+    use base64::Engine as _;
+    use flate2::Compression;
+    use flate2::read::DeflateDecoder;
+    use flate2::write::DeflateEncoder;
+    use std::io::{Read, Write};
+
+    let mut sim = FactorySim::new(402, 78, 34).map_err(|e| e.0)?;
+    let chat = scan_lines(&[
+        "alice: iron. coal. stone... ok. fine. done.",
+        "bob: build. press. smelter... belt. wood. gears.",
+        "carol: wind. sail. logs... trade. scrip. power.",
+    ]);
+    sim.quarry.sync_rows(&chat);
+    for _ in 0..2_400 {
+        sim.step_one_tick(&chat);
+    }
+    // Also place a conserved Wooden Bridge over the river so every terrain variant is exercised!
+    if let Some(span) = sim.world.find_river_bridge_span() {
+        let bridge_item = sim.catalog.bridge_item;
+        for p in &span {
+            if let Some(c) = sim.world.cell_mut(*p) {
+                c.surface = SurfaceTile::Bridge {
+                    backing_item: bridge_item,
+                };
+            }
+        }
+        *sim.world.ledger.recipe_out.entry(bridge_item).or_insert(0) += span.len() as u64;
+    }
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    sim.world.assert_footprint_integrity(&sim.catalog)?;
+
+    let saved = sim.save_base64().map_err(|e| e.to_string())?;
+    assert!(
+        saved.len() < 20_480,
+        "deflated RON save too large: {} bytes",
+        saved.len()
+    );
+
+    // 1. Exact round-trip restore & continued stepping with conservation + footprint integrity!
+    let mut restored =
+        FactorySim::restore_base64(&saved, sim.catalog.clone()).map_err(|e| e.to_string())?;
+    assert_eq!(restored.world.tick, sim.world.tick);
+    assert_eq!(restored.world.machines.len(), sim.world.machines.len());
+    assert_eq!(restored.world.tree_count(), sim.world.tree_count());
+    assert_eq!(
+        restored.world.recent_builds.len(),
+        sim.world.recent_builds.len()
+    );
+    assert_eq!(
+        restored.quarry.depleted_masks(),
+        sim.quarry.depleted_masks()
+    );
+    assert_eq!(
+        restored.brain.active_goal_label,
+        sim.brain.active_goal_label
+    );
+    for _ in 0..120 {
+        restored.step_one_tick(&chat);
+    }
+    restored.assert_conservation().map_err(|e| e.to_string())?;
+    restored
+        .world
+        .assert_footprint_integrity(&restored.catalog)?;
+
+    // 2. Additive `#[serde(default)]` forward-compatibility test: strip defaulted fields
+    //    (`active_provision_name`, `prev_in_living`, `threshold_ticks`) from the RON payload
+    //    and confirm it STILL decodes cleanly!
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(saved.trim())
+        .map_err(|e| e.to_string())?;
+    let mut dec = DeflateDecoder::new(&raw[FACTORY_SAVE_HEADER_LEN..]);
+    let mut ron_text = String::new();
+    dec.read_to_string(&mut ron_text)
+        .map_err(|e| e.to_string())?;
+    let stripped = ron_text
+        .replace("active_provision_name:None,", "")
+        .replace("prev_in_living:false,", "")
+        .replace("prev_in_living:true,", "")
+        .replace("threshold_ticks:0,", "");
+    assert_ne!(
+        stripped, ron_text,
+        "expected defaulted fields to be present and stripped from RON payload"
+    );
+    let mut rebuilt = raw[..FACTORY_SAVE_HEADER_LEN].to_vec();
+    let mut enc = DeflateEncoder::new(&mut rebuilt, Compression::default());
+    enc.write_all(stripped.as_bytes())
+        .map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())?;
+    let stripped_b64 = base64::engine::general_purpose::STANDARD.encode(&rebuilt);
+
+    let restored_stripped = FactorySim::restore_base64(&stripped_b64, sim.catalog.clone())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(restored_stripped.world.tick, sim.world.tick);
+    assert_eq!(
+        restored_stripped.world.machines.len(),
+        sim.world.machines.len()
+    );
+    restored_stripped
+        .assert_conservation()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}

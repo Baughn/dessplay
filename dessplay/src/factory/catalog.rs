@@ -666,7 +666,6 @@ impl Catalog {
     pub fn from_ron(src: &str) -> Result<Self, CatalogError> {
         let raw: RawCatalog =
             ron::from_str(src).map_err(|e| CatalogError(format!("RON parse error: {e}")))?;
-        let hash = fnv1a_64(src.as_bytes());
 
         let mut item_by_slug: FxHashMap<String, ItemId> = FxHashMap::default();
         let mut machine_by_slug: FxHashMap<String, MachineId> = FxHashMap::default();
@@ -1071,6 +1070,7 @@ impl Catalog {
             starter_mojos: raw.starter_kit.mojos,
         };
 
+        let hash = structural_catalog_hash(&items, &machines, &recipes, &living_props, &milestones);
         let catalog = Self {
             hash,
             starter_kit,
@@ -1523,11 +1523,54 @@ fn validate_art_box(
     Ok(())
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+/// Compute a deterministic structural FNV-1a hash over ONLY the ordered slug tables
+/// and machine footprint/kinetic layouts whose numeric IDs or cell offsets are stored
+/// in saves (`World`, `Brain`, `FactorySaveEnvelope`) and traces (`TraceKeyframe`).
+/// Cosmetic edits (display names, barks, comments, whitespace, colors, art, timings)
+/// leave this hash unchanged so players' workshops and traces keep loading cleanly.
+fn structural_catalog_hash(
+    items: &[ItemDef],
+    machines: &[MachineDef],
+    recipes: &[RecipeDef],
+    living_props: &[LivingPropDef],
+    milestones: &[MilestoneDef],
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xFF;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(b"items");
+    for it in items {
+        feed(it.slug.as_bytes());
+    }
+    feed(b"machines");
+    for m in machines {
+        feed(m.slug.as_bytes());
+        feed(&[m.size.0, m.size.1, m.spacious.size.0, m.spacious.size.1]);
+        if let Some(kp) = m.kinetic_port {
+            feed(&[kp.rel.0, kp.rel.1]);
+            feed(format!("{:?}", kp.dir).as_bytes());
+        } else {
+            feed(&[0xFE]);
+        }
+    }
+    feed(b"recipes");
+    for r in recipes {
+        feed(r.slug.as_bytes());
+    }
+    feed(b"living_props");
+    for p in living_props {
+        feed(p.slug.as_bytes());
+        feed(format!("{:?}", p.slot).as_bytes());
+    }
+    feed(b"milestones");
+    for ms in milestones {
+        feed(ms.slug.as_bytes());
     }
     h
 }

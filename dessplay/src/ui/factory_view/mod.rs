@@ -29,7 +29,7 @@ use crate::factory::depot::{
 };
 use crate::factory::persist::DepotCounter as LocalDepotCounter;
 use crate::factory::trace::RawTraceChunk;
-use crate::factory::{FactorySim, SIM_TICK_MS, SimInput, SimOutput};
+use crate::factory::{FactorySim, PersistError, SIM_TICK_MS, SimInput, SimOutput};
 
 /// SQLite `settings` KV key used to persist Houseguest v2's state (zero schema
 /// migration, mirroring v1's `"houseguest_ledger"`).
@@ -234,6 +234,39 @@ fn current_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Typed error returned by [`FactoryOverlay::restore`], preserving the
+/// distinction between newer/unreadable saves (which must stay `keep_unsaved`)
+/// and obsolete pre-upgrade saves (which recover into a fresh writable workshop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// Embedded workshop catalog failed to load.
+    Catalog(String),
+    /// Persisted `"factory_state"` blob failed validation or decoding.
+    Persist(PersistError),
+}
+
+impl RestoreError {
+    /// Whether the existing stored `"factory_state"` blob should be preserved
+    /// untouched (`keep_unsaved = true`) rather than replaced by a fresh save.
+    pub fn should_preserve_existing_save(&self) -> bool {
+        match self {
+            Self::Catalog(_) => true,
+            Self::Persist(err) => err.should_preserve_existing_save(),
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Catalog(msg) => f.write_str(msg),
+            Self::Persist(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
+
 /// Shell-owned overlay wrapper driving [`FactorySim`] and painting onto the
 /// terminal buffer.
 #[derive(Debug)]
@@ -243,6 +276,7 @@ pub struct FactoryOverlay {
     last_step_ms: Option<u64>,
     last_save_ms: u64,
     dirty_for_save: bool,
+    force_save: bool,
     keep_unsaved: bool,
     last_remote_key: Option<RemoteSyncKey>,
     last_remote_apply_ms: u64,
@@ -279,6 +313,7 @@ impl FactoryOverlay {
             last_step_ms: None,
             last_save_ms: 0,
             dirty_for_save: false,
+            force_save: false,
             keep_unsaved: false,
             last_remote_key: None,
             last_remote_apply_ms: 0,
@@ -291,16 +326,17 @@ impl FactoryOverlay {
         })
     }
 
-    /// Restore a saved workshop from a base64-encoded postcard blob.
-    pub fn restore(encoded: &str) -> Result<Self, String> {
-        let catalog = Catalog::load_default().map_err(|e| e.to_string())?;
-        let sim = FactorySim::restore_base64(encoded, catalog).map_err(|e| e.to_string())?;
+    /// Restore a saved workshop from a base64-encoded save blob.
+    pub fn restore(encoded: &str) -> Result<Self, RestoreError> {
+        let catalog = Catalog::load_default().map_err(|e| RestoreError::Catalog(e.to_string()))?;
+        let sim = FactorySim::restore_base64(encoded, catalog).map_err(RestoreError::Persist)?;
         Ok(Self {
             sim,
             last_output: None,
             last_step_ms: None,
             last_save_ms: 0,
             dirty_for_save: false,
+            force_save: false,
             keep_unsaved: false,
             last_remote_key: None,
             last_remote_apply_ms: 0,
@@ -325,6 +361,7 @@ impl FactoryOverlay {
                 self.last_step_ms = None;
                 self.last_save_ms = 0;
                 self.dirty_for_save = false;
+                self.force_save = false;
                 self.keep_unsaved = false;
                 self.last_remote_key = None;
                 self.last_remote_apply_ms = 0;
@@ -356,10 +393,18 @@ impl FactoryOverlay {
             .saturating_add(monotonic_now_ms.saturating_sub(base))
     }
 
-    /// Mark this session read-only on disk (used when a stored save failed to
-    /// parse so we never overwrite a corrupt or newer save).
+    /// Mark this session read-only on disk (used when a stored save is from a
+    /// newer version or failed a SQLite read so we never clobber newer data).
     pub fn keep_unsaved(&mut self) {
         self.keep_unsaved = true;
+    }
+
+    /// Mark this workshop as needing an immediate save flush on the next UI
+    /// loop turn (e.g. after recovering from an obsolete pre-upgrade save so
+    /// the stale SQLite blob is replaced promptly instead of waiting 60s).
+    pub fn mark_needs_save(&mut self) {
+        self.dirty_for_save = true;
+        self.force_save = true;
     }
 
     /// Read-only access to the underlying headless simulation.
@@ -459,7 +504,11 @@ impl FactoryOverlay {
             .set_focus_punch(view.focus_punch.map(|r| (r.x, r.y, r.width, r.height)));
         let active = view.is_active();
         if !active {
-            self.last_step_ms = None;
+            if self.last_step_ms.take().is_some() && self.dirty_for_save {
+                // Playback paused/stopped while dirty: checkpoint promptly so
+                // short sessions never wait for the 60s timer.
+                self.force_save = true;
+            }
             let _ = self.sim.step(&SimInput {
                 viewport: (view.canvas.width, view.canvas.height),
                 now_ms: wall_ms,
@@ -597,18 +646,20 @@ impl FactoryOverlay {
         self.last_output = Some(out);
     }
 
-    /// Periodically yield a serialized save blob (every 60s while dirty).
+    /// Periodically yield a serialized save blob (every 60s while dirty, or
+    /// immediately when [`Self::mark_needs_save`] / pause checkpoint fired).
     pub fn state_to_save(&mut self, now: u64) -> Option<String> {
         if self.keep_unsaved || !self.dirty_for_save {
             return None;
         }
-        if now.saturating_sub(self.last_save_ms) < SAVE_INTERVAL_MS {
+        if !self.force_save && now.saturating_sub(self.last_save_ms) < SAVE_INTERVAL_MS {
             return None;
         }
         match self.sim.save_base64() {
             Ok(blob) => {
                 self.last_save_ms = now;
                 self.dirty_for_save = false;
+                self.force_save = false;
                 Some(blob)
             }
             Err(error) => {
@@ -616,6 +667,16 @@ impl FactoryOverlay {
                 None
             }
         }
+    }
+
+    /// Immediately flush any dirty workshop state (used when switching modes
+    /// away from Isako so pending progress isn't held until process exit).
+    pub fn flush_state_now(&mut self, now: u64) -> Option<String> {
+        if self.keep_unsaved || !self.dirty_for_save {
+            return None;
+        }
+        self.force_save = true;
+        self.state_to_save(now)
     }
 
     /// Final save flush on clean UI loop exit.
@@ -626,6 +687,7 @@ impl FactoryOverlay {
         match self.sim.save_base64() {
             Ok(blob) => {
                 self.dirty_for_save = false;
+                self.force_save = false;
                 Some(blob)
             }
             Err(error) => {

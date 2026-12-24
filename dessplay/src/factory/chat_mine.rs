@@ -33,6 +33,23 @@ pub struct ChatScanRow {
     pub cells: Vec<ChatScanCell>,
 }
 
+/// Serialize `u128` as a `(lo: u64, hi: u64)` pair so RON (without `integer128`)
+/// and postcard both round-trip `QuarryRow::depleted_cols` losslessly.
+mod serde_u128_pair {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &u128, s: S) -> Result<S::Ok, S::Error> {
+        let lo = *val as u64;
+        let hi = (*val >> 64) as u64;
+        (lo, hi).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let (lo, hi) = <(u64, u64)>::deserialize(d)?;
+        Ok(u128::from(lo) | (u128::from(hi) << 64))
+    }
+}
+
 /// Persisted depletion mask for one visual row in the quarry window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarryRow {
@@ -41,6 +58,7 @@ pub struct QuarryRow {
     /// Unique monotonic row identity (distinguishes duplicate `"lol"` lines).
     pub seq_id: u64,
     /// Bit `col` is `1` iff that column has already been depleted.
+    #[serde(with = "serde_u128_pair")]
     pub depleted_cols: u128,
     /// Privacy-safe FNV-1a hash of the first 8 non-space glyphs so width rewraps
     /// preserve existing depletion masks cleanly.

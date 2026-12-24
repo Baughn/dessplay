@@ -583,6 +583,16 @@ where
                         Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
                     }
                 }
+            } else if let Some(overlay) = factory.as_mut() {
+                // Honour pending workshop saves immediately when the user switches
+                // modes away from Isako (mirroring Classic Osaka above).
+                let now = now_millis();
+                if let Some(blob) = overlay.flush_state_now(now) {
+                    factory_unsent = Some(blob);
+                }
+                if let Some(manifest) = overlay.take_dirty_manifest(now, true) {
+                    manifest_unsent = Some(manifest);
+                }
             }
             if let Some(blob) = factory_unsent.take() {
                 match actions.try_send(UserAction::SaveFactory(blob)) {
@@ -923,10 +933,22 @@ fn ensure_factory_overlay<'a>(
         let overlay = match ui.factory_state.take() {
             Some(Ok(encoded)) => match super::factory_view::FactoryOverlay::restore(&encoded) {
                 Ok(restored) => Some(restored),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot restore houseguest v2; starting fresh unsaved");
+                Err(error) if error.should_preserve_existing_save() => {
+                    tracing::warn!(
+                        %error,
+                        "preserving newer/unreadable houseguest v2 save; starting fresh unsaved"
+                    );
                     let mut fresh = super::factory_view::FactoryOverlay::new(rand::random())?;
                     fresh.keep_unsaved();
+                    Some(fresh)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "replacing obsolete/incompatible houseguest v2 save with a fresh workshop"
+                    );
+                    let mut fresh = super::factory_view::FactoryOverlay::new(rand::random())?;
+                    fresh.mark_needs_save();
                     Some(fresh)
                 }
             },
@@ -1908,5 +1930,148 @@ mod exit_save_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_factory_save_recovers_writable_and_restores_on_next_launch() {
+        let settings = Settings {
+            username: Some("kim".into()),
+            password: Some("test".into()),
+            houseguest_mode: crate::config::HouseguestMode::FactoryAlways,
+            ..Settings::default()
+        };
+        let mut ui = Ui::with_setup(UserId::new("kim"), settings.clone(), vec![], false);
+        // Simulate a pre-DSF1 / obsolete version save sitting in SQLite.
+        ui.factory_state = Some(Ok("LEGACY_PRE_DSF1_OBSOLETE_BLOB".to_string()));
+        let (input_tx, input_rx) = super::super::delivery::channel();
+        let (action_tx, mut action_rx) = mpsc::channel(64);
+        input_tx.send(UiInput::Shutdown).unwrap();
+        let mut adapter = FlakyAdapter::new(usize::MAX);
+        let exit = run_ui_loop(ui, input_rx, action_tx, &mut adapter, JUNE_17);
+
+        // Must recover into a fresh WRITABLE workshop and persist a new DSF1 save
+        // (via periodic action or UiExit), breaking any Groundhog-Day lockout.
+        let mut saved_blob = exit.factory;
+        while let Ok(action) = action_rx.try_recv() {
+            if let UserAction::SaveFactory(blob) = action {
+                saved_blob = Some(blob);
+            }
+        }
+        let blob = saved_blob
+            .expect("obsolete legacy factory_state must recover writable and emit a fresh save");
+
+        // Second launch must restore that saved blob cleanly without error.
+        let restored = super::super::factory_view::FactoryOverlay::restore(&blob)
+            .expect("freshly saved workshop after legacy recovery must restore cleanly");
+        assert_eq!(restored.sim().world.machines.len(), 1);
+    }
+
+    #[test]
+    fn future_factory_save_version_stays_unsaved_to_protect_newer_clients() {
+        use base64::Engine as _;
+
+        let mut raw = Vec::with_capacity(16);
+        raw.extend_from_slice(b"DSF1");
+        raw.extend_from_slice(&(crate::factory::FACTORY_SAVE_VERSION + 1).to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        let future_blob = base64::engine::general_purpose::STANDARD.encode(raw);
+
+        let settings = Settings {
+            username: Some("kim".into()),
+            password: Some("test".into()),
+            houseguest_mode: crate::config::HouseguestMode::FactoryAlways,
+            ..Settings::default()
+        };
+        let mut ui = Ui::with_setup(UserId::new("kim"), settings, vec![], false);
+        ui.factory_state = Some(Ok(future_blob));
+        let (input_tx, input_rx) = super::super::delivery::channel();
+        let (action_tx, mut action_rx) = mpsc::channel(64);
+        input_tx.send(UiInput::Shutdown).unwrap();
+        let mut adapter = FlakyAdapter::new(usize::MAX);
+        let exit = run_ui_loop(ui, input_rx, action_tx, &mut adapter, JUNE_17);
+
+        assert!(
+            exit.factory.is_none(),
+            "newer-version factory_state must stay keep_unsaved at exit"
+        );
+        while let Ok(action) = action_rx.try_recv() {
+            assert!(
+                !matches!(action, UserAction::SaveFactory(_)),
+                "newer-version factory_state must never be overwritten mid-session"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_mode_away_from_factory_flushes_dirty_state_immediately() {
+        let settings = Settings {
+            username: Some("kim".into()),
+            password: Some("test".into()),
+            houseguest_mode: crate::config::HouseguestMode::FactoryAlways,
+            ..Settings::default()
+        };
+        let ui = Ui::with_setup(
+            UserId::new("kim"),
+            settings,
+            vec![std::path::PathBuf::from("/media")],
+            false,
+        );
+        let (input_tx, input_rx) = super::super::delivery::channel();
+        let (action_tx, mut action_rx) = mpsc::channel(64);
+        // Open Settings (F3), tab Left to Houseguest, cycle Mode (FactoryAlways -> Off),
+        // save Settings (S), then shut down.
+        input_tx
+            .send(UiInput::Event(Event::Keyboard(KeyEvent::new(
+                Key::Function(3),
+                KeyModifiers::NONE,
+            ))))
+            .unwrap();
+        input_tx
+            .send(UiInput::Event(Event::Keyboard(KeyEvent::new(
+                Key::Left,
+                KeyModifiers::NONE,
+            ))))
+            .unwrap();
+        input_tx
+            .send(UiInput::Event(Event::Keyboard(KeyEvent::new(
+                Key::Enter,
+                KeyModifiers::NONE,
+            ))))
+            .unwrap();
+        input_tx
+            .send(UiInput::Event(Event::Keyboard(KeyEvent::new(
+                Key::Char('S'),
+                KeyModifiers::SHIFT,
+            ))))
+            .unwrap();
+        // Drop input_tx (InputsClosed) instead of Shutdown so all queued key
+        // events drain in FIFO order before the loop exits.
+        drop(input_tx);
+        let mut adapter = FlakyAdapter::new(usize::MAX);
+        let _exit = run_ui_loop(ui, input_rx, action_tx, &mut adapter, JUNE_17);
+
+        let mut saw_save_settings_off = false;
+        let mut flushed_mid_session = false;
+        while let Ok(action) = action_rx.try_recv() {
+            match action {
+                UserAction::SaveSettings(saved, _)
+                    if saved.houseguest_mode == crate::config::HouseguestMode::Off =>
+                {
+                    saw_save_settings_off = true;
+                }
+                UserAction::SaveFactory(_) => {
+                    flushed_mid_session = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_save_settings_off,
+            "Settings save should have switched houseguest_mode to Off"
+        );
+        assert!(
+            flushed_mid_session,
+            "switching away from FactoryAlways to Off must flush dirty factory state immediately"
+        );
     }
 }
