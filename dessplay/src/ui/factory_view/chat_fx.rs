@@ -271,19 +271,19 @@ pub(crate) fn paint_chat_isako(
     let (hair_fg, visor_fg, body_fg, tool_fg) = if truecolor {
         (
             Color::Rgb(95, 86, 112),
-            Color::Rgb(255, 68, 85),
+            Color::Rgb(120, 225, 255),
             Color::Rgb(201, 209, 217),
             Color::Rgb(88, 166, 255),
         )
     } else {
-        (Color::White, Color::LightRed, Color::White, Color::Cyan)
+        (Color::White, Color::Cyan, Color::White, Color::Cyan)
     };
 
     let target_x = band.left().saturating_add(chat_pos.0);
     let target_y = band.top().saturating_add(chat_pos.1);
     let max_ix = band.right().saturating_sub(2);
-    // Stand immediately right of the struck letter facing LEFT (`═▜` / `<▐`),
-    // or left of it facing RIGHT (`▛═` / `▐>`) if against the right edge.
+    // Stand immediately right of the struck letter facing LEFT (`─▜` / `<▐`),
+    // or left of it facing RIGHT (`▛─` / `▐>`) if against the right edge.
     let (ix, facing_left) = if target_x.saturating_add(1) <= max_ix {
         (target_x.saturating_add(1), true)
     } else {
@@ -306,7 +306,7 @@ pub(crate) fn paint_chat_isako(
             '│'
         };
         [
-            (ix, iy, '═', Ink::new(visor_fg, Modifier::BOLD)),
+            (ix, iy, '─', Ink::new(visor_fg, Modifier::BOLD)),
             (
                 ix.saturating_add(1),
                 iy,
@@ -339,7 +339,7 @@ pub(crate) fn paint_chat_isako(
             (
                 ix.saturating_add(1),
                 iy,
-                '═',
+                '─',
                 Ink::new(visor_fg, Modifier::BOLD),
             ),
             (
@@ -368,25 +368,38 @@ pub(crate) fn paint_chat_isako(
         let _ = put(buf, i32::from(x), i32::from(y), ch, ink);
     }
 
+    // Place the carried item badge ABOVE Isako's head (or in front of her lower
+    // hand when against the top border) — never against her visor on row `iy`.
     if let Some((code, color)) = carried_code {
-        let cx = if facing_left {
-            ix.saturating_sub(1)
+        let carry_pos = if iy > band.top() {
+            let head_x = if facing_left {
+                ix.saturating_add(1)
+            } else {
+                ix
+            };
+            Some((head_x, iy.saturating_sub(1)))
         } else {
-            ix.saturating_add(2)
+            let foot_y = iy.saturating_add(1);
+            let hand_x = if facing_left {
+                ix.checked_sub(1)
+            } else {
+                Some(ix.saturating_add(2))
+            };
+            hand_x.map(|hx| (hx, foot_y))
         };
-        if cx >= band.left()
+        if let Some((cx, cy)) = carry_pos
+            && cx >= band.left()
             && cx < band.right()
-            && iy >= band.top()
-            && iy < band.bottom()
-            && (cx < ix || cx >= ix + 2)
+            && cy >= band.top()
+            && cy < band.bottom()
             && !skip_rects
                 .iter()
-                .any(|rect| rect.contains(Position::new(cx, iy)))
+                .any(|rect| rect.contains(Position::new(cx, cy)))
         {
             let _ = put(
                 buf,
                 i32::from(cx),
-                i32::from(iy),
+                i32::from(cy),
                 code,
                 Ink::new(color, Modifier::BOLD),
             );

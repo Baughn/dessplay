@@ -2959,3 +2959,263 @@ fn emergency_goal_label_never_sticks_after_evacuation_or_overstress_clears() -> 
     sim2.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn chat_mining_cannot_leak_through_interword_spaces_into_mid_sentence() -> Result<(), String> {
+    let cat = Catalog::load_default().map_err(|e| e.0)?;
+    let iron = cat.item_id("iron_ore").ok_or("missing iron_ore")?;
+    let coal = cat.item_id("coal").ok_or("missing coal")?;
+    let stone = cat.stone_item;
+    // Uneven multi-word chat lines mimicking real sessions (`sakuga.`, `check...`, `here.`).
+    let lines = [
+        "kim: AMAZING animation here.",
+        "quickshot: so nice sakuga.",
+        "baughn: WHAT?! that twist...",
+        "kim: 12:34 timestamp check...",
+        "nero: iron copper coal stone.",
+    ];
+    let rows = scan_lines(&lines);
+    let mut quarry = ChatQuarry::default();
+    quarry.sync_rows(&rows);
+
+    let targets = [Some(iron), Some(stone), Some(coal), None];
+    for strike in 0..45usize {
+        let want = targets[strike % targets.len()];
+        let _ = quarry.mine_strike(&cat, &rows, want, 1, 256);
+        let masks = quarry.depleted_masks();
+        for (r_idx, (row, &mask)) in rows.iter().zip(masks.iter()).enumerate() {
+            let max_unmined = row
+                .cells
+                .iter()
+                .filter(|c| c.col < 126 && (mask & (1u128 << c.col)) == 0)
+                .map(|c| c.col)
+                .max();
+            if let Some(rightmost_unmined) = max_unmined {
+                for cell in &row.cells {
+                    if cell.col < rightmost_unmined && (mask & (1u128 << cell.col)) != 0 {
+                        return Err(format!(
+                            "Swiss-cheese hole after strike {strike} on row {r_idx}: depleted col {} left of unmined col {rightmost_unmined}",
+                            cell.col
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -> Result<(), String>
+{
+    use crate::factory::brain::{DirectorMode, Task};
+    use crate::factory::world::GhostOp;
+
+    let mut sim = FactorySim::new(202, 72, 32).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+
+    // 1. Verify initial natural terrain was seeded: curved river `Water`, `Grass` banks, and `Rock`s.
+    let water_count = sim
+        .world
+        .cells
+        .iter()
+        .filter(|c| matches!(c.surface, SurfaceTile::Water))
+        .count();
+    let grass_count = sim
+        .world
+        .cells
+        .iter()
+        .filter(|c| matches!(c.surface, SurfaceTile::Grass))
+        .count();
+    let rock_count = sim
+        .world
+        .cells
+        .iter()
+        .filter(|c| matches!(c.surface, SurfaceTile::Rock { .. }))
+        .count();
+    assert!(
+        water_count >= 10,
+        "expected curved bottom-left river Water tiles, got {water_count}"
+    );
+    assert!(
+        grass_count >= 8,
+        "expected Grass river banks, got {grass_count}"
+    );
+    assert!(
+        rock_count >= 3,
+        "expected sparse natural Rock/Boulder tiles, got {rock_count}"
+    );
+
+    // 2. Verify Spacious grove spaces planted trees cleanly (`dx >= 3` or `dy >= 2`).
+    let mut planted = Vec::new();
+    for _ in 0..4 {
+        if let Some(p) = sim.world.find_grove_plant_pos() {
+            assert!(sim.world.plant_tree(p));
+            *sim.world
+                .ledger
+                .mined
+                .entry(sim.catalog.tree_seed_item)
+                .or_insert(0) += 1;
+            planted.push(p);
+        }
+    }
+    assert!(
+        planted.len() >= 3,
+        "expected room for >= 3 spaced Spacious trees, got {}",
+        planted.len()
+    );
+    for i in 0..planted.len() {
+        for j in (i + 1)..planted.len() {
+            let a = planted[i];
+            let b = planted[j];
+            assert!(
+                a.x.abs_diff(b.x) >= 3 || a.y.abs_diff(b.y) >= 2,
+                "Spacious trees {a:?} and {b:?} too close for 3×2 canopy!"
+            );
+        }
+    }
+
+    // 3. Verify unbridged river blocks crossing to the bottom-left grassy corner island,
+    //    and placing a 2-tile `wood_bridge` makes it walkable & 100% conserved!
+    let bottom = sim.world.height.saturating_sub(2);
+    let corner_island = Pos::new(1, bottom.saturating_sub(2));
+    assert!(
+        matches!(
+            sim.world.cell(corner_island).map(|c| c.surface),
+            Some(SurfaceTile::Grass)
+        ),
+        "expected grassy corner bank at {corner_island:?}"
+    );
+    let start_main = Pos::new(12, bottom.saturating_sub(4));
+    sim.brain.workers[0].pos = start_main;
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::MoveTo(corner_island));
+    for _ in 0..25 {
+        sim.step_one_tick(&chat);
+        assert!(
+            !matches!(
+                sim.world.cell(sim.brain.workers[0].pos).map(|c| c.surface),
+                Some(SurfaceTile::Water)
+            ),
+            "worker walked across unbridged Water!"
+        );
+    }
+    assert_ne!(
+        sim.brain.workers[0].pos, corner_island,
+        "worker must NOT cross unbridged river onto corner island!"
+    );
+
+    // Bridge the river using 1:1 conserved `wood_bridge` items!
+    let span = sim
+        .world
+        .find_river_bridge_span()
+        .ok_or("expected a 2-tile river bridge span")?;
+    let bridge_item = sim.catalog.bridge_item;
+    for &p in &span {
+        sim.world.ghosts.insert(
+            p,
+            GhostOp::BuildBridge {
+                backing_item: bridge_item,
+            },
+        );
+        sim.world.record_ghost_pos(p);
+    }
+    sim.brain.workers[0].add_item(bridge_item, span.len() as u32);
+    *sim.world.ledger.recipe_out.entry(bridge_item).or_insert(0) += span.len() as u64;
+    sim.brain.workers[0].pos = Pos::new(span[0].x.saturating_add(2), span[0].y);
+    sim.brain.workers[0].stack.clear();
+    for _ in 0..40 {
+        sim.step_one_tick(&chat);
+        if span.iter().all(|&p| {
+            matches!(
+                sim.world.cell(p).map(|c| c.surface),
+                Some(SurfaceTile::Bridge { .. })
+            )
+        }) {
+            break;
+        }
+    }
+    assert!(
+        span.iter().all(|&p| matches!(
+            sim.world.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Bridge { .. })
+        )),
+        "expected Isako to build 2-tile Wooden Bridge across river"
+    );
+
+    // Now walk across the wooden bridge onto the corner island cleanly!
+    sim.brain.workers[0].pos = start_main;
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::MoveTo(corner_island));
+    let mut crossed = false;
+    for _ in 0..40 {
+        sim.step_one_tick(&chat);
+        assert!(
+            !matches!(
+                sim.world.cell(sim.brain.workers[0].pos).map(|c| c.surface),
+                Some(SurfaceTile::Water)
+            ),
+            "worker stepped into Water instead of using Wooden Bridge!"
+        );
+        if sim.brain.workers[0].pos == corner_island {
+            crossed = true;
+            break;
+        }
+    }
+    assert!(
+        crossed,
+        "expected Isako to cross the Wooden Bridge onto the corner island!"
+    );
+
+    // 4. Clearing a rock/boulder yields conserved stone (+ iron for boulder).
+    let rock_pos = sim
+        .world
+        .find_nearest_rock(start_main)
+        .ok_or("expected a natural rock to harvest")?;
+    let stone_before = sim.brain.workers[0].count(sim.catalog.stone_item);
+    sim.brain.workers[0].pos = Pos::new(rock_pos.x.saturating_sub(1), rock_pos.y);
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::RemoveEntity {
+        pos: rock_pos,
+        ticks_left: 2,
+    });
+    for _ in 0..6 {
+        sim.step_one_tick(&chat);
+    }
+    assert!(
+        sim.brain.workers[0].count(sim.catalog.stone_item) >= stone_before + 3,
+        "expected clearing rock to yield >= 3 stone"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+
+    // 5. Leisure swimming sets `WorkerView::swimming == true` while resting in a Water tile!
+    let swim_tile = sim
+        .world
+        .find_swim_water_tile()
+        .ok_or("expected a reachable bank-adjacent swim Water tile")?;
+    sim.brain.mode = DirectorMode::LifeAndUpkeep;
+    sim.brain.workers[0].pos = Pos::new(swim_tile.x.saturating_add(1), swim_tile.y);
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::Rest {
+        pos: swim_tile,
+        bark: Some(crate::factory::catalog::BarkEvent::RiverSwim),
+        ticks_left: 8,
+    });
+    sim.brain.workers[0].stack.push(Task::MoveTo(swim_tile));
+    let mut saw_swimming = false;
+    for _ in 0..12 {
+        sim.step_one_tick(&chat);
+        let snap = sim.snapshot_view();
+        if snap.workers[0].swimming {
+            saw_swimming = true;
+            assert_eq!(snap.action_chain, "Swim in River");
+            break;
+        }
+    }
+    assert!(
+        saw_swimming,
+        "expected WorkerView::swimming == true during leisure river swim"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}

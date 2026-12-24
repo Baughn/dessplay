@@ -208,13 +208,16 @@ impl ChatQuarry {
         None
     }
 
-    /// Compute `(h, w, solid, reachable)` for the current upper-third chat quarry.
-    /// A cell is `reachable` iff it is empty/depleted and connected via 4-neighbors
-    /// to the open east border (`col = w - 1` or right of a row's letters).
+    /// Compute `(h, w, rightmost_end, reachable)` for the current upper-third chat quarry.
+    /// - `rightmost_end[r]`: exclusive end column of the rightmost remaining unmined glyph
+    ///   on row `r` (`0` if the entire row is depleted).
+    /// - `reachable`: open right-hand margin strictly to the right of every remaining glyph
+    ///   on each row (`c >= rightmost_end[r]`), making mid-sentence Swiss-cheese holes
+    ///   and cross-row vertical leaks structurally unrepresentable.
     fn compute_frontier_grid(
         &self,
         incoming: &[ChatScanRow],
-    ) -> (usize, usize, Vec<bool>, Vec<bool>) {
+    ) -> (usize, usize, Vec<usize>, Vec<bool>) {
         let h = incoming.len().min(self.rows.len());
         if h == 0 {
             return (0, 0, Vec::new(), Vec::new());
@@ -229,7 +232,8 @@ impl ChatQuarry {
         // Add 1 open margin column on the east edge so every row's rightmost letter
         // is reachable from the workshop seam.
         let w = (max_col + 1).clamp(2, 127);
-        let mut solid = vec![false; h * w];
+        let mut rightmost_end = vec![0usize; h];
+
         for (r_idx, row) in incoming.iter().take(h).enumerate() {
             let mask = self.rows[r_idx].depleted_cols;
             for &cell in &row.cells {
@@ -240,42 +244,18 @@ impl ChatQuarry {
                     continue;
                 }
                 let c = usize::from(cell.col);
-                if c < w {
-                    solid[r_idx * w + c] = true;
-                }
-                if cell.width == 2 && c + 1 < w {
-                    solid[r_idx * w + c + 1] = true;
-                }
+                let cw = usize::from(cell.width.max(1));
+                rightmost_end[r_idx] = rightmost_end[r_idx].max((c + cw).min(w.saturating_sub(1)));
             }
         }
+
         let mut reachable = vec![false; h * w];
-        let mut q = VecDeque::new();
-        for r in 0..h {
-            let idx = r * w + (w - 1);
-            if !solid[idx] {
-                reachable[idx] = true;
-                q.push_back((r, w - 1));
+        for (r_idx, &end_c) in rightmost_end.iter().enumerate() {
+            for c in end_c..w {
+                reachable[r_idx * w + c] = true;
             }
         }
-        while let Some((r, c)) = q.pop_front() {
-            let neighbors = [
-                (r.wrapping_sub(1), c, r > 0),
-                (r + 1, c, r + 1 < h),
-                (r, c.wrapping_sub(1), c > 0),
-                (r, c + 1, c + 1 < w),
-            ];
-            for (nr, nc, ok) in neighbors {
-                if !ok {
-                    continue;
-                }
-                let nidx = nr * w + nc;
-                if !solid[nidx] && !reachable[nidx] {
-                    reachable[nidx] = true;
-                    q.push_back((nr, nc));
-                }
-            }
-        }
-        (h, w, solid, reachable)
+        (h, w, rightmost_end, reachable)
     }
 
     /// True iff at least one unmined cell matching `ore` exists anywhere in `incoming`.
@@ -312,7 +292,7 @@ impl ChatQuarry {
         preferred_ore: Option<ItemId>,
         cur_chat_pos: Option<(u16, u16)>,
     ) -> Option<FrontierTarget> {
-        let (h, w, _solid, reachable) = self.compute_frontier_grid(incoming);
+        let (h, w, rightmost_end, _reachable) = self.compute_frontier_grid(incoming);
         if h == 0 || w == 0 {
             return None;
         }
@@ -321,6 +301,7 @@ impl ChatQuarry {
 
         for (r_idx, row) in incoming.iter().take(h).enumerate() {
             let mask = self.rows[r_idx].depleted_cols;
+            let row_end = rightmost_end[r_idx];
             for &cell in &row.cells {
                 if cell.col >= 126
                     || (mask & (1u128 << cell.col)) != 0
@@ -333,37 +314,15 @@ impl ChatQuarry {
                 };
                 let c = usize::from(cell.col);
                 let cw = usize::from(cell.width.max(1));
-                // Check 4-neighbors around the cell's occupied column(s), preferring east first.
-                let mut stand: Option<(usize, usize)> = None;
-                let east_c = c + cw;
-                if east_c < w && reachable[r_idx * w + east_c] {
-                    stand = Some((east_c, r_idx));
-                } else {
-                    'probe: for dc in 0..cw {
-                        let cc = c + dc;
-                        if cc >= w {
-                            continue;
-                        }
-                        let cands = [
-                            (r_idx.wrapping_sub(1), cc, r_idx > 0),
-                            (r_idx + 1, cc, r_idx + 1 < h),
-                            (r_idx, cc.wrapping_sub(1), cc > 0),
-                            (r_idx, cc + 1, cc + 1 < w),
-                        ];
-                        for (nr, nc, ok) in cands {
-                            if ok && reachable[nr * w + nc] {
-                                stand = Some((nc, nr));
-                                break 'probe;
-                            }
-                        }
-                    }
-                }
-                if let Some((sc, sr)) = stand {
+                // Structurally expose ONLY the rightmost remaining unmined glyph on each row
+                // (standing in the open right margin at `row_end`), making mid-sentence
+                // Swiss-cheese holes and floating right-hand text unrepresentable!
+                if (c + cw).min(w.saturating_sub(1)) == row_end && row_end > 0 {
                     exposed.push(FrontierTarget {
                         cell_row: r_idx as u8,
                         cell_col: cell.col,
-                        stand_col: sc.min(126) as u8,
-                        stand_row: sr as u8,
+                        stand_col: row_end.min(126) as u8,
+                        stand_row: r_idx as u8,
                         chat_width: w as u16,
                         ore,
                     });
@@ -426,7 +385,7 @@ impl ChatQuarry {
         if from == goal || max_steps == 0 {
             return from;
         }
-        let (h, w, solid, _) = self.compute_frontier_grid(incoming);
+        let (h, w, _rightmost_end, reachable) = self.compute_frontier_grid(incoming);
         if h > 0 && w > 0 {
             let sr = usize::from(from.1).min(h - 1);
             let sc = usize::from(from.0).min(w - 1);
@@ -453,7 +412,7 @@ impl ChatQuarry {
                         continue;
                     }
                     let nidx = nr * w + nc;
-                    if (!solid[nidx] || (nr == sr && nc == sc)) && dist[nidx] == u16::MAX {
+                    if (reachable[nidx] || (nr == sr && nc == sc)) && dist[nidx] == u16::MAX {
                         dist[nidx] = d;
                         q.push_back((nr, nc));
                     }

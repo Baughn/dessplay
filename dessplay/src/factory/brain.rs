@@ -1223,6 +1223,28 @@ impl Brain {
             }
         }
 
+        // 1a. Wooden Bridge over the bottom-left curved river: once Press is up and we
+        //     have spare planks (or bridges), span the river so the corner bank is walkable!
+        if has_press
+            && !has_urgent_ghost
+            && !has_blocked_machine
+            && !world.has_bridge_or_ghost()
+            && (self.workers[0].count(catalog.bridge_item) >= 2
+                || total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item)
+                    >= 8)
+            && let Some(span) = world.find_river_bridge_span()
+        {
+            for p in span {
+                world.ghosts.insert(
+                    p,
+                    GhostOp::BuildBridge {
+                        backing_item: catalog.bridge_item,
+                    },
+                );
+                world.record_ghost_pos(p);
+            }
+        }
+
         // 1b. Stash excess raw ore (> 24 units; keeps >= 12 in pocket so active crafts
         //     never starve!) into a StorageCrate if one has room, or onto an open
         //     FloorPile with a grumble when no crates exist yet!
@@ -1373,6 +1395,24 @@ impl Brain {
                 as_fuel: false,
             });
             w.stack.push(Task::MoveTo(pile_pos));
+            return;
+        }
+
+        // Leisure swimming: when factory is humming smoothly in LifeAndUpkeep and a river
+        // water tile is reachable from a bank/bridge, ~30% chance to take a swim break!
+        if self.mode == DirectorMode::LifeAndUpkeep
+            && !has_urgent_ghost
+            && (world.tick / 12) % 10 < 3
+            && let Some(water_pos) = world.find_swim_water_tile()
+        {
+            self.workers[0].stack.push(Task::Rest {
+                pos: water_pos,
+                bark: Some(BarkEvent::RiverSwim),
+                ticks_left: 16,
+            });
+            if self.workers[0].pos != water_pos {
+                self.workers[0].stack.push(Task::MoveTo(water_pos));
+            }
             return;
         }
 
@@ -1662,8 +1702,24 @@ impl Brain {
             return true;
         }
 
-        // E. Raw chat ore -> mine upper-third chat / west seam!
+        // E. Raw chat ore -> mine floor rock outcrop for quick stone once the initial
+        //    Smelter is up (so Day-1 visibly mines chat letters first!), else upper-third chat!
         if is_raw_ore {
+            let has_smelter = catalog
+                .machine_id("burner_smelter")
+                .is_some_and(|s| world.machine_count(s) > 0);
+            if item == catalog.stone_item
+                && has_smelter
+                && let Some(rock_pos) = world.find_nearest_rock(self.workers[0].pos)
+            {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::RemoveEntity {
+                    pos: rock_pos,
+                    ticks_left: 4,
+                });
+                w.stack.push(Task::MoveTo(rock_pos));
+                return true;
+            }
             let mine_pos = Pos::new(
                 1.min(world.width.saturating_sub(1)),
                 (world.height / 6).max(1),
@@ -2157,9 +2213,7 @@ impl Brain {
                     }
                 }
                 let cur = self.workers[wid].pos;
-                let max_x = world.width.saturating_sub(1);
-                let max_y = world.height.saturating_sub(1);
-                match step_avoiding_rect(cur, target, world.zones.build_log, max_x, max_y) {
+                match step_avoiding_obstacles(cur, target, world) {
                     Some(next) => {
                         self.workers[wid].pos = next;
                     }
@@ -2286,7 +2340,8 @@ impl Brain {
                             2,
                         );
                         if wid == 0 && self.bark_cooldown == 0 {
-                            let wrong_ore = target_ore.is_some_and(|want| want != hit.item);
+                            let wrong_ore =
+                                !chat_has_target && target_ore.is_some_and(|want| want != hit.item);
                             let ev = if wrong_ore {
                                 BarkEvent::MissingOre
                             } else {
@@ -2479,7 +2534,7 @@ impl Brain {
                         backing_item,
                     } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty)
+                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
                         {
                             c.surface = SurfaceTile::Belt {
                                 dir,
@@ -2517,7 +2572,7 @@ impl Brain {
                     }
                     GhostOp::BuildTunnel { dir, role, span } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty)
+                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
                         {
                             c.surface = SurfaceTile::Tunnel {
                                 dir,
@@ -2533,7 +2588,7 @@ impl Brain {
                     }
                     GhostOp::BuildSplitter { dir, filter } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty)
+                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
                         {
                             c.surface = SurfaceTile::Splitter {
                                 dir,
@@ -2542,6 +2597,16 @@ impl Brain {
                                 backing_item: catalog.splitter_item,
                                 item: None,
                             };
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    GhostOp::BuildBridge { backing_item } => {
+                        if let Some(c) = world.cell_mut(gpos)
+                            && matches!(c.surface, SurfaceTile::Water)
+                        {
+                            c.surface = SurfaceTile::Bridge { backing_item };
                             true
                         } else {
                             false
@@ -2597,6 +2662,7 @@ impl Brain {
                         }
                         GhostOp::BuildTunnel { .. } => world.record_build("Tunnel", true),
                         GhostOp::BuildSplitter { .. } => world.record_build("Splitter", true),
+                        GhostOp::BuildBridge { .. } => world.record_build("Wooden Bridge", true),
                         GhostOp::DeconstructSurface => {}
                     }
                     if !self.celebrated_first_belt
@@ -2611,9 +2677,14 @@ impl Brain {
             }
 
             Task::RemoveEntity { pos, ticks_left } => {
-                // Guard: if a resize/evacuation already removed this DeconstructSurface ghost,
-                // pop cleanly instead of freezing or walking to an empty tile!
-                if !matches!(world.ghosts.get(&pos), Some(GhostOp::DeconstructSurface)) {
+                // Guard: valid iff a `DeconstructSurface` ghost OR a harvestable natural `Rock` exists here.
+                let is_deconstruct =
+                    matches!(world.ghosts.get(&pos), Some(GhostOp::DeconstructSurface));
+                let is_rock = matches!(
+                    world.cell(pos).map(|c| c.surface),
+                    Some(SurfaceTile::Rock { .. })
+                );
+                if !is_deconstruct && !is_rock {
                     world.reserved.remove(&pos);
                     self.workers[wid].stack.pop();
                     return;
@@ -3080,17 +3151,22 @@ impl Brain {
             parts.push(trimmed.to_string());
         };
 
-        // 1. Dependency breadcrumbs captured while backward-chaining BOM needs.
-        for &dep_item in &self.active_dep_chain {
-            push_dedup(&mut parts, catalog.item(dep_item).name.clone());
-        }
-
         // 2. Concrete non-MoveTo tasks on Isako's LIFO stack (bottom -> top = outer -> leaf).
         let stack_tasks: Vec<&Task> = isako
             .stack
             .iter()
             .filter(|t| !matches!(t, Task::MoveTo(_)))
             .collect();
+
+        // Leisure rest/swim breaks never inherit stale crafting dependency breadcrumbs.
+        if stack_tasks.len() == 1 && matches!(stack_tasks[0], Task::Rest { .. }) {
+            return describe_task(stack_tasks[0], catalog, world);
+        }
+
+        // 1. Dependency breadcrumbs captured while backward-chaining BOM needs.
+        for &dep_item in &self.active_dep_chain {
+            push_dedup(&mut parts, catalog.item(dep_item).name.clone());
+        }
 
         if stack_tasks.is_empty() {
             if matches!(isako.stack.last(), Some(Task::MoveTo(target)) if world.zones.living.contains(*target))
@@ -3339,6 +3415,7 @@ const fn ghost_build_ticks(ghost: &GhostOp) -> u8 {
         | GhostOp::BuildShaft { .. }
         | GhostOp::BuildTunnel { .. }
         | GhostOp::BuildSplitter { .. }
+        | GhostOp::BuildBridge { .. }
         | GhostOp::DeconstructSurface => 3,
     }
 }
@@ -3631,6 +3708,13 @@ fn derive_active_ghost_label(catalog: &Catalog, world: &World) -> String {
     if world.ghosts.is_empty() && !world.kinetic_ghosts.is_empty() {
         return "Reconnect Kinetic Shafts".to_string();
     }
+    if world
+        .ghosts
+        .values()
+        .any(|g| matches!(g, GhostOp::BuildBridge { .. }))
+    {
+        return "Build Wooden Bridge".to_string();
+    }
     if world.ghosts.values().any(|g| {
         matches!(
             g,
@@ -3687,10 +3771,25 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
                 }
                 Some(GhostOp::BuildTunnel { .. }) => "Build Tunnel".to_string(),
                 Some(GhostOp::BuildSplitter { .. }) => "Build Splitter".to_string(),
+                Some(GhostOp::BuildBridge { .. }) => "Build Wooden Bridge".to_string(),
                 _ => "Build".to_string(),
             }
         }
-        Task::RemoveEntity { .. } => "Dismantle".to_string(),
+        Task::RemoveEntity { pos, .. } => {
+            if matches!(
+                world.cell(*pos).map(|c| c.surface),
+                Some(SurfaceTile::Rock { boulder: true })
+            ) {
+                "Mine Boulder".to_string()
+            } else if matches!(
+                world.cell(*pos).map(|c| c.surface),
+                Some(SurfaceTile::Rock { boulder: false })
+            ) {
+                "Mine Rock".to_string()
+            } else {
+                "Dismantle".to_string()
+            }
+        }
         Task::Transfer {
             machine_uid,
             item,
@@ -3745,7 +3844,12 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
             "Trade".to_string()
         }
         Task::Rest { pos, .. } => {
-            if world.zones.living.contains(*pos) {
+            if matches!(
+                world.cell(*pos).map(|c| c.surface),
+                Some(SurfaceTile::Water)
+            ) {
+                "Swim in River".to_string()
+            } else if world.zones.living.contains(*pos) {
                 "Rest in Alcove".to_string()
             } else {
                 "Wait".to_string()
@@ -3754,9 +3858,154 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
     }
 }
 
+/// Advance one tile from `cur` toward `target`, avoiding both `zones.build_log`
+/// AND unbridged `SurfaceTile::Water` (allowing stepping onto `target` itself ONLY
+/// when `target` is a `Water` tile for leisure swimming, or walking directly across
+/// `SurfaceTile::Bridge`). Uses O(1) direct step when clear and a bounded BFS when
+/// routing around the curved river or `Recent` box.
+fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> {
+    let max_x = world.width.saturating_sub(1);
+    let max_y = world.height.saturating_sub(1);
+    let clamped = Pos::new(target.x.min(max_x), target.y.min(max_y));
+    let bl = world.zones.build_log;
+    let goal = match bl {
+        Some(r) if r.contains(clamped) => project_outside_rect(clamped, r, max_x, max_y),
+        _ => clamped,
+    };
+    if cur == goal {
+        return None;
+    }
+
+    let is_water = |p: Pos| matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water));
+    let can_stand = |p: Pos| bl.is_none_or(|r| !r.contains(p)) && (!is_water(p) || p == goal);
+
+    // Fast path 1: O(1) direct greedy step if clear of `build_log` and `Water`.
+    if bl.is_none_or(|r| !r.contains(cur)) {
+        let direct = step_toward(cur, goal, max_x, max_y);
+        if can_stand(direct) {
+            let diag = direct.x != cur.x && direct.y != cur.y;
+            let corner_water =
+                diag && is_water(Pos::new(direct.x, cur.y)) && is_water(Pos::new(cur.x, direct.y));
+            if !corner_water {
+                return Some(direct);
+            }
+        }
+        // Fast path 2: O(1) corner detour around `build_log` when not blocked by `Water`!
+        if let Some(next) = step_avoiding_rect(cur, goal, bl, max_x, max_y)
+            && can_stand(next)
+        {
+            let diag = next.x != cur.x && next.y != cur.y;
+            let corner_water =
+                diag && is_water(Pos::new(next.x, cur.y)) && is_water(Pos::new(cur.x, next.y));
+            if !corner_water {
+                return Some(next);
+            }
+        }
+    }
+
+    // Escape `bl` immediately if a viewport resize landed on top of the worker.
+    if let Some(r) = bl
+        && r.contains(cur)
+    {
+        let exit = project_outside_rect(cur, r, max_x, max_y);
+        if cur == exit {
+            return None;
+        }
+        return Some(step_toward(cur, exit, max_x, max_y));
+    }
+
+    // Exact full-grid BFS from `goal` backwards to `cur` around `build_log` & unbridged `Water`
+    // (only reached when walking directly against the curved river; never cuts off prematurely!).
+    let w = usize::from(world.width);
+    let h = usize::from(world.height);
+    let mut dist = vec![u16::MAX; w * h];
+    let mut q = std::collections::VecDeque::new();
+    let idx_of = |p: Pos| usize::from(p.y) * w + usize::from(p.x);
+    dist[idx_of(goal)] = 0;
+    q.push_back(goal);
+
+    while let Some(p) = q.pop_front() {
+        if p == cur {
+            break;
+        }
+        let next_d = dist[idx_of(p)].saturating_add(1);
+        for (dx, dy) in [
+            (-1i32, 0i32),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ] {
+            let nx = i32::from(p.x) + dx;
+            let ny = i32::from(p.y) + dy;
+            if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
+                continue;
+            }
+            let np = Pos::new(nx as u16, ny as u16);
+            if np != cur && !can_stand(np) {
+                continue;
+            }
+            // Don't squeeze diagonally between two water tiles.
+            if dx != 0 && dy != 0 && is_water(Pos::new(np.x, p.y)) && is_water(Pos::new(p.x, np.y))
+            {
+                continue;
+            }
+            let nidx = idx_of(np);
+            if dist[nidx] == u16::MAX {
+                dist[nidx] = next_d;
+                q.push_back(np);
+            }
+        }
+    }
+
+    let cur_d = dist[idx_of(cur)];
+    if cur_d == u16::MAX {
+        // Target is unreachable across unbridged water (e.g. corner island before bridge)
+        // -> pop `MoveTo` cleanly without walking on water or freezing!
+        return None;
+    }
+    let mut best: Option<(u16, u16, Pos)> = None;
+    for (dx, dy) in [
+        (-1i32, 0i32),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ] {
+        let nx = i32::from(cur.x) + dx;
+        let ny = i32::from(cur.y) + dy;
+        if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
+            continue;
+        }
+        let np = Pos::new(nx as u16, ny as u16);
+        if !can_stand(np) {
+            continue;
+        }
+        if dx != 0 && dy != 0 && is_water(Pos::new(np.x, cur.y)) && is_water(Pos::new(cur.x, np.y))
+        {
+            continue;
+        }
+        let d = dist[idx_of(np)];
+        if d < cur_d {
+            let key = (d, np.manhattan(goal), np);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
 /// Advance one Chebyshev tile from `cur` toward `target` while routing cleanly
 /// around the reserved `avoid` rectangle (`zones.build_log`) with zero oscillation.
 /// Returns `None` once arrived at the clamped/projected goal.
+#[allow(dead_code)]
 pub(crate) fn step_avoiding_rect(
     cur: Pos,
     target: Pos,

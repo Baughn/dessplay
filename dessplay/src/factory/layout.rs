@@ -228,6 +228,17 @@ pub fn plan_blueprint(
     if let Some(bl) = world.zones.build_log {
         mark_rect(&mut blocked, w, h, bl);
     }
+    // Natural unbuildable surface obstacles (river water, rocks, bridges) block surface belts.
+    for y in 0..h {
+        for x in 0..w {
+            if matches!(
+                world.cell(Pos::new(x, y)).map(|c| c.surface),
+                Some(SurfaceTile::Water | SurfaceTile::Rock { .. } | SurfaceTile::Bridge { .. })
+            ) {
+                blocked[usize::from(y) * usize::from(w) + usize::from(x)] = true;
+            }
+        }
+    }
     for m in world.machines.values() {
         let sz = catalog.machine(m.kind).effective_size(world.scale);
         mark_rect(
@@ -353,7 +364,10 @@ pub fn plan_blueprint(
             )
         );
         if !already_belt
-            && matches!(world.cell(pos).map(|c| c.surface), Some(SurfaceTile::Empty))
+            && matches!(
+                world.cell(pos).map(|c| c.surface),
+                Some(SurfaceTile::Empty | SurfaceTile::Grass)
+            )
             && !world.ghosts.contains_key(&pos)
         {
             world.ghosts.insert(pos, ghost);
@@ -578,7 +592,9 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                     pcell
                         .step(p.dir, world.width, world.height)
                         .and_then(|ext| world.cell(ext))
-                        .is_some_and(|c| !matches!(c.surface, SurfaceTile::Empty))
+                        .is_some_and(|c| {
+                            !matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
+                        })
                 });
                 if port_hits_belt {
                     continue;
@@ -1051,6 +1067,7 @@ fn shaft_cell_forbidden(world: &World, p: Pos) -> bool {
         || p.y >= eff_h
         || world.zones.living.contains(p)
         || world.zones.build_log.is_some_and(|bl| bl.contains(p))
+        || matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
 }
 
 fn machine_footprint_hits_ghosts_or_zones(

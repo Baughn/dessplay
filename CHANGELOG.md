@@ -24,6 +24,16 @@ Add new days at the top. Add new entries at the bottom of existing days.
 - Added: Settings → Houseguest now includes a confirmed "Reset Isako's
   workshop" action to wipe local and synced workshop progress and watch Isako
   start fresh from Day 1 without restarting.
+- Added: Isako's Workshop now features natural terrain—clearable rocks and
+  boulders, grassy banks, a curved bottom-left river she can bridge with wood
+  planks or take a quick swim in during quiet breaks, lush multi-tile trees on
+  wide terminals, and a dim-grey current-action dependency readout beneath her
+  bottom status line.
+- Fixed: Isako now mines chat strictly from line ends and carved tunnels
+  instead of jumping across spaces mid-sentence, faces the direction she walks
+  inside her Living Space, wears a sleek cyan visor with carried items held
+  above her head, avoids walking or building under the Recent box, and handles
+  narrow terminal resizes without bouncing her Alcove or freezing.
 
 ## 2026-12-23
 

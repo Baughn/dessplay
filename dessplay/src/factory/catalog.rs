@@ -113,6 +113,8 @@ pub enum PlaceableKind {
     TunnelEnd,
     /// Places a surface splitter tile.
     Splitter,
+    /// Places a walkable wooden bridge plank over a `SurfaceTile::Water` tile.
+    Bridge,
     /// Places a living-space prop in its designated slot.
     LivingProp(PropId),
 }
@@ -259,6 +261,8 @@ pub enum BarkEvent {
     TradeMarket,
     /// Planting or harvesting trees in the workshop Timber Grove.
     TreeFarm,
+    /// Isako taking a refreshing swim break in the workshop river.
+    RiverSwim,
 }
 
 /// What completing a multi-night `ProjectEscrow` milestone unlocks.
@@ -605,6 +609,8 @@ pub struct Catalog {
     pub tunnel_item: ItemId,
     /// Interned `"splitter_unit"` item ID.
     pub splitter_item: ItemId,
+    /// Interned `"wood_bridge"` item ID.
+    pub bridge_item: ItemId,
     /// Ore rules in priority order.
     pub ores: Vec<OreRule>,
     /// All interned items indexed by `ItemId::0`.
@@ -766,6 +772,7 @@ impl Catalog {
                 Some(RawPlaceableKind::Shaft) => Some(PlaceableKind::Shaft),
                 Some(RawPlaceableKind::TunnelEnd) => Some(PlaceableKind::TunnelEnd),
                 Some(RawPlaceableKind::Splitter) => Some(PlaceableKind::Splitter),
+                Some(RawPlaceableKind::Bridge) => Some(PlaceableKind::Bridge),
                 Some(RawPlaceableKind::LivingProp(s)) => {
                     Some(PlaceableKind::LivingProp(lookup_prop(&s)?))
                 }
@@ -1084,6 +1091,7 @@ impl Catalog {
             shaft_item: lookup_item("shaft_segment")?,
             tunnel_item: lookup_item("tunnel_hood")?,
             splitter_item: lookup_item("splitter_unit")?,
+            bridge_item: lookup_item("wood_bridge")?,
             ores,
             items,
             machines,
@@ -1565,6 +1573,7 @@ enum RawPlaceableKind {
     Shaft,
     TunnelEnd,
     Splitter,
+    Bridge,
     LivingProp(String),
 }
 

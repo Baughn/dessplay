@@ -6,7 +6,7 @@ use tuirealm::ratatui::layout::{Position, Rect};
 use tuirealm::ratatui::style::{Color, Modifier};
 
 use crate::factory::brain::WorkerKind;
-use crate::factory::catalog::{Dir, LivingSlot, MachineBehavior};
+use crate::factory::catalog::{Dir, GridScale, LivingSlot, MachineBehavior};
 use crate::factory::depot::CommsEntry;
 use crate::factory::world::{FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole};
 use crate::factory::{FactorySim, SimOutput};
@@ -31,6 +31,13 @@ struct Palette {
     tree_sprout: Color,
     tree_sapling: Color,
     tree_mature: Color,
+    tree_trunk: Color,
+    rock_fg: Color,
+    boulder_fg: Color,
+    water_fg: Color,
+    water_bg: Color,
+    grass_fg: Color,
+    bridge_fg: Color,
     chalk: Color,
     compile_flash: Color,
     hair: Color,
@@ -62,10 +69,17 @@ impl Palette {
                 tree_sprout: Color::Rgb(86, 140, 86),
                 tree_sapling: Color::Rgb(63, 185, 80),
                 tree_mature: Color::Rgb(126, 231, 135),
+                tree_trunk: Color::Rgb(166, 124, 82),
+                rock_fg: Color::Rgb(139, 148, 158),
+                boulder_fg: Color::Rgb(177, 186, 196),
+                water_fg: Color::Rgb(56, 139, 253),
+                water_bg: Color::Rgb(15, 32, 54),
+                grass_fg: Color::Rgb(63, 140, 78),
+                bridge_fg: Color::Rgb(198, 144, 38),
                 chalk: Color::Rgb(88, 166, 255),
                 compile_flash: Color::Rgb(121, 192, 255),
                 hair: Color::Rgb(95, 86, 112),
-                visor: Color::Rgb(255, 68, 85),
+                visor: Color::Rgb(120, 225, 255),
                 mojo: Color::Rgb(163, 190, 140),
                 fault: Color::Rgb(248, 81, 73),
                 text: Color::Rgb(201, 209, 217),
@@ -90,10 +104,17 @@ impl Palette {
                 tree_sprout: Color::Green,
                 tree_sapling: Color::Green,
                 tree_mature: Color::LightGreen,
+                tree_trunk: Color::Yellow,
+                rock_fg: Color::Gray,
+                boulder_fg: Color::White,
+                water_fg: Color::Cyan,
+                water_bg: Color::Reset,
+                grass_fg: Color::Green,
+                bridge_fg: Color::Yellow,
                 chalk: Color::Cyan,
                 compile_flash: Color::LightCyan,
                 hair: Color::White,
-                visor: Color::LightRed,
+                visor: Color::Cyan,
                 mojo: Color::LightGreen,
                 fault: Color::LightRed,
                 text: Color::White,
@@ -734,22 +755,207 @@ fn paint_logistics(
                     );
                 }
                 SurfaceTile::Tree { stage, .. } => {
-                    let (ch, fg, mods) = match stage {
-                        0 => (',', pal.tree_sprout, Modifier::empty()),
-                        1 => ('╽', pal.tree_sapling, Modifier::BOLD),
-                        _ => ('▓', pal.tree_mature, Modifier::BOLD),
+                    let bg = if grove.contains(Pos::new(x, y)) {
+                        pal.grove_bg
+                    } else {
+                        pal.floor_bg
+                    };
+                    if sim.grid_scale() == GridScale::Spacious {
+                        match stage {
+                            0 => {
+                                paint_cell(
+                                    buf,
+                                    sx,
+                                    sy,
+                                    ',',
+                                    pal.tree_sprout,
+                                    bg,
+                                    Modifier::empty(),
+                                    focus_punch,
+                                );
+                            }
+                            1 => {
+                                // 1×2 sapling: trunk at anchor `(x, y)` + canopy `▓` above.
+                                paint_cell(
+                                    buf,
+                                    sx,
+                                    sy,
+                                    '│',
+                                    pal.tree_trunk,
+                                    bg,
+                                    Modifier::empty(),
+                                    focus_punch,
+                                );
+                                if let Some(cy) = y.checked_sub(1)
+                                    && can_paint_tree_canopy(sim, x, cy, canvas)
+                                {
+                                    let cbg = if grove.contains(Pos::new(x, cy)) {
+                                        pal.grove_bg
+                                    } else {
+                                        pal.floor_bg
+                                    };
+                                    paint_cell(
+                                        buf,
+                                        sx,
+                                        canvas.top().saturating_add(cy),
+                                        '▓',
+                                        pal.tree_sapling,
+                                        cbg,
+                                        Modifier::BOLD,
+                                        focus_punch,
+                                    );
+                                }
+                            }
+                            _ => {
+                                // 3×2 mature tree: `╭▓╮` canopy above centered `│` trunk.
+                                paint_cell(
+                                    buf,
+                                    sx,
+                                    sy,
+                                    '│',
+                                    pal.tree_trunk,
+                                    bg,
+                                    Modifier::BOLD,
+                                    focus_punch,
+                                );
+                                if let Some(cy) = y.checked_sub(1) {
+                                    let canopy = [
+                                        (
+                                            x.checked_sub(1),
+                                            '╭',
+                                            pal.tree_sapling,
+                                            Modifier::empty(),
+                                        ),
+                                        (Some(x), '▓', pal.tree_mature, Modifier::BOLD),
+                                        (
+                                            x.checked_add(1),
+                                            '╮',
+                                            pal.tree_sapling,
+                                            Modifier::empty(),
+                                        ),
+                                    ];
+                                    for (ox, ch, fg, mods) in canopy {
+                                        if let Some(cx) = ox
+                                            && can_paint_tree_canopy(sim, cx, cy, canvas)
+                                        {
+                                            let cbg = if grove.contains(Pos::new(cx, cy)) {
+                                                pal.grove_bg
+                                            } else {
+                                                pal.floor_bg
+                                            };
+                                            paint_cell(
+                                                buf,
+                                                canvas.left().saturating_add(cx),
+                                                canvas.top().saturating_add(cy),
+                                                ch,
+                                                fg,
+                                                cbg,
+                                                mods,
+                                                focus_punch,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let (ch, fg, mods) = match stage {
+                            0 => (',', pal.tree_sprout, Modifier::empty()),
+                            1 => ('╽', pal.tree_sapling, Modifier::BOLD),
+                            _ => ('▓', pal.tree_mature, Modifier::BOLD),
+                        };
+                        paint_cell(buf, sx, sy, ch, fg, bg, mods, focus_punch);
+                    }
+                }
+                SurfaceTile::Rock { boulder } => {
+                    let (ch, fg, mods) = if boulder {
+                        ('▓', pal.boulder_fg, Modifier::BOLD)
+                    } else {
+                        ('▲', pal.rock_fg, Modifier::empty())
+                    };
+                    paint_cell(buf, sx, sy, ch, fg, pal.floor_bg, mods, focus_punch);
+                }
+                SurfaceTile::Water => {
+                    let wave = if ((sim.world.tick / 4) + u64::from(x) + u64::from(y)) & 1 == 0 {
+                        '~'
+                    } else {
+                        '≈'
+                    };
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        wave,
+                        pal.water_fg,
+                        pal.water_bg,
+                        Modifier::empty(),
+                        focus_punch,
+                    );
+                }
+                SurfaceTile::Grass => {
+                    let ch = match (x.wrapping_mul(3) ^ y.wrapping_mul(5)) % 4 {
+                        0 => ',',
+                        1 => '\'',
+                        2 => '"',
+                        _ => ',',
                     };
                     let bg = if grove.contains(Pos::new(x, y)) {
                         pal.grove_bg
                     } else {
                         pal.floor_bg
                     };
-                    paint_cell(buf, sx, sy, ch, fg, bg, mods, focus_punch);
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        ch,
+                        pal.grass_fg,
+                        bg,
+                        Modifier::empty(),
+                        focus_punch,
+                    );
+                }
+                SurfaceTile::Bridge { .. } => {
+                    let ch = if (x.wrapping_add(y)) & 1 == 0 {
+                        '═'
+                    } else {
+                        '≡'
+                    };
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        ch,
+                        pal.bridge_fg,
+                        pal.water_bg,
+                        Modifier::BOLD,
+                        focus_punch,
+                    );
                 }
                 SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
             }
         }
     }
+}
+
+/// True iff `(x, y)` is a safe empty/grass floor cell where an overhanging
+/// `Spacious` tree canopy can render without clipping headers, Living Space,
+/// the `Recent` HUD, machines, belts, or terrain obstacles.
+fn can_paint_tree_canopy(sim: &FactorySim, x: u16, y: u16, canvas: Rect) -> bool {
+    if y == 0 || y >= canvas.height || x >= canvas.width {
+        return false;
+    }
+    let pos = Pos::new(x, y);
+    if sim.world.zones.living.contains(pos) {
+        return false;
+    }
+    if sim.world.zones.build_log.is_some_and(|bl| bl.contains(pos)) {
+        return false;
+    }
+    matches!(
+        sim.world.cell(pos).map(|c| c.surface),
+        Some(SurfaceTile::Empty | SurfaceTile::Grass)
+    )
 }
 
 fn belt_glyph(sim: &FactorySim, pos: Pos, dir: Dir, tier: u8, tick_phase: bool) -> char {
@@ -879,6 +1085,18 @@ fn paint_ghosts(
                         );
                     }
                 }
+            }
+            GhostOp::BuildBridge { .. } => {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    '═',
+                    pal.chalk,
+                    pal.water_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
             }
             GhostOp::UpgradeBelt { .. } => {
                 paint_cell(
@@ -1092,7 +1310,7 @@ fn paint_workers(
     isako_facing_left: bool,
     pixel_living_active: bool,
 ) {
-    // Paint Mojos first so Isako's upright `▛═` / `═▜` silhouette always draws on top.
+    // Paint Mojos first so Isako's upright `▛─` / `─▜` silhouette always draws on top.
     for w in out
         .workers
         .iter()
@@ -1108,7 +1326,81 @@ fn paint_workers(
         };
         match w.kind {
             WorkerKind::Isako => {
-                // Upright, forward-looking 2×2 token (facing right `▛═` or left `═▜`).
+                let x = w.pos.x;
+                let y = w.pos.y;
+                if w.swimming {
+                    // Swimming in the river: Isako's head (`▛─` / `─▜`) bobs
+                    // above animated cyan river waves (`~▛─~`).
+                    let (left_ch, left_fg, right_ch, right_fg) = if isako_facing_left {
+                        ('─', pal.visor, '▜', pal.hair)
+                    } else {
+                        ('▛', pal.hair, '─', pal.visor)
+                    };
+                    if y > 0 && y < canvas.height {
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(y),
+                                left_ch,
+                                left_fg,
+                                pal.water_bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(y),
+                                right_ch,
+                                right_fg,
+                                pal.water_bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        let ripple = if tick_phase { '~' } else { '≈' };
+                        if let Some(lx) = x.checked_sub(1)
+                            && matches!(
+                                sim.world.cell(Pos::new(lx, y)).map(|c| c.surface),
+                                Some(SurfaceTile::Water)
+                            )
+                        {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(lx),
+                                canvas.top().saturating_add(y),
+                                ripple,
+                                pal.water_fg,
+                                pal.water_bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        let rx = x.saturating_add(2);
+                        if rx < canvas.width
+                            && matches!(
+                                sim.world.cell(Pos::new(rx, y)).map(|c| c.surface),
+                                Some(SurfaceTile::Water)
+                            )
+                        {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(rx),
+                                canvas.top().saturating_add(y),
+                                ripple,
+                                pal.water_fg,
+                                pal.water_bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                // Upright, forward-looking 2×2 token (facing right `▛─` or left `─▜`).
                 let x = w.pos.x;
                 let y = w.pos.y;
                 let foot_y = y.saturating_add(1);
@@ -1119,7 +1411,7 @@ fn paint_workers(
                                 buf,
                                 canvas.left().saturating_add(x),
                                 canvas.top().saturating_add(y),
-                                '═',
+                                '─',
                                 pal.visor,
                                 bg,
                                 Modifier::BOLD,
@@ -1172,24 +1464,30 @@ fn paint_workers(
                             );
                         }
                     }
-                    // Carried item single-letter code right above her outstretched left hand.
+                    // Carried item single-letter code ABOVE her head (or in front of
+                    // her lower hand when against row 1) — never against her visor.
                     if let Some(item_id) = w.carrying {
                         let def = sim.catalog.item(item_id);
-                        let (cx, cy) = if x >= 1 && y > 0 {
-                            (x.saturating_sub(1), y)
-                        } else if y >= 2 {
-                            (x, y.saturating_sub(1))
+                        let carry_pos = if y >= 2 && x + 1 < canvas.width {
+                            Some((x + 1, y - 1))
+                        } else if x >= 1 && foot_y < canvas.height {
+                            Some((x - 1, foot_y))
                         } else {
-                            (x, 0)
+                            None
                         };
-                        if cy > 0 && cy < canvas.height && cx < canvas.width {
+                        if let Some((cx, cy)) = carry_pos {
+                            let carry_bg = if out.zones.living.contains(Pos::new(cx, cy)) {
+                                pal.living_bg
+                            } else {
+                                bg
+                            };
                             paint_cell(
                                 buf,
                                 canvas.left().saturating_add(cx),
                                 canvas.top().saturating_add(cy),
                                 def.code,
                                 pal.item_color(&def.color),
-                                bg,
+                                carry_bg,
                                 Modifier::BOLD,
                                 focus_punch,
                             );
@@ -1214,7 +1512,7 @@ fn paint_workers(
                                 buf,
                                 canvas.left().saturating_add(x + 1),
                                 canvas.top().saturating_add(y),
-                                '═',
+                                '─',
                                 pal.visor,
                                 bg,
                                 Modifier::BOLD,
@@ -1255,24 +1553,30 @@ fn paint_workers(
                             );
                         }
                     }
-                    // Carried item single-letter code right above her outstretched right hand.
+                    // Carried item single-letter code ABOVE her head (or in front of
+                    // her lower hand when against row 1) — never against her visor.
                     if let Some(item_id) = w.carrying {
                         let def = sim.catalog.item(item_id);
-                        let (cx, cy) = if x + 2 < canvas.width && y > 0 {
-                            (x.saturating_add(2), y)
-                        } else if y >= 2 {
-                            (x.saturating_add(1), y.saturating_sub(1))
+                        let carry_pos = if y >= 2 && x < canvas.width {
+                            Some((x, y - 1))
+                        } else if x + 2 < canvas.width && foot_y < canvas.height {
+                            Some((x + 2, foot_y))
                         } else {
-                            (x, 0)
+                            None
                         };
-                        if cy > 0 && cy < canvas.height && cx < canvas.width {
+                        if let Some((cx, cy)) = carry_pos {
+                            let carry_bg = if out.zones.living.contains(Pos::new(cx, cy)) {
+                                pal.living_bg
+                            } else {
+                                bg
+                            };
                             paint_cell(
                                 buf,
                                 canvas.left().saturating_add(cx),
                                 canvas.top().saturating_add(cy),
                                 def.code,
                                 pal.item_color(&def.color),
-                                bg,
+                                carry_bg,
                                 Modifier::BOLD,
                                 focus_punch,
                             );

@@ -174,6 +174,23 @@ pub enum SurfaceTile {
         /// Ticks accumulated toward next growth stage (`0..TREE_STAGE_TICKS`).
         grow_ticks: u16,
     },
+    /// Natural rock outcrop (`boulder == false` yields `3 stone`; `boulder == true`
+    /// yields `8 stone + 2 iron_ore` into `ledger.mined` when cleared).
+    Rock {
+        /// Large boulder (`true`) vs small stone outcrop (`false`).
+        boulder: bool,
+    },
+    /// Flowing workshop river water (unwalkable & unbuildable except via `Bridge`,
+    /// or leisure swimming during `LifeAndUpkeep`).
+    Water,
+    /// Soft meadow grass bordering the river banks (walkable; cleared automatically
+    /// when a machine, belt, floor pile, or tree is placed on it).
+    Grass,
+    /// Walkable timber plank bridge over water (`1:1` backed by `wood_bridge`).
+    Bridge {
+        /// Backing item ID (`wood_bridge`) for exact 1:1 conservation.
+        backing_item: ItemId,
+    },
 }
 
 /// Underfloor kinetic layer tile (zero surface belt conflict!).
@@ -389,6 +406,11 @@ pub enum GhostOp {
         /// Target backing item (`express_belt_segment`).
         backing_item: ItemId,
     },
+    /// Place a walkable wooden bridge plank over a `SurfaceTile::Water` tile.
+    BuildBridge {
+        /// Backing item ID (`wood_bridge`).
+        backing_item: ItemId,
+    },
     /// Dismantle an obsolete surface entity (`1:1` refunds into inventory).
     DeconstructSurface,
 }
@@ -397,7 +419,7 @@ impl GhostOp {
     /// Priority tier for machine-first execution:
     /// `0` = Deconstruct, `1` = Trade Post / DepotPort (0 SU, unlocks market goods
     /// needed by Generators), `2` = Generators, `3` = Underfloor Shafts,
-    /// `4` = Processors/Storage/Miners/Upgrades, `5` = Surface Belts/Tunnels/Splitters.
+    /// `4` = Processors/Storage/Miners/Upgrades/Bridges, `5` = Surface Belts/Tunnels/Splitters.
     /// Building DepotPorts + Generators + Shafts before SU-drawing Machines prevents
     /// both market-dependency deadlocks and construction-time overstress faults.
     pub fn build_priority(&self, catalog: &Catalog) -> u8 {
@@ -409,7 +431,7 @@ impl GhostOp {
                 _ => 4,
             },
             Self::BuildShaft { .. } => 3,
-            Self::UpgradeMachine { .. } => 4,
+            Self::UpgradeMachine { .. } | Self::BuildBridge { .. } => 4,
             Self::BuildBelt { .. }
             | Self::BuildTunnel { .. }
             | Self::BuildSplitter { .. }
@@ -423,9 +445,9 @@ impl GhostOp {
             Self::BuildMachine { kind, .. } | Self::UpgradeMachine { kind } => {
                 Some(catalog.machine(*kind).item)
             }
-            Self::BuildBelt { backing_item, .. } | Self::UpgradeBelt { backing_item, .. } => {
-                Some(*backing_item)
-            }
+            Self::BuildBelt { backing_item, .. }
+            | Self::UpgradeBelt { backing_item, .. }
+            | Self::BuildBridge { backing_item } => Some(*backing_item),
             Self::BuildShaft { .. } => Some(catalog.shaft_item),
             Self::BuildTunnel { .. } => Some(catalog.tunnel_item),
             Self::BuildSplitter { .. } => Some(catalog.splitter_item),
@@ -738,7 +760,194 @@ impl World {
             });
         }
 
+        world.seed_natural_terrain();
         world
+    }
+
+    /// Deterministically seed natural workshop terrain: a charming 2-tile-wide curved
+    /// river across the bottom-left corner bordered by soft meadow grass, plus a few
+    /// sparse harvestable stone outcrops and iron-bearing boulders on the open floor.
+    pub fn seed_natural_terrain(&mut self) {
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
+
+        // 1. Curved bottom-left river (`Water`, 2 tiles wide) + grassy inner & outer banks.
+        if eff_w >= 36 && bottom >= 14 {
+            let y_lo = bottom.saturating_sub(9).max(1);
+            let x_hi = 11u16.min(eff_w);
+            for y in y_lo..bottom {
+                for x in 0..x_hi {
+                    let p = Pos::new(x, y);
+                    if self.zones.living.contains(p)
+                        || self.zones.grove.contains(p)
+                        || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                        || !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
+                    {
+                        continue;
+                    }
+                    let dx = u32::from(x);
+                    let dy = u32::from(bottom.saturating_sub(1).saturating_sub(y));
+                    let r2 = dx * dx + dy * dy;
+                    let tile = if (20..=44).contains(&r2) {
+                        SurfaceTile::Water
+                    } else if r2 < 20 || (45..=68).contains(&r2) {
+                        SurfaceTile::Grass
+                    } else {
+                        continue;
+                    };
+                    if let Some(c) = self.cell_mut(p) {
+                        c.surface = tile;
+                    }
+                }
+            }
+        }
+
+        // 2. Sparse harvestable rocks (4-5 small outcrops) & boulders (2 large) on open floor.
+        let prod = self.zones.production;
+        if prod.w >= 12 && prod.h >= 8 {
+            let candidates: [(u16, u16, bool); 7] = [
+                (prod.x + prod.w / 3, prod.y + prod.h / 3, false),
+                (prod.x + (prod.w * 2) / 3, prod.y + prod.h / 4, true),
+                (prod.x + prod.w / 2, prod.y + (prod.h * 2) / 3, false),
+                (prod.x + prod.w / 4, prod.y + (prod.h * 3) / 4, false),
+                (prod.x + (prod.w * 3) / 4, prod.y + prod.h / 2, true),
+                (prod.x + (prod.w * 2) / 5, prod.y + prod.h / 2, false),
+                (prod.x + (prod.w * 4) / 5, prod.y + (prod.h * 2) / 3, false),
+            ];
+            for (rx, ry, boulder) in candidates {
+                let p = Pos::new(
+                    rx.min(eff_w.saturating_sub(2)),
+                    ry.min(bottom.saturating_sub(1)),
+                );
+                if p.y <= 1
+                    || self.zones.living.contains(p)
+                    || self.zones.grove.contains(p)
+                    || self.zones.power_spine.contains(p)
+                    || self.zones.west_frontier.contains(p)
+                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    || p.manhattan(self.zones.threshold) <= 2
+                {
+                    continue;
+                }
+                if let Some(c) = self.cell_mut(p)
+                    && matches!(c.surface, SurfaceTile::Empty)
+                {
+                    c.surface = SurfaceTile::Rock { boulder };
+                }
+            }
+        }
+    }
+
+    /// Find the nearest harvestable [`SurfaceTile::Rock`] on the workshop floor.
+    pub fn find_nearest_rock(&self, near: Pos) -> Option<Pos> {
+        let (eff_w, eff_h) = self.active_bounds();
+        let mut best: Option<(u16, Pos)> = None;
+        for y in 1..eff_h {
+            for x in 0..eff_w {
+                let p = Pos::new(x, y);
+                if matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Rock { .. })
+                ) {
+                    let d = p.manhattan(near);
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, p));
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Find a clean 2-tile horizontal or vertical `SurfaceTile::Water` crossing
+    /// connecting two walkable banks so Isako can lay a `wood_bridge` across the river.
+    pub fn find_river_bridge_span(&self) -> Option<Vec<Pos>> {
+        let (eff_w, eff_h) = self.active_bounds();
+        let is_walkable_bank = |p: Pos| {
+            matches!(
+                self.cell(p).map(|c| c.surface),
+                Some(SurfaceTile::Empty | SurfaceTile::Grass)
+            ) && !self.zones.living.contains(p)
+                && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+        };
+        let is_open_water = |p: Pos| {
+            matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+                && !self.ghosts.contains_key(&p)
+        };
+        for y in (2..eff_h.saturating_sub(2)).rev() {
+            for x in 1..eff_w.saturating_sub(3) {
+                let left = Pos::new(x - 1, y);
+                let w1 = Pos::new(x, y);
+                let w2 = Pos::new(x + 1, y);
+                let right = Pos::new(x + 2, y);
+                if is_walkable_bank(left)
+                    && is_open_water(w1)
+                    && is_open_water(w2)
+                    && is_walkable_bank(right)
+                {
+                    return Some(vec![w1, w2]);
+                }
+            }
+        }
+        for x in 1..eff_w.saturating_sub(2) {
+            for y in 2..eff_h.saturating_sub(3) {
+                let top = Pos::new(x, y - 1);
+                let w1 = Pos::new(x, y);
+                let w2 = Pos::new(x, y + 1);
+                let bot = Pos::new(x, y + 2);
+                if is_walkable_bank(top)
+                    && is_open_water(w1)
+                    && is_open_water(w2)
+                    && is_walkable_bank(bot)
+                {
+                    return Some(vec![w1, w2]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Find a `SurfaceTile::Water` tile orthogonally adjacent to a walkable bank or
+    /// bridge so Isako can wade in for a refreshing leisure swim.
+    pub fn find_swim_water_tile(&self) -> Option<Pos> {
+        let (eff_w, eff_h) = self.active_bounds();
+        for y in 1..eff_h.saturating_sub(1) {
+            for x in 0..eff_w {
+                let p = Pos::new(x, y);
+                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                {
+                    continue;
+                }
+                let has_bank = Dir::ALL.into_iter().any(|d| {
+                    p.step(d, eff_w, eff_h).is_some_and(|adj| {
+                        matches!(
+                            self.cell(adj).map(|c| c.surface),
+                            Some(
+                                SurfaceTile::Empty
+                                    | SurfaceTile::Grass
+                                    | SurfaceTile::Bridge { .. }
+                            )
+                        ) && self.zones.build_log.is_none_or(|bl| !bl.contains(adj))
+                    })
+                });
+                if has_bank {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// True if any [`SurfaceTile::Bridge`] or `GhostOp::BuildBridge` exists on the floor.
+    pub fn has_bridge_or_ghost(&self) -> bool {
+        self.cells
+            .iter()
+            .any(|c| matches!(c.surface, SurfaceTile::Bridge { .. }))
+            || self
+                .ghosts
+                .values()
+                .any(|g| matches!(g, GhostOp::BuildBridge { .. }))
     }
 
     /// Index into dense `cells` array.
@@ -806,36 +1015,67 @@ impl World {
         None
     }
 
-    /// Find an empty planting cell inside `zones.grove` (spaced nicely so trees look tidy).
+    /// Find an empty planting cell inside `zones.grove` (spaced `dx >= 3, dy >= 2` in
+    /// `GridScale::Spacious` so lush `3×2` multi-tile mature trees never overlap, and
+    /// `1×1` staggered checkerboard in `GridScale::Compact`).
     pub fn find_grove_plant_pos(&self) -> Option<Pos> {
         let g = self.zones.grove;
         let y_hi = g.bottom().min(self.height);
         let x_hi = g.right().min(self.width);
-        // Pass 1: staggered checkerboard spacing inside grove.
+        let is_plantable = |p: Pos| {
+            !self.zones.living.contains(p)
+                && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                && !self.ghosts.contains_key(&p)
+                && matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
+                )
+        };
+        if self.scale == GridScale::Spacious {
+            let mut existing_trees: Vec<Pos> = Vec::new();
+            for y in 1..self.height {
+                for x in 0..self.width {
+                    let p = Pos::new(x, y);
+                    if matches!(
+                        self.cell(p).map(|c| c.surface),
+                        Some(SurfaceTile::Tree { .. })
+                    ) {
+                        existing_trees.push(p);
+                    }
+                }
+            }
+            for y in g.y.max(2)..y_hi {
+                for x in g.x.max(1)..x_hi.saturating_sub(1).max(g.x.max(1)) {
+                    let p = Pos::new(x, y);
+                    if !is_plantable(p) {
+                        continue;
+                    }
+                    let too_close = existing_trees
+                        .iter()
+                        .any(|t| p.x.abs_diff(t.x) < 3 && p.y.abs_diff(t.y) < 2);
+                    if !too_close {
+                        return Some(p);
+                    }
+                }
+            }
+            return None;
+        }
+        // Compact 1×1: staggered checkerboard spacing inside grove.
         for y in g.y.max(1)..y_hi {
             for x in g.x..x_hi {
                 if (x + y) % 2 != 0 {
                     continue;
                 }
                 let p = Pos::new(x, y);
-                if !self.zones.living.contains(p)
-                    && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
-                    && !self.ghosts.contains_key(&p)
-                    && matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
-                {
+                if is_plantable(p) {
                     return Some(p);
                 }
             }
         }
-        // Pass 2: any remaining open cell inside grove.
         for y in g.y.max(1)..y_hi {
             for x in g.x..x_hi {
                 let p = Pos::new(x, y);
-                if !self.zones.living.contains(p)
-                    && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
-                    && !self.ghosts.contains_key(&p)
-                    && matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
-                {
+                if is_plantable(p) {
                     return Some(p);
                 }
             }
@@ -854,7 +1094,7 @@ impl World {
         let Some(c) = self.cell_mut(pos) else {
             return false;
         };
-        if matches!(c.surface, SurfaceTile::Empty) {
+        if matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass) {
             c.surface = SurfaceTile::Tree {
                 stage: 0,
                 grow_ticks: 0,
@@ -926,7 +1166,7 @@ impl World {
                 *count += add;
                 add
             }
-            SurfaceTile::Empty if current_piles < MAX_FLOOR_PILES => {
+            SurfaceTile::Empty | SurfaceTile::Grass if current_piles < MAX_FLOOR_PILES => {
                 let add = qty.min(FLOOR_PILE_CAP);
                 c.surface = SurfaceTile::FloorPile { item, count: add };
                 add
@@ -1038,7 +1278,10 @@ impl World {
                 {
                     continue;
                 }
-                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty)) {
+                if !matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
+                ) {
                     continue;
                 }
                 let near_machine = Dir::ALL.iter().any(|&d| {
@@ -1181,7 +1424,10 @@ impl World {
                 if self.zones.build_log.is_some_and(|bl| bl.contains(p)) {
                     return false;
                 }
-                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty)) {
+                if !matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
+                ) {
                     return false;
                 }
             }
@@ -1332,7 +1578,24 @@ impl World {
                 refund.push((catalog.tree_seed_item, 1));
                 c.surface = SurfaceTile::Empty;
             }
-            SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+            SurfaceTile::Rock { boulder } => {
+                c.surface = SurfaceTile::Empty;
+                let stone_qty = if boulder { 8 } else { 3 };
+                refund.push((catalog.stone_item, stone_qty));
+                *self.ledger.mined.entry(catalog.stone_item).or_insert(0) += u64::from(stone_qty);
+                if boulder && let Some(iron) = catalog.item_id("iron_ore") {
+                    refund.push((iron, 2));
+                    *self.ledger.mined.entry(iron).or_insert(0) += 2;
+                }
+            }
+            SurfaceTile::Bridge { backing_item } => {
+                refund.push((backing_item, 1));
+                c.surface = SurfaceTile::Water;
+            }
+            SurfaceTile::Grass => {
+                c.surface = SurfaceTile::Empty;
+            }
+            SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::Water => {}
         }
         refund
     }
@@ -1355,7 +1618,13 @@ impl World {
                 PortIo::Bidir => true,
             },
             SurfaceTile::MachinePart { .. } => true,
-            SurfaceTile::Empty | SurfaceTile::FloorPile { .. } | SurfaceTile::Tree { .. } => false,
+            SurfaceTile::Empty
+            | SurfaceTile::FloorPile { .. }
+            | SurfaceTile::Tree { .. }
+            | SurfaceTile::Rock { .. }
+            | SurfaceTile::Water
+            | SurfaceTile::Grass
+            | SurfaceTile::Bridge { .. } => false,
         }
     }
 
@@ -1963,7 +2232,14 @@ impl World {
                 SurfaceTile::Tree { .. } => {
                     *actual.entry(catalog.tree_seed_item).or_insert(0) += 1;
                 }
-                SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
+                SurfaceTile::Bridge { backing_item } => {
+                    *actual.entry(backing_item).or_insert(0) += 1;
+                }
+                SurfaceTile::Empty
+                | SurfaceTile::MachinePart { .. }
+                | SurfaceTile::Rock { .. }
+                | SurfaceTile::Water
+                | SurfaceTile::Grass => {}
             }
             if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
                 *actual.entry(backing_item).or_insert(0) += 1;
@@ -2133,7 +2409,10 @@ impl World {
                         | SurfaceTile::Splitter { .. }
                         | SurfaceTile::Tunnel { .. }
                         | SurfaceTile::FloorPile { .. }
-                        | SurfaceTile::Tree { .. },
+                        | SurfaceTile::Tree { .. }
+                        | SurfaceTile::Rock { .. }
+                        | SurfaceTile::Bridge { .. }
+                        | SurfaceTile::Grass,
                     ) => {
                         refunds.extend(self.remove_surface_tile_raw(catalog, p));
                     }
@@ -2490,15 +2769,23 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
 
     // Compact bottom-left Timber Grove patch reserved inside the workshop floor
-    // (strictly left of `build_log` and above the bottom footer).
-    let (grove_w, grove_h): (u16, u16) = if w >= 56 && h >= 22 { (8, 4) } else { (6, 3) };
-    let grove_max_w = build_log.map_or(prod_w, |b| b.x.saturating_sub(prod_x).min(prod_w));
+    // (strictly right of the curved bottom-left river, left of `build_log`, and above footer,
+    // sized for 3-5 spacious `3×2` multi-tile trees on wide viewports!).
+    let (grove_w, grove_h): (u16, u16) = if w >= 56 && h >= 22 { (11, 5) } else { (7, 4) };
+    let grove_x = if w >= 44 {
+        prod_x.max(9)
+    } else {
+        prod_x.max(7)
+    };
+    let grove_max_w = build_log.map_or(east_dock.x.saturating_sub(grove_x), |b| {
+        b.x.saturating_sub(grove_x)
+    });
     let grove_y = h
         .saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)
         .saturating_sub(grove_h)
         .max(prod_y);
     let grove = Rect::new(
-        prod_x,
+        grove_x.min(w.saturating_sub(1)),
         grove_y,
         grove_w.min(grove_max_w),
         grove_h.min(
@@ -2545,7 +2832,11 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         SurfaceTile::Empty
         | SurfaceTile::MachinePart { .. }
         | SurfaceTile::FloorPile { .. }
-        | SurfaceTile::Tree { .. } => {}
+        | SurfaceTile::Tree { .. }
+        | SurfaceTile::Rock { .. }
+        | SurfaceTile::Water
+        | SurfaceTile::Grass
+        | SurfaceTile::Bridge { .. } => {}
     }
 }
 
@@ -2557,7 +2848,11 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         SurfaceTile::Empty
         | SurfaceTile::MachinePart { .. }
         | SurfaceTile::FloorPile { .. }
-        | SurfaceTile::Tree { .. } => {}
+        | SurfaceTile::Tree { .. }
+        | SurfaceTile::Rock { .. }
+        | SurfaceTile::Water
+        | SurfaceTile::Grass
+        | SurfaceTile::Bridge { .. } => {}
     }
 }
 

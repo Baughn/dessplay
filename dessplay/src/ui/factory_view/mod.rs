@@ -253,7 +253,7 @@ pub struct FactoryOverlay {
     monotonic_origin_ms: Option<u64>,
     /// Last workshop X position of Isako (drives upright left/right facing).
     last_isako_x: Option<u16>,
-    /// Whether Isako is currently facing left (`═▜`) vs right (`▛═`).
+    /// Whether Isako is currently facing left (`─▜`) vs right (`▛─`).
     isako_facing_left: bool,
     /// Single-canvas opaque `easel` Living Space compositor (Kitty/iTerm2 truecolor).
     living_gfx: living_gfx::LivingCompositor,
@@ -747,7 +747,7 @@ mod tests {
                 .flat_map(|y| (band.left()..band.right()).map(move |x| (x, y)))
                 .map(|(x, y)| frame_buf.cell((x, y)).unwrap().symbol())
                 .collect();
-            if band_text.contains("▛═") || band_text.contains("═▜") {
+            if band_text.contains("▛─") || band_text.contains("─▜") {
                 saw_isako_in_chat = true;
             }
             last_buf = frame_buf;
@@ -1408,10 +1408,10 @@ mod tests {
         let mut buf = Buffer::empty(total);
         let mut sim = FactorySim::new(0x0001_5A40, 78, 34).unwrap();
 
-        // Plant all 3 tree stages inside the Timber Grove.
+        // Plant all 3 tree stages cleanly spaced inside the Timber Grove.
         let gx = sim.world.zones.grove.x.max(2);
-        let gy = sim.world.zones.grove.y.max(2);
-        for (dx, stage) in [(0u16, 0u8), (1, 1), (2, 2)] {
+        let gy = sim.world.zones.grove.y.max(3);
+        for (dx, stage) in [(0u16, 0u8), (3, 1), (6, 2)] {
             if let Some(cell) = sim.world.cell_mut(Pos::new(gx + dx, gy)) {
                 cell.surface = SurfaceTile::Tree {
                     stage,
@@ -1446,8 +1446,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            rendered.contains(',') && rendered.contains('╽') && rendered.contains('▓'),
-            "all 3 Timber Grove stages (, ╽ ▓) must render:\n{rendered}"
+            rendered.contains(',') && rendered.contains("╭▓╮") && rendered.contains('│'),
+            "all 3 Spacious Timber Grove stages (, sapling 1x2, mature 3x2 ╭▓╮/│) must render:\n{rendered}"
         );
         assert!(
             rendered.contains("« +2 Leather"),
@@ -1546,7 +1546,7 @@ mod tests {
             "focus_punch intersecting Living Space must suppress Kitty image cleanly"
         );
 
-        // 4. In-living workers omit Unicode tokens in pixel mode (no `▛═` / `═▜` inside living inner).
+        // 4. In-living workers omit Unicode tokens in pixel mode (no `▛─` / `─▜` inside living inner).
         let l = overlay.sim.world.zones.living;
         if let Some(isako) = overlay.sim.brain.workers.first_mut() {
             isako.pos = crate::factory::world::Pos::new(l.x + 2, l.y + 2);
@@ -1564,7 +1564,7 @@ mod tests {
             .map(|(x, y)| buf_in_living.cell((x, y)).unwrap().symbol())
             .collect();
         assert!(
-            !inner_text.contains("BNC") && !inner_text.contains("▛═") && !inner_text.contains("═▜"),
+            !inner_text.contains("BNC") && !inner_text.contains("▛─") && !inner_text.contains("─▜"),
             "pixel Living Space must omit Unicode workbench & in-living worker tokens"
         );
     }
@@ -1846,6 +1846,234 @@ mod tests {
         assert_eq!(
             before, after,
             "Action: line and bark line must strictly respect focus_punch"
+        );
+    }
+
+    #[test]
+    fn cyan_visor_non_kissing_carry_terrain_and_spacious_trees_render_cleanly() {
+        use crate::factory::world::{Pos, SurfaceTile};
+        use tuirealm::ratatui::style::Color;
+
+        let total = Rect::new(0, 0, 120, 34);
+        let canvas = Rect::new(42, 0, 78, 34);
+        let mut sim = FactorySim::new(0x0001_5A40, 78, 34).unwrap();
+        let stone_id = sim.catalog.item_id("stone").unwrap();
+        let bridge_id = sim.catalog.item_id("wood_bridge").unwrap();
+
+        // Place Isako in open floor space carrying Stone (`S`), facing left & right.
+        if let Some(isako) = sim.brain.workers.first_mut() {
+            isako.pos = Pos::new(24, 12);
+            isako.inventory.clear();
+            isako.add_item(stone_id, 2);
+        }
+        // Seed explicit terrain tiles + Spacious mature tree to inspect directly.
+        if let Some(c) = sim.world.cell_mut(Pos::new(14, 18)) {
+            c.surface = SurfaceTile::Rock { boulder: false };
+        }
+        if let Some(c) = sim.world.cell_mut(Pos::new(16, 18)) {
+            c.surface = SurfaceTile::Rock { boulder: true };
+        }
+        if let Some(c) = sim.world.cell_mut(Pos::new(10, 24)) {
+            c.surface = SurfaceTile::Water;
+        }
+        if let Some(c) = sim.world.cell_mut(Pos::new(11, 24)) {
+            c.surface = SurfaceTile::Bridge {
+                backing_item: bridge_id,
+            };
+        }
+        if let Some(c) = sim.world.cell_mut(Pos::new(12, 24)) {
+            c.surface = SurfaceTile::Grass;
+        }
+        // Clear canopy cells above (20, 20) and plant a mature Spacious tree.
+        for dx in 19..=21u16 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(dx, 19)) {
+                c.surface = SurfaceTile::Empty;
+            }
+        }
+        if let Some(c) = sim.world.cell_mut(Pos::new(20, 20)) {
+            c.surface = SurfaceTile::Tree {
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+
+        // 1. Facing left: visor is sleek cyan `─` at (24, 12), carried `S` is ABOVE head at (25, 11),
+        //    and NEVER adjacent to her visor at (23, 12)!
+        let mut buf_left = Buffer::empty(total);
+        let out = sim.snapshot_view();
+        render::paint_workshop(
+            &mut buf_left,
+            &sim,
+            &out,
+            canvas,
+            None,
+            true,
+            false,
+            true,
+            false,
+        );
+        let visor_cell = buf_left
+            .cell((canvas.left() + 24, canvas.top() + 12))
+            .unwrap();
+        assert_eq!(visor_cell.symbol(), "─", "Isako visor must be sleek `─`");
+        assert_eq!(
+            visor_cell.fg,
+            Color::Rgb(120, 225, 255),
+            "Isako visor must be translucent cyan in TrueColor"
+        );
+        assert_eq!(
+            buf_left
+                .cell((canvas.left() + 25, canvas.top() + 11))
+                .unwrap()
+                .symbol(),
+            "S",
+            "carried item badge must sit ABOVE Isako's head when facing left"
+        );
+        assert_ne!(
+            buf_left
+                .cell((canvas.left() + 23, canvas.top() + 12))
+                .unwrap()
+                .symbol(),
+            "S",
+            "carried item badge must NEVER sit next to Isako's visor (no kissing illusion)"
+        );
+
+        // 2. Facing right: visor is cyan `─` at (25, 12), carried `S` is ABOVE head at (24, 11),
+        //    and NEVER at (26, 12)!
+        let mut buf_right = Buffer::empty(total);
+        render::paint_workshop(
+            &mut buf_right,
+            &sim,
+            &out,
+            canvas,
+            None,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            buf_right
+                .cell((canvas.left() + 25, canvas.top() + 12))
+                .unwrap()
+                .symbol(),
+            "─"
+        );
+        assert_eq!(
+            buf_right
+                .cell((canvas.left() + 24, canvas.top() + 11))
+                .unwrap()
+                .symbol(),
+            "S",
+            "carried item badge must sit ABOVE Isako's head when facing right"
+        );
+        assert_ne!(
+            buf_right
+                .cell((canvas.left() + 26, canvas.top() + 12))
+                .unwrap()
+                .symbol(),
+            "S"
+        );
+
+        // 3. Natural terrain + Spacious 3×2 tree check.
+        assert_eq!(
+            buf_left
+                .cell((canvas.left() + 14, canvas.top() + 18))
+                .unwrap()
+                .symbol(),
+            "▲"
+        );
+        assert_eq!(
+            buf_left
+                .cell((canvas.left() + 16, canvas.top() + 18))
+                .unwrap()
+                .symbol(),
+            "▓"
+        );
+        let water_sym = buf_left
+            .cell((canvas.left() + 10, canvas.top() + 24))
+            .unwrap()
+            .symbol();
+        assert!(
+            matches!(water_sym, "~" | "≈"),
+            "Water must render ~ or ≈, got {water_sym:?}"
+        );
+        let bridge_sym = buf_left
+            .cell((canvas.left() + 11, canvas.top() + 24))
+            .unwrap()
+            .symbol();
+        assert!(
+            matches!(bridge_sym, "═" | "≡"),
+            "Bridge must render ═ or ≡, got {bridge_sym:?}"
+        );
+        let grass_sym = buf_left
+            .cell((canvas.left() + 12, canvas.top() + 24))
+            .unwrap()
+            .symbol();
+        assert!(
+            matches!(grass_sym, "," | "'" | "\""),
+            "Grass must render meadow glyph, got {grass_sym:?}"
+        );
+        // Spacious 3×2 mature tree at (20, 20): `╭▓╮` on row 19 and `│` on row 20.
+        let canopy: String = (19..=21u16)
+            .map(|x| {
+                buf_left
+                    .cell((canvas.left() + x, canvas.top() + 19))
+                    .unwrap()
+                    .symbol()
+            })
+            .collect();
+        assert_eq!(
+            canopy, "╭▓╮",
+            "Spacious mature tree must render 3x2 canopy ╭▓╮"
+        );
+        assert_eq!(
+            buf_left
+                .cell((canvas.left() + 20, canvas.top() + 20))
+                .unwrap()
+                .symbol(),
+            "│"
+        );
+
+        // 4. Swimming Isako renders head bobbing in water without standing legs `▐`.
+        let mut swim_out = out;
+        if let Some(isako) = swim_out.workers.first_mut() {
+            isako.pos = Pos::new(10, 24);
+            isako.swimming = true;
+        }
+        let mut buf_swim = Buffer::empty(total);
+        render::paint_workshop(
+            &mut buf_swim,
+            &sim,
+            &swim_out,
+            canvas,
+            None,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            buf_swim
+                .cell((canvas.left() + 10, canvas.top() + 24))
+                .unwrap()
+                .symbol(),
+            "▛"
+        );
+        assert_eq!(
+            buf_swim
+                .cell((canvas.left() + 11, canvas.top() + 24))
+                .unwrap()
+                .symbol(),
+            "─"
+        );
+        assert_ne!(
+            buf_swim
+                .cell((canvas.left() + 10, canvas.top() + 25))
+                .unwrap()
+                .symbol(),
+            "▐",
+            "swimming Isako must bob in water without painting standing legs below"
         );
     }
 }

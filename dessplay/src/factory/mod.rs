@@ -128,6 +128,8 @@ pub struct WorkerView {
     pub living_pose: LivingPose,
     /// True for `1–2` ticks whenever this worker crosses the `zones.living` boundary.
     pub threshold_crossing: bool,
+    /// True iff this worker is currently taking a leisure swim on a `SurfaceTile::Water` tile.
+    pub swimming: bool,
     /// True iff actively executing a hand-craft, mining strike, or build task.
     pub busy: bool,
 }
@@ -731,6 +733,10 @@ impl FactorySim {
                 } else {
                     LivingPose::Stand
                 };
+                let swimming = matches!(
+                    self.world.cell(w.pos).map(|c| c.surface),
+                    Some(crate::factory::world::SurfaceTile::Water)
+                );
                 WorkerView {
                     id: w.id,
                     kind: w.kind,
@@ -740,6 +746,7 @@ impl FactorySim {
                     in_living,
                     living_pose,
                     threshold_crossing,
+                    swimming,
                     busy: w.active_craft.is_some()
                         || matches!(
                             w.stack.last(),
