@@ -2841,3 +2841,121 @@ fn action_chain_reports_multistep_dependencies() -> Result<(), String> {
     assert_eq!(sim.action_chain(), "Burner Smelter › Mine Chat (Iron Ore)");
     Ok(())
 }
+
+#[test]
+fn emergency_goal_label_never_sticks_after_evacuation_or_overstress_clears() -> Result<(), String> {
+    use crate::factory::brain::DirectorMode;
+    use crate::factory::world::GhostOp;
+
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+
+    // Scenario A: DeconstructSurface evacuation clears while kinetic shaft ghosts remain.
+    let mut sim = FactorySim::new(101, 64, 28).map_err(|e| e.0)?;
+    let crate_id = sim
+        .catalog
+        .machine_id("storage_crate")
+        .ok_or("missing storage_crate")?;
+    let crate_pos = Pos::new(14, 10);
+    let crate_item = sim.catalog.machine(crate_id).item;
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, crate_id, crate_pos, None, None)
+            .is_some()
+    );
+    *sim.world.ledger.recipe_out.entry(crate_item).or_insert(0) += 1;
+
+    // Queue both a DeconstructSurface ghost AND a kinetic shaft ghost.
+    sim.world
+        .ghosts
+        .insert(crate_pos, GhostOp::DeconstructSurface);
+    sim.world.record_ghost_pos(crate_pos);
+    let shaft_pos = Pos::new(18, 12);
+    sim.world.kinetic_ghosts.insert(
+        shaft_pos,
+        GhostOp::BuildShaft {
+            horiz: true,
+            vert: false,
+        },
+    );
+    sim.world.record_ghost_pos(shaft_pos);
+
+    // Position Isako adjacent to crate so evacuation completes quickly.
+    sim.brain.workers[0].pos = Pos::new(13, 10);
+    sim.brain.workers[0].stack.clear();
+
+    let mut saw_evac = false;
+    let mut evac_cleared = false;
+    for _ in 0..25 {
+        sim.step_one_tick(&chat);
+        let has_deconstruct = sim
+            .world
+            .ghosts
+            .values()
+            .any(|g| matches!(g, GhostOp::DeconstructSurface));
+        if has_deconstruct {
+            if sim.brain.active_goal_label == "Evacuate Clipped Machines" {
+                saw_evac = true;
+            }
+        } else {
+            evac_cleared = true;
+            // Shaft ghost still exists; goal label & action_chain must NEVER stick on emergency!
+            assert!(
+                !sim.world.kinetic_ghosts.is_empty(),
+                "expected shaft ghost to remain after evacuation"
+            );
+            assert_eq!(sim.brain.mode, DirectorMode::SpeedUpMacro);
+            assert!(
+                !sim.brain.active_goal_label.contains("Evacuate"),
+                "stale emergency goal label after evacuation cleared: {:?}",
+                sim.brain.active_goal_label
+            );
+            let chain = sim.action_chain();
+            assert!(
+                !chain.contains("Evacuate"),
+                "stale emergency label leaked into action_chain: {chain:?}"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_evac,
+        "expected Emergency evacuation label while DeconstructSurface existed"
+    );
+    assert!(
+        evac_cleared,
+        "expected Isako to clear DeconstructSurface ghost"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+
+    // Scenario B: Kinetic overstress clears while kinetic shaft ghosts remain.
+    let mut sim2 = FactorySim::new(102, 64, 28).map_err(|e| e.0)?;
+    sim2.brain.mode = DirectorMode::Emergency;
+    sim2.brain.active_goal_label = "Recover Kinetic Overstress".to_string();
+    sim2.brain.last_director_tick = 0;
+    let shaft2 = Pos::new(16, 10);
+    sim2.world.kinetic_ghosts.insert(
+        shaft2,
+        GhostOp::BuildShaft {
+            horiz: true,
+            vert: false,
+        },
+    );
+    sim2.world.record_ghost_pos(shaft2);
+    // Keep Isako busy on a short MoveTo so we also verify Emergency clears without waiting 20 ticks!
+    sim2.brain.workers[0].pos = Pos::new(10, 10);
+    sim2.brain.workers[0].stack.clear();
+    sim2.brain.workers[0]
+        .stack
+        .push(crate::factory::brain::Task::MoveTo(Pos::new(15, 10)));
+
+    sim2.step_one_tick(&chat);
+    assert_eq!(sim2.brain.mode, DirectorMode::SpeedUpMacro);
+    assert_eq!(sim2.brain.active_goal_label, "Reconnect Kinetic Shafts");
+    assert!(
+        !sim2.action_chain().contains("Recover Kinetic Overstress"),
+        "stale overstress label leaked into action_chain: {:?}",
+        sim2.action_chain()
+    );
+    sim2.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}

@@ -352,9 +352,12 @@ impl Brain {
         // Ensure macro_project is initialized once Night-1 T1 core is running.
         self.ensure_macro_project(catalog, world);
 
-        // Re-evaluate Dual-Track Director on boundaries or every 20 ticks (5s).
+        // Re-evaluate Dual-Track Director on boundaries, active emergencies, or every 20 ticks (5s).
         let isako_idle = self.workers.first().is_some_and(|w| w.stack.is_empty());
-        if isako_idle || world.tick.saturating_sub(self.last_director_tick) >= 20 {
+        if isako_idle
+            || self.mode == DirectorMode::Emergency
+            || world.tick.saturating_sub(self.last_director_tick) >= 20
+        {
             self.run_director(catalog, world, depot);
             self.last_director_tick = world.tick;
         }
@@ -378,6 +381,20 @@ impl Brain {
                 self.workers[wid].threshold_ticks =
                     self.workers[wid].threshold_ticks.saturating_sub(1);
             }
+        }
+
+        // If an emergency just cleared during `step_worker` (e.g. final `DeconstructSurface`
+        // dismantled on this tick), refresh Director immediately so zero stale emergency
+        // label can ever leak into `snapshot_output` or `action_chain`!
+        if self.mode == DirectorMode::Emergency
+            && !world.networks.iter().any(|n| n.overstressed)
+            && !world
+                .ghosts
+                .values()
+                .any(|g| matches!(g, GhostOp::DeconstructSurface))
+        {
+            self.run_director(catalog, world, depot);
+            self.last_director_tick = world.tick;
         }
     }
 
@@ -753,22 +770,24 @@ impl Brain {
             return;
         }
 
-        // 2. If active ghosts exist on either plane, finish building them (Generator -> Shaft -> Machine -> Belt).
+        // 2. If active ghosts exist on either plane, finish building them (DepotPort -> Generator -> Shaft -> Machine -> Belt),
+        //    always deriving `active_goal_label` from live ghosts so no emergency or prior label can ever stick!
         if !world.ghosts.is_empty() || !world.kinetic_ghosts.is_empty() {
             self.mode = DirectorMode::SpeedUpMacro;
+            self.active_goal_label = derive_active_ghost_label(catalog, world);
             return;
         }
 
         // 3. In-place upgrade check (`upgrade_from` machines & express belts).
         if self.queue_in_place_upgrades(catalog, world) {
             self.mode = DirectorMode::SpeedUpMacro;
-            self.active_goal_label = "Upgrade Workshop Line".to_string();
+            self.active_goal_label = derive_active_ghost_label(catalog, world);
             return;
         }
 
         // 4. Pain-ROI Automation Scoring (emergently builds Smelter -> Trade Post -> Press ->
         //    Belts -> Assembler -> 2nd Windmill / Crusher + Dual Smelters / Sawmill).
-        if let Some((goal_name, nodes, nets)) =
+        if let Some((_goal_name, nodes, nets)) =
             self.select_next_automation_blueprint(catalog, world)
         {
             let belt_item = if world
@@ -783,7 +802,7 @@ impl Brain {
             let report = plan_blueprint(catalog, world, nodes, &nets, belt_item);
             if report.ghosts_emitted > 0 {
                 self.mode = DirectorMode::SpeedUpMacro;
-                self.active_goal_label = goal_name;
+                self.active_goal_label = derive_active_ghost_label(catalog, world);
                 return;
             }
         }
@@ -3587,6 +3606,46 @@ fn living_interior_pos(world: &World, offset_x: u16, offset_y: u16) -> Pos {
         l.x.saturating_add(offset_x).clamp(min_x, inner_max_x),
         l.y.saturating_add(offset_y).clamp(min_y, inner_max_y),
     )
+}
+
+/// Derive a live human-readable Director goal label directly from the remaining
+/// active ghosts in `world.ghosts` + `world.kinetic_ghosts`, making stale
+/// emergency or completed labels structurally unrepresentable.
+fn derive_active_ghost_label(catalog: &Catalog, world: &World) -> String {
+    if let Some((_, GhostOp::BuildMachine { kind, .. })) = world
+        .ghosts
+        .iter()
+        .filter(|(_, g)| matches!(g, GhostOp::BuildMachine { .. }))
+        .min_by_key(|(pos, g)| (g.build_priority(catalog), **pos))
+    {
+        return format!("Build {}", catalog.item(catalog.machine(*kind).item).name);
+    }
+    if let Some((_, GhostOp::UpgradeMachine { kind })) = world
+        .ghosts
+        .iter()
+        .filter(|(_, g)| matches!(g, GhostOp::UpgradeMachine { .. }))
+        .min_by_key(|(pos, _)| **pos)
+    {
+        return format!("Upgrade {}", catalog.item(catalog.machine(*kind).item).name);
+    }
+    if world.ghosts.is_empty() && !world.kinetic_ghosts.is_empty() {
+        return "Reconnect Kinetic Shafts".to_string();
+    }
+    if world.ghosts.values().any(|g| {
+        matches!(
+            g,
+            GhostOp::BuildBelt { .. }
+                | GhostOp::BuildTunnel { .. }
+                | GhostOp::BuildSplitter { .. }
+                | GhostOp::UpgradeBelt { .. }
+        )
+    }) {
+        return "Route Conveyor Belts".to_string();
+    }
+    if !world.kinetic_ghosts.is_empty() {
+        return "Reconnect Kinetic Shafts".to_string();
+    }
+    "Build Workshop Line".to_string()
 }
 
 /// Concise human-readable description of a single reactive [`Task`] for the
