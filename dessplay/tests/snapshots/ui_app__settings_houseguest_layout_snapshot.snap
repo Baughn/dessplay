@@ -1,5 +1,6 @@
 ---
 source: dessplay/tests/ui_app.rs
+assertion_line: 483
 expression: screen
 ---
 ┌Chat────────────────────────────────────────────┐┌The List · Recent · All─────────────────────────┐
@@ -8,8 +9,8 @@ expression: screen
 │                                                ││                                                │
 │              ┌Settings — Houseguest───────────────────────────────────────────────┐              │
 │              │[Account] [Playback] [Files] [IRC] [AI] [Houseguest]                │              │
-│              │Mode                    Osaka (classic)                             │              │
-│              │Visits                  After 1 minute idle                         │              │
+│              │Mode                    Isako (while playing)                       │              │
+│              │Visits                  After 1 minute idle               Osaka only│              │
 │              │Resident                yes        stays through playback and typing│──────────────┘
 │              │[Osaka moved out]                                                   │──────────────┐
 │              │[Reset Isako's workshop]                                            │              │

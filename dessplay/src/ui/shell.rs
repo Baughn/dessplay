@@ -1677,6 +1677,7 @@ mod exit_save_tests {
         let settings = Settings {
             username: Some("kim".into()),
             password: Some("test".into()),
+            houseguest_mode: crate::config::HouseguestMode::Classic,
             ..Settings::default()
         };
         let mut ui = Ui::with_setup(UserId::new("kim"), settings.clone(), vec![], false);

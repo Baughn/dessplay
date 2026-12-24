@@ -432,24 +432,19 @@ impl Houseguest {
 
 /// Which houseguest overlay is active (proposal 2026-12-23-houseguest-v2).
 ///
-/// Initial default stays [`Self::Classic`] (Osaka). When the `"houseguest_mode"`
-/// SQLite setting is absent, loading derives it from the legacy `"houseguest"`
-/// setting (`Off => Off`, anything else `=> Classic`) so existing users are
-/// untouched.
-///
-/// Future one-time flip to Isako: when v2 is battle-tested, check an absent
-/// `"houseguest_isako_default_applied"` KV flag in `Settings::load`; if the
-/// effective mode is untouched `Classic`, flip once to `FactoryOnPlay` and
-/// write `"true"` (leaving `Off` untouched and never re-migrating users who
-/// explicitly return to `Classic`).
+/// Defaults to [`Self::FactoryOnPlay`] (Isako while playing) for fresh
+/// installs. Existing users upgrading from v1 receive a one-time flip guarded
+/// by the `"houseguest_isako_default_applied"` SQLite KV key: untouched Osaka
+/// (`Classic`) flips once to [`Self::FactoryOnPlay`], while `Off` stays `Off`,
+/// and users who manually return to `Classic` afterward are never re-migrated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HouseguestMode {
     /// No houseguest overlay runs.
     Off,
     /// Frozen v1 Osaka overlay (idle visits / resident mode).
-    #[default]
     Classic,
     /// Houseguest v2 Isako workshop, visible while playback is active.
+    #[default]
     FactoryOnPlay,
     /// Houseguest v2 Isako workshop, always visible (resident).
     FactoryAlways,
@@ -963,11 +958,12 @@ impl Settings {
                         .ok()
                 })
                 .unwrap_or(defaults.houseguest),
-            // Derive from legacy `houseguest` when absent so existing users
-            // stay untouched (Osaka by default, Off stays Off).
-            // Future one-time Isako flip seam: check `"houseguest_isako_default_applied"`
-            // here; if absent and effective mode is untouched `Classic`, flip once to
-            // `FactoryOnPlay` and persist `"true"`.
+            // One-time Osaka -> Isako default flip guarded by
+            // `"houseguest_isako_default_applied"` (no schema `user_version` bump):
+            // - Fresh DB or legacy untouched Osaka (`Classic`) -> flips once to `FactoryOnPlay`
+            // - Legacy `Off` -> stays `Off`
+            // - Already `FactoryOnPlay` / `FactoryAlways` -> untouched
+            // - Once the flag is persisted, manually choosing `Classic` stays `Classic` forever.
             houseguest_mode: {
                 let legacy_houseguest = storage
                     .setting("houseguest")?
@@ -978,7 +974,7 @@ impl Settings {
                 } else {
                     HouseguestMode::Classic
                 };
-                storage
+                let mut mode = storage
                     .setting("houseguest_mode")?
                     .and_then(|value| {
                         HouseguestMode::parse(&value)
@@ -987,7 +983,18 @@ impl Settings {
                             })
                             .ok()
                     })
-                    .unwrap_or(derived)
+                    .unwrap_or(derived);
+                if storage
+                    .setting("houseguest_isako_default_applied")?
+                    .is_none()
+                {
+                    if mode == HouseguestMode::Classic {
+                        mode = HouseguestMode::FactoryOnPlay;
+                        storage.set_setting("houseguest_mode", Some(mode.as_str()))?;
+                    }
+                    storage.set_setting("houseguest_isako_default_applied", Some("true"))?;
+                }
+                mode
             },
             houseguest_resident: storage
                 .setting("houseguest_resident")?
@@ -1112,6 +1119,7 @@ impl Settings {
         )?;
         storage.set_setting("roguelike_effects", Some(self.roguelike_effects.as_str()))?;
         storage.set_setting("houseguest_mode", Some(self.houseguest_mode.as_str()))?;
+        storage.set_setting("houseguest_isako_default_applied", Some("true"))?;
         storage.set_setting("houseguest", Some(&self.houseguest.as_string()))?;
         storage.set_setting(
             "houseguest_resident",
@@ -1285,25 +1293,91 @@ mod tests {
     }
 
     #[test]
-    fn houseguest_mode_cycles_round_trips_and_derives_from_legacy() {
-        // Fresh database defaults to Osaka (Classic).
+    fn houseguest_mode_cycles_round_trips_and_applies_one_time_isako_default() {
+        // (d) Fresh empty database defaults to Isako (`FactoryOnPlay`) and marks migration applied.
+        assert_eq!(HouseguestMode::default(), HouseguestMode::FactoryOnPlay);
         let fresh = Storage::open_in_memory().unwrap();
         assert_eq!(
             fresh.load_settings().unwrap().houseguest_mode,
-            HouseguestMode::Classic
+            HouseguestMode::FactoryOnPlay
+        );
+        assert_eq!(
+            fresh
+                .setting("houseguest_isako_default_applied")
+                .unwrap()
+                .as_deref(),
+            Some("true")
         );
 
-        // Legacy database with houseguest=off and no houseguest_mode derives Off.
+        // (a) Legacy untouched Osaka user (legacy `houseguest=300`, no `houseguest_mode`,
+        //     or pre-flip `houseguest_mode=classic` without the flag) flips ONCE to `FactoryOnPlay`.
+        let legacy_on = Storage::open_in_memory().unwrap();
+        legacy_on.set_setting("houseguest", Some("300")).unwrap();
+        assert_eq!(
+            legacy_on.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::FactoryOnPlay
+        );
+        assert_eq!(
+            legacy_on.setting("houseguest_mode").unwrap().as_deref(),
+            Some("factory_on_play")
+        );
+        assert_eq!(
+            legacy_on
+                .setting("houseguest_isako_default_applied")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+
+        let legacy_classic = Storage::open_in_memory().unwrap();
+        legacy_classic
+            .set_setting("houseguest_mode", Some("classic"))
+            .unwrap();
+        assert_eq!(
+            legacy_classic.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::FactoryOnPlay
+        );
+
+        // (b) Legacy `Off` user (`houseguest=off` or `houseguest_mode=off`) stays `Off`.
         let legacy_off = Storage::open_in_memory().unwrap();
         legacy_off.set_setting("houseguest", Some("off")).unwrap();
         assert_eq!(
             legacy_off.load_settings().unwrap().houseguest_mode,
             HouseguestMode::Off
         );
+        assert_eq!(
+            legacy_off
+                .setting("houseguest_isako_default_applied")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+        // Reloading again stays Off.
+        assert_eq!(
+            legacy_off.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Off
+        );
 
-        // Legacy database with houseguest=300 and no houseguest_mode derives Classic.
-        let legacy_on = Storage::open_in_memory().unwrap();
-        legacy_on.set_setting("houseguest", Some("300")).unwrap();
+        let explicit_off = Storage::open_in_memory().unwrap();
+        explicit_off
+            .set_setting("houseguest_mode", Some("off"))
+            .unwrap();
+        assert_eq!(
+            explicit_off.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Off
+        );
+
+        // (c) Switching manually back to `Classic` AFTER the flag is set stays `Classic` forever.
+        let switch_back = Settings {
+            houseguest_mode: HouseguestMode::Classic,
+            ..Settings::default()
+        };
+        legacy_on.save_settings(&switch_back).unwrap();
+        assert_eq!(
+            legacy_on.load_settings().unwrap().houseguest_mode,
+            HouseguestMode::Classic
+        );
+        // Second reload also keeps Classic (never re-migrated).
         assert_eq!(
             legacy_on.load_settings().unwrap().houseguest_mode,
             HouseguestMode::Classic

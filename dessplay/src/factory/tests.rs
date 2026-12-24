@@ -153,7 +153,7 @@ fn night_one_unscaled_one_hour_smoke() -> Result<(), String> {
     );
     assert!(
         assembler.is_some_and(|id| sim.world.machine_count(id) >= 1),
-        "Night 1 must place Deployer Assembler"
+        "Night 1 must place Assembler"
     );
     assert!(
         !sim.world.living_props.is_empty(),
@@ -3046,9 +3046,9 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
         "expected sparse natural Rock/Boulder tiles, got {rock_count}"
     );
 
-    // 2. Verify Spacious grove spaces planted trees cleanly (`dx >= 3` or `dy >= 2`).
+    // 2. Verify Spacious riverbank grove fits >= 6 well-spaced (`dx >= 3 || dy >= 2`) 3×2 trees!
     let mut planted = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         if let Some(p) = sim.world.find_grove_plant_pos() {
             assert!(sim.world.plant_tree(p));
             *sim.world
@@ -3060,8 +3060,8 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
         }
     }
     assert!(
-        planted.len() >= 3,
-        "expected room for >= 3 spaced Spacious trees, got {}",
+        planted.len() >= 6,
+        "expected riverbank grove to fit >= 6 spaced Spacious trees, got {}",
         planted.len()
     );
     for i in 0..planted.len() {
@@ -3074,6 +3074,12 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
             );
         }
     }
+    // Verify `deployer_assembler` display name was shortened to `"Assembler"`.
+    let asm_item = sim
+        .catalog
+        .item_id("deployer_assembler")
+        .ok_or("missing deployer_assembler")?;
+    assert_eq!(sim.catalog.item(asm_item).name, "Assembler");
 
     // 3. Verify unbridged river blocks crossing to the bottom-left grassy corner island,
     //    and placing a 2-tile `wood_bridge` makes it walkable & 100% conserved!

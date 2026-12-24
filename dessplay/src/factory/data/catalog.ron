@@ -120,7 +120,7 @@
         (slug: "storage_crate", name: "Storage Crate", glyph: '▆', code: 'U', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("storage_crate")), provision: None, tradeable: false),
         (slug: "windmill", name: "Windmill Sail", glyph: '+', code: 'V', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("windmill")), provision: None, tradeable: false),
         (slug: "mechanical_press", name: "Mechanical Press", glyph: '╦', code: 'R', color: "silver", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("mechanical_press")), provision: None, tradeable: false),
-        (slug: "deployer_assembler", name: "Deployer Assembler", glyph: '╦', code: 'Q', color: "brass", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("deployer_assembler")), provision: None, tradeable: false),
+        (slug: "deployer_assembler", name: "Assembler", glyph: '╦', code: 'Q', color: "brass", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("deployer_assembler")), provision: None, tradeable: false),
         (slug: "sawmill", name: "Mechanical Saw", glyph: '+', code: 'S', color: "ochre", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("sawmill")), provision: None, tradeable: false),
         (slug: "millstone_crusher", name: "Millstone Crusher", glyph: '+', code: 'N', color: "gold_rust", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("millstone_crusher")), provision: None, tradeable: false),
         (slug: "bulk_washer", name: "Bulk Washer", glyph: '░', code: 'J', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("bulk_washer")), provision: None, tradeable: false),

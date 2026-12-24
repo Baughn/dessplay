@@ -34,6 +34,11 @@ Add new days at the top. Add new entries at the bottom of existing days.
   inside her Living Space, wears a sleek cyan visor with carried items held
   above her head, avoids walking or building under the Recent box, and handles
   narrow terminal resizes without bouncing her Alcove or freezing.
+- Changed: Isako's Workshop (`Isako (while playing)`) is now the default
+  houseguest mode via a one-time switch from Osaka—anyone who turned the
+  houseguest off stays Off, and Osaka remains selectable in Settings →
+  Houseguest—and Isako now grows a larger riverbank grove along a wider
+  meandering lower river.
 
 ## 2026-12-23
 

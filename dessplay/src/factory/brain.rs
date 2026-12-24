@@ -1092,7 +1092,7 @@ impl Brain {
             .any(|g| g.build_priority(catalog) <= 4);
         let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
         let isako_pos = self.workers[0].pos;
-        if world.tree_count() < 3
+        if world.tree_count() < 8
             && self.workers[0].count(catalog.tree_seed_item) >= 1
             && let Some(plant_pos) = world.find_grove_plant_pos()
         {
@@ -1525,7 +1525,7 @@ impl Brain {
                 w.stack.push(Task::MoveTo(mature_pos));
                 return true;
             }
-            if world.tree_count() < 3
+            if world.tree_count() < 8
                 && self.workers[0].count(catalog.tree_seed_item) >= 1
                 && let Some(plant_pos) = world.find_grove_plant_pos()
             {

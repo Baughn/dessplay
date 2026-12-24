@@ -901,39 +901,94 @@ impl World {
         }
     }
 
-    /// Deterministically seed natural workshop terrain: a charming 2-tile-wide curved
-    /// river across the bottom-left corner bordered by soft meadow grass, plus a few
-    /// sparse harvestable stone outcrops and iron-bearing boulders on the open floor.
+    /// Deterministically seed natural workshop terrain: a gently meandering river
+    /// flowing south-east across the lower-left/lower side down to `bottom_y` (left
+    /// of `zones.build_log`), bordered by generous 2–3 tile grassy banks on both sides,
+    /// plus sparse harvestable stone outcrops and iron-bearing boulders on the open floor.
     pub fn seed_natural_terrain(&mut self) {
         let (eff_w, eff_h) = self.active_bounds();
         let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
 
-        // 1. Curved bottom-left river (`Water`, 2 tiles wide) + grassy inner & outer banks.
+        // 1. Gently meandering south-east river (`Water`) + wide grassy meadow banks (`Grass`).
         if eff_w >= 36 && bottom >= 14 {
-            let y_lo = bottom.saturating_sub(9).max(1);
-            let x_hi = 11u16.min(eff_w);
-            for y in y_lo..bottom {
-                for x in 0..x_hi {
+            let bottom_y = bottom.saturating_sub(1);
+            let span_y = if bottom >= 26 { 8u16 } else { 6u16 };
+            let y_start = bottom_y.saturating_sub(span_y).max(1);
+            let actual_span = bottom_y.saturating_sub(y_start).max(1);
+            let max_end_x = self
+                .zones
+                .build_log
+                .map_or(eff_w.saturating_sub(5), |bl| bl.x.saturating_sub(4))
+                .min(eff_w.saturating_sub(3));
+            let end_x = ((u32::from(eff_w) * 38) / 100)
+                .min(u32::from(max_end_x))
+                .max(8) as u16;
+
+            // Normalized south-east meander profile (`-\`, `\`, `|`, `\`, `--`, `\`, `\`).
+            const PROFILE: [u16; 10] = [0, 14, 22, 26, 30, 44, 66, 80, 90, 100];
+            let interp_pct = |i: u16, total: u16| -> u16 {
+                let scaled = u32::from(i) * 9;
+                let seg = (scaled / u32::from(total)) as usize;
+                let rem = scaled % u32::from(total);
+                let p0 = u32::from(PROFILE[seg.min(9)]);
+                let p1 = u32::from(PROFILE[(seg + 1).min(9)]);
+                (p0 + ((p1 - p0) * rem) / u32::from(total)) as u16
+            };
+
+            let mut water_cells: Vec<Pos> = Vec::new();
+            let mut row_left: Vec<Option<u16>> = vec![None; usize::from(eff_h)];
+            for step in 0..=actual_span {
+                let y = y_start.saturating_add(step);
+                let x0 = ((u32::from(interp_pct(step, actual_span + 1)) * u32::from(end_x)) / 100)
+                    as u16;
+                let mut x1 = ((u32::from(interp_pct(step + 1, actual_span + 1)) * u32::from(end_x))
+                    / 100) as u16;
+                // Keep every row at least 2 tiles wide (and overlapping prior row by >=1 tile
+                // so workers can never squeeze diagonally through unbridged water!).
+                if x1 < x0.saturating_add(1) {
+                    x1 = x0.saturating_add(1);
+                }
+                let x1 = x1.min(max_end_x);
+                let x0 = x0.min(x1.saturating_sub(1));
+                row_left[usize::from(y)] = Some(x0);
+                for x in x0..=x1 {
                     let p = Pos::new(x, y);
                     if self.zones.living.contains(p)
-                        || self.zones.grove.contains(p)
+                        || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    {
+                        continue;
+                    }
+                    if let Some(c) = self.cell_mut(p)
+                        && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
+                    {
+                        c.surface = SurfaceTile::Water;
+                        water_cells.push(p);
+                    }
+                }
+            }
+
+            // Generous 2–3 tile grassy meadow banks on BOTH sides of the meandering river,
+            // plus the cozy inner south-west corner bank.
+            let grass_y_lo = y_start.saturating_sub(3).max(1);
+            let grass_x_hi = end_x.saturating_add(4).min(eff_w);
+            for y in grass_y_lo..bottom {
+                for x in 0..grass_x_hi {
+                    let p = Pos::new(x, y);
+                    if self.zones.living.contains(p)
                         || self.zones.build_log.is_some_and(|bl| bl.contains(p))
                         || !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
                     {
                         continue;
                     }
-                    let dx = u32::from(x);
-                    let dy = u32::from(bottom.saturating_sub(1).saturating_sub(y));
-                    let r2 = dx * dx + dy * dy;
-                    let tile = if (20..=44).contains(&r2) {
-                        SurfaceTile::Water
-                    } else if r2 < 20 || (45..=68).contains(&r2) {
-                        SurfaceTile::Grass
-                    } else {
-                        continue;
-                    };
-                    if let Some(c) = self.cell_mut(p) {
-                        c.surface = tile;
+                    let near_river = water_cells
+                        .iter()
+                        .any(|w| p.x.abs_diff(w.x) <= 3 && p.y.abs_diff(w.y) <= 2);
+                    let in_inner_corner = y >= y_start.saturating_add(1)
+                        && row_left[usize::from(y)].is_some_and(|lx| x < lx);
+                    if (near_river || in_inner_corner)
+                        && let Some(c) = self.cell_mut(p)
+                    {
+                        c.surface = SurfaceTile::Grass;
                     }
                 }
             }
@@ -1038,6 +1093,24 @@ impl World {
                     && is_walkable_bank(bot)
                 {
                     return Some(vec![w1, w2]);
+                }
+            }
+        }
+        // Fallback: 3-tile horizontal crossing on wider bends, or 1-tile vertical crossing.
+        for y in (2..eff_h.saturating_sub(2)).rev() {
+            for x in 1..eff_w.saturating_sub(4) {
+                let left = Pos::new(x - 1, y);
+                let w1 = Pos::new(x, y);
+                let w2 = Pos::new(x + 1, y);
+                let w3 = Pos::new(x + 2, y);
+                let right = Pos::new(x + 3, y);
+                if is_walkable_bank(left)
+                    && is_open_water(w1)
+                    && is_open_water(w2)
+                    && is_open_water(w3)
+                    && is_walkable_bank(right)
+                {
+                    return Some(vec![w1, w2, w3]);
                 }
             }
         }
@@ -1152,67 +1225,119 @@ impl World {
         None
     }
 
-    /// Find an empty planting cell inside `zones.grove` (spaced `dx >= 3, dy >= 2` in
-    /// `GridScale::Spacious` so lush `3×2` multi-tile mature trees never overlap, and
-    /// `1×1` staggered checkerboard in `GridScale::Compact`).
+    /// Find an open planting cell anywhere along the grassy riverbank or `zones.grove`
+    /// (spaced `dx >= 3 || dy >= 2` in `GridScale::Spacious` for `3×2` mature trees, and
+    /// `dx >= 2 || dy >= 1` in `GridScale::Compact`), while reserving 1 open bank tile
+    /// for swimming/bridge crossings and only picking inner-bank grass once a bridge exists.
     pub fn find_grove_plant_pos(&self) -> Option<Pos> {
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
         let g = self.zones.grove;
-        let y_hi = g.bottom().min(self.height);
-        let x_hi = g.right().min(self.width);
-        let is_plantable = |p: Pos| {
-            !self.zones.living.contains(p)
+
+        let mut existing_trees: Vec<Pos> = Vec::new();
+        let mut row_water_left: Vec<Option<u16>> = vec![None; usize::from(eff_h)];
+        let mut has_bridge = false;
+        for y in 1..eff_h {
+            for x in 0..eff_w {
+                let p = Pos::new(x, y);
+                match self.cell(p).map(|c| c.surface) {
+                    Some(SurfaceTile::Tree { .. }) => existing_trees.push(p),
+                    Some(SurfaceTile::Water) => {
+                        let slot = &mut row_water_left[usize::from(y)];
+                        *slot = Some(slot.map_or(x, |cur| cur.min(x)));
+                    }
+                    Some(SurfaceTile::Bridge { .. }) => has_bridge = true,
+                    _ => {}
+                }
+            }
+        }
+
+        // Reserve 1 bank tile beside the bridge span / swim spot so Isako always has
+        // clear access to step onto a bridge or wade in for a swim!
+        let reserved_bank: Option<Pos> = self.find_swim_water_tile().and_then(|wp| {
+            Dir::ALL
+                .into_iter()
+                .filter_map(|d| wp.step(d, eff_w, eff_h))
+                .find(|&adj| {
+                    matches!(
+                        self.cell(adj).map(|c| c.surface),
+                        Some(SurfaceTile::Grass | SurfaceTile::Empty)
+                    ) && row_water_left[usize::from(adj.y)].is_none_or(|lx| adj.x >= lx)
+                })
+        });
+
+        let spacing_ok = |p: Pos| -> bool {
+            if self.scale == GridScale::Spacious {
+                !existing_trees
+                    .iter()
+                    .any(|t| p.x.abs_diff(t.x) < 3 && p.y.abs_diff(t.y) < 2)
+            } else {
+                !existing_trees
+                    .iter()
+                    .any(|t| p.x.abs_diff(t.x) < 2 && p.y.abs_diff(t.y) < 1)
+            }
+        };
+
+        let min_y = if self.scale == GridScale::Spacious {
+            2
+        } else {
+            1
+        };
+        let min_x = if self.scale == GridScale::Spacious {
+            1
+        } else {
+            0
+        };
+        let max_x = if self.scale == GridScale::Spacious {
+            eff_w.saturating_sub(1)
+        } else {
+            eff_w
+        };
+
+        let is_legal_base = |p: Pos| -> bool {
+            p.y >= min_y
+                && p.y < bottom
+                && p.x >= min_x
+                && p.x < max_x
+                && Some(p) != reserved_bank
+                && !self.zones.living.contains(p)
                 && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
                 && !self.ghosts.contains_key(&p)
-                && matches!(
-                    self.cell(p).map(|c| c.surface),
-                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
-                )
+                && spacing_ok(p)
         };
-        if self.scale == GridScale::Spacious {
-            let mut existing_trees: Vec<Pos> = Vec::new();
-            for y in 1..self.height {
-                for x in 0..self.width {
-                    let p = Pos::new(x, y);
-                    if matches!(
-                        self.cell(p).map(|c| c.surface),
-                        Some(SurfaceTile::Tree { .. })
-                    ) {
-                        existing_trees.push(p);
-                    }
-                }
-            }
-            for y in g.y.max(2)..y_hi {
-                for x in g.x.max(1)..x_hi.saturating_sub(1).max(g.x.max(1)) {
-                    let p = Pos::new(x, y);
-                    if !is_plantable(p) {
-                        continue;
-                    }
-                    let too_close = existing_trees
-                        .iter()
-                        .any(|t| p.x.abs_diff(t.x) < 3 && p.y.abs_diff(t.y) < 2);
-                    if !too_close {
-                        return Some(p);
-                    }
-                }
-            }
-            return None;
-        }
-        // Compact 1×1: staggered checkerboard spacing inside grove.
-        for y in g.y.max(1)..y_hi {
-            for x in g.x..x_hi {
-                if (x + y) % 2 != 0 {
+
+        // Pass 1: Reachable outer-bank `Grass` along the entire meandering river
+        // (and both banks once a Wooden Bridge spans the river!).
+        for y in min_y..bottom {
+            for x in min_x..max_x {
+                let p = Pos::new(x, y);
+                if !is_legal_base(p) {
                     continue;
                 }
-                let p = Pos::new(x, y);
-                if is_plantable(p) {
-                    return Some(p);
+                if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Grass)) {
+                    continue;
                 }
+                let on_inner_bank = row_water_left[usize::from(y)].is_some_and(|lx| x < lx);
+                if on_inner_bank && !has_bridge {
+                    continue;
+                }
+                return Some(p);
             }
         }
-        for y in g.y.max(1)..y_hi {
-            for x in g.x..x_hi {
+
+        // Pass 2: Any open `Empty | Grass` cell inside `zones.grove` along the riverbank.
+        let y_hi = g.bottom().min(bottom);
+        let x_hi = g.right().min(max_x);
+        for y in g.y.max(min_y)..y_hi {
+            for x in g.x.max(min_x)..x_hi {
                 let p = Pos::new(x, y);
-                if is_plantable(p) {
+                if !is_legal_base(p) {
+                    continue;
+                }
+                if matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
+                ) {
                     return Some(p);
                 }
             }

@@ -811,6 +811,7 @@ pub fn real_ui() -> Ui {
         Settings {
             username: Some("kim".into()),
             password: Some("test".into()),
+            houseguest_mode: crate::config::HouseguestMode::Classic,
             houseguest: Houseguest::After(DELAY),
             // A visitor: a resident keeps out of the focused pane, and
             // the chat is focused.

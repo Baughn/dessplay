@@ -6219,6 +6219,7 @@ mod tests {
         };
         let ui = |blocked: bool, resident: bool| {
             let mut ui = ui_with_view(state(blocked));
+            ui.settings.houseguest_mode = crate::config::HouseguestMode::Classic;
             ui.settings.houseguest_resident = resident;
             ui.snapshot.peers = vec![peer_info("kim", dessplay_core::net::Presence::Present)];
             ui

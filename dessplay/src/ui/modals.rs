@@ -5588,8 +5588,8 @@ mod tests {
         );
         assert_eq!(
             modal.form.model.settings.houseguest_mode,
-            crate::config::HouseguestMode::Classic,
-            "initial default stays Osaka"
+            crate::config::HouseguestMode::FactoryOnPlay,
+            "default houseguest mode is Isako (while playing)"
         );
         assert!(
             modal
@@ -5600,7 +5600,26 @@ mod tests {
         );
         assert_eq!(
             modal.form.model.settings.houseguest_mode,
-            crate::config::HouseguestMode::FactoryOnPlay
+            crate::config::HouseguestMode::FactoryAlways
+        );
+        // Cycle through Off -> Classic to exercise Osaka's controls.
+        assert!(
+            modal
+                .form
+                .model
+                .apply(&SettingId::HouseguestMode, FormEdit::Cycle)
+                .is_ok()
+        );
+        assert!(
+            modal
+                .form
+                .model
+                .apply(&SettingId::HouseguestMode, FormEdit::Cycle)
+                .is_ok()
+        );
+        assert_eq!(
+            modal.form.model.settings.houseguest_mode,
+            crate::config::HouseguestMode::Classic
         );
         assert!(
             modal.form.model.settings.houseguest_resident,
