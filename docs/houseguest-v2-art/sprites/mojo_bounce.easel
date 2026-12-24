@@ -1,29 +1,27 @@
-# Mojo bounce (32x32): small, fuzzy, spherical blob of darkness mid-hop with bright glowing eyes!
+# Mojo bounce (32x32): airborne, slightly vertically stretched dark fuzzy balloon mid-bounce with bright expressionless round glowing eyes!
 layer name=fig
-# Subtle hop shadow on floor
-fill in=ellipse(16.0,29.0,5.8,1.5) color=$mshade alpha=0.65
-# Tiny detached drifting fuzz motes around the fluffy sphere
-fill in=circle(4.6,9.8,1.0) color=$mfuzzL
-fill in=circle(4.6,9.8,0.5) color=$mdark
-fill in=circle(27.6,10.6,1.1) color=$mfuzzL
-fill in=circle(27.6,10.6,0.6) color=$mdark
-fill in=circle(4.2,21.2,0.9) color=$mfuzz
-fill in=circle(27.8,21.8,0.9) color=$mfuzz
-# Fine organic multi-tuft fuzzy silhouette (20 delicate irregular fluff spikes around a dark sphere!)
-set fuzz1=poly(16.0,4.5;17.8,6.8;19.8,5.0;20.8,7.6;23.4,6.6;23.4,9.4;26.2,9.6;25.0,12.2;27.8,13.6;25.6,15.6;28.0,17.8;25.2,19.2;26.8,21.8;23.8,22.4;24.2,25.0;21.2,24.4;20.4,26.8;18.0,25.4;16.0,27.2;14.0,25.4;11.6,26.8;10.8,24.4;7.8,25.0;8.2,22.4;5.2,21.8;6.8,19.2;4.0,17.8;6.4,15.6;4.2,13.6;7.0,12.2;5.8,9.6;8.6,9.4;8.6,6.6;11.2,7.6;12.2,5.0;14.2,6.8)
+# Tiny detached drifting fuzz motes trailing the upward hop
+fill in=circle(4.2,8.8,0.9) color=$mfuzzL
+fill in=circle(4.2,8.8,0.45) color=$mdark
+fill in=circle(27.8,9.6,1.0) color=$mfuzzL
+fill in=circle(27.8,9.6,0.5) color=$mdark
+fill in=circle(4.6,22.2,0.8) color=$mfuzz
+fill in=circle(27.4,22.6,0.8) color=$mfuzz
+# Fine organic multi-tuft fuzzy silhouette (slightly vertically stretched airborne balloon, floating above baseline)
+set fuzz1=poly(16.0,2.2;17.6,4.7;19.5,2.7;20.4,5.6;22.7,4.5;22.7,7.5;25.3,7.7;24.2,10.6;26.7,12.1;24.7,14.3;26.9,16.7;24.4,18.2;25.8,21.0;23.1,21.7;23.5,24.5;20.7,23.9;20.0,26.5;17.8,25.0;16.0,26.9;14.2,25.0;12.0,26.5;11.3,23.9;8.5,24.5;8.9,21.7;6.2,21.0;7.6,18.2;5.1,16.7;7.3,14.3;5.3,12.1;7.8,10.6;6.7,7.7;9.3,7.5;9.3,4.5;11.6,5.6;12.5,2.7;14.4,4.7)
 fill in=$fuzz1 color=$mfuzz
 # Subtle top moonlit fuzz rim on upper tufts so silhouette pops crisply on #1e2127
-set topfuzz=poly(16.0,4.5;17.8,6.8;19.8,5.0;20.8,7.6;23.4,6.6;23.4,9.4;26.2,9.6;25.0,12.2;27.8,13.6;24.2,13.2;22.4,10.4;19.4,8.6;16.0,8.0;12.6,8.6;9.6,10.4;7.8,13.2;4.2,13.6;7.0,12.2;5.8,9.6;8.6,9.4;8.6,6.6;11.2,7.6;12.2,5.0;14.2,6.8)
+set topfuzz=poly(16.0,2.2;17.6,4.7;19.5,2.7;20.4,5.6;22.7,4.5;22.7,7.5;25.3,7.7;24.2,10.6;26.7,12.1;23.5,11.7;21.8,8.6;19.1,6.7;16.0,6.0;12.9,6.7;10.2,8.6;8.5,11.7;5.3,12.1;7.8,10.6;6.7,7.7;9.3,7.5;9.3,4.5;11.6,5.6;12.5,2.7;14.4,4.7)
 fill in=$topfuzz color=$mfuzzL
-# Tighter dark charcoal-void tuft ring inset slightly so the fuzz stays genuinely DARK, not thick grey!
-set fuzz2=poly(17.0,6.2;18.8,7.6;21.2,7.2;22.2,9.4;24.8,10.2;24.4,12.8;26.6,14.6;24.8,16.8;26.2,19.4;23.8,20.8;23.8,23.2;21.0,23.2;19.6,25.4;17.4,24.4;16.0,25.8;14.6,24.4;12.4,25.4;11.0,23.2;8.2,23.2;8.2,20.8;5.8,19.4;7.2,16.8;5.4,14.6;7.6,12.8;7.2,10.2;9.8,9.4;10.8,7.2;13.2,7.6;15.0,6.2)
+# Tighter dark charcoal-void tuft ring inset slightly so the fuzz stays genuinely DARK
+set fuzz2=poly(16.9,4.0;18.5,5.6;20.7,5.1;21.6,7.5;24.0,8.4;23.6,11.2;25.6,13.2;24.0,15.6;25.3,18.4;23.1,19.9;23.1,22.6;20.6,22.6;19.3,25.0;17.3,23.9;16.0,25.4;14.7,23.9;12.7,25.0;11.4,22.6;8.9,22.6;8.9,19.9;6.7,18.4;8.0,15.6;6.4,13.2;8.4,11.2;8.0,8.4;10.4,7.5;11.3,5.1;13.5,5.6;15.1,4.0)
 fill in=$fuzz2 color=$mdarkM
-# Deep pitch-black spherical void core (darker than #1e2127!)
-fill in=circle(16.0,15.8,9.0) color=$mdark
-# BRIGHT GLOWING EYES emerging cleanly out of pure darkness!
-fill in=circle(12.2,15.4,3.4) color=$meyeG alpha=0.30
-fill in=circle(19.8,15.4,3.4) color=$meyeG alpha=0.30
-fill in=ellipse(12.2,15.4,2.1,2.5) color=$meye
-fill in=ellipse(19.8,15.4,2.1,2.5) color=$meye
-fill in=ellipse(12.2,15.4,1.2,1.7) color=$meyeC
-fill in=ellipse(19.8,15.4,1.2,1.7) color=$meyeC
+# Deep pitch-black slightly vertically stretched spherical void core
+fill in=ellipse(16.0,14.5,8.2,9.8) color=$mdark
+# Identical expressionless bright round glowing eyes (slightly higher on the stretched body)
+fill in=circle(12.4,13.7,3.3) color=$meyeG alpha=0.30
+fill in=circle(19.6,13.7,3.3) color=$meyeG alpha=0.30
+fill in=ellipse(12.4,13.7,2.0,2.5) color=$meye
+fill in=ellipse(19.6,13.7,2.0,2.5) color=$meye
+fill in=ellipse(12.4,13.7,1.1,1.7) color=$meyeC
+fill in=ellipse(19.6,13.7,1.1,1.7) color=$meyeC

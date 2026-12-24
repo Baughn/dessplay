@@ -174,6 +174,7 @@ pub(crate) struct LivingCanvasKey {
     pub has_workbench: bool,
     pub isako: Option<(LivingPose, u8, u8)>,
     pub mojos: Vec<(LivingPose, u8, u8)>,
+    pub mojo_bounce_phase: bool,
     pub tv_frame: u8,
     pub cols: u16,
     pub rows: u16,
@@ -226,7 +227,7 @@ impl LivingCanvasKey {
                 (w.living_pose, xp, yp)
             });
 
-        let mojos = out
+        let mojos: Vec<(LivingPose, u8, u8)> = out
             .workers
             .iter()
             .filter(|w| w.kind == WorkerKind::Mojo && w.in_living)
@@ -235,6 +236,10 @@ impl LivingCanvasKey {
                 (w.living_pose, xp, yp)
             })
             .collect();
+        let has_bouncing_mojo = mojos
+            .iter()
+            .any(|(pose, _, _)| matches!(pose, LivingPose::MojoTreat | LivingPose::MojoBounce));
+        let mojo_bounce_phase = has_bouncing_mojo && ((sim.world.tick / 2) & 1) == 1;
 
         Self {
             room_tier: out.telemetry.room_tier,
@@ -242,6 +247,7 @@ impl LivingCanvasKey {
             has_workbench,
             isako,
             mojos,
+            mojo_bounce_phase,
             tv_frame,
             cols,
             rows,
@@ -430,17 +436,38 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
         blit_scaled(&mut canvas, img, 0.20, 0.96, scale);
     }
 
-    // Layer 3: In-living Mojos.
+    // Layer 3: In-living Mojos (balloon squash-and-stretch bounce in place).
     for (idx, &(pose, xp, yp)) in key.mojos.iter().enumerate() {
-        let img = sprites.mojo(pose);
-        let (ax, ay) = match pose {
-            LivingPose::MojoSleep => (0.20 + idx as f32 * 0.08, 0.95),
+        let (img, ax, ay, y_lift_px) = match pose {
+            LivingPose::MojoSleep => (
+                sprites.mojo(LivingPose::MojoSleep),
+                0.20 + idx as f32 * 0.08,
+                0.95,
+                0i64,
+            ),
+            LivingPose::MojoTreat | LivingPose::MojoBounce => {
+                let ax = (f32::from(xp) / 100.0).clamp(0.14, 0.86);
+                let ay = (0.68 + (f32::from(yp) / 100.0) * 0.26).clamp(0.68, 0.96);
+                if key.mojo_bounce_phase {
+                    let lift = if pose == LivingPose::MojoTreat { 5 } else { 4 };
+                    (
+                        sprites.mojo(LivingPose::MojoBounce),
+                        ax,
+                        ay,
+                        (lift as f32 * scale).round() as i64,
+                    )
+                } else {
+                    (sprites.mojo(LivingPose::MojoTreat), ax, ay, 0)
+                }
+            }
             _ => (
+                sprites.mojo(pose),
                 (f32::from(xp) / 100.0).clamp(0.14, 0.86),
                 (0.68 + (f32::from(yp) / 100.0) * 0.26).clamp(0.68, 0.96),
+                0,
             ),
         };
-        blit_scaled(&mut canvas, img, ax, ay, scale);
+        blit_scaled_lift(&mut canvas, img, ax, ay, scale, y_lift_px);
     }
 
     // Layer 4: In-living Isako (drawn on top of furniture & Mojos).
@@ -523,12 +550,23 @@ fn blit_scaled(
     bottom_y_frac: f32,
     scale: f32,
 ) {
+    blit_scaled_lift(canvas, sprite, center_x_frac, bottom_y_frac, scale, 0);
+}
+
+fn blit_scaled_lift(
+    canvas: &mut RgbaImage,
+    sprite: &RgbaImage,
+    center_x_frac: f32,
+    bottom_y_frac: f32,
+    scale: f32,
+    y_lift_px: i64,
+) {
     let (cw, ch) = canvas.dimensions();
     let (sw, sh) = sprite.dimensions();
     let tw = ((sw as f32 * scale).round() as u32).max(1);
     let th = ((sh as f32 * scale).round() as u32).max(1);
     let x = ((cw as f32 * center_x_frac).round() as i64) - (i64::from(tw) / 2);
-    let y = ((ch as f32 * bottom_y_frac).round() as i64) - i64::from(th);
+    let y = ((ch as f32 * bottom_y_frac).round() as i64) - i64::from(th) - y_lift_px;
     if tw == sw && th == sh {
         overlay(canvas, sprite, x, y);
     } else {
@@ -555,8 +593,9 @@ pub fn export_sanctum_preview_png(path: &Path) -> Result<(), String> {
         isako: Some((LivingPose::Sofa, 65, 80)),
         mojos: vec![
             (LivingPose::MojoSleep, 20, 90),
-            (LivingPose::MojoBounce, 48, 82),
+            (LivingPose::MojoTreat, 48, 82),
         ],
+        mojo_bounce_phase: true,
         tv_frame: 1,
         cols: 48,
         rows: 12,
