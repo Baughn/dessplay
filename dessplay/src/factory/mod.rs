@@ -103,6 +103,25 @@ pub struct WorkerView {
     pub busy: bool,
 }
 
+/// Compact workshop stock summary for HUD telemetry (`W:12 L:4 24c` + active buff).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StockSummary {
+    /// Total wood logs across workers, crates, outputs, and floor piles.
+    pub wood: u32,
+    /// Total wood planks across workers, crates, outputs, and floor piles.
+    pub planks: u32,
+    /// Total leather across workers, crates, outputs, and floor piles.
+    pub leather: u32,
+    /// Total sail cloth across workers, crates, outputs, and floor piles.
+    pub sail_cloth: u32,
+    /// Total `credit_scrip` held.
+    pub credits: u32,
+    /// Active trees planted in the Timber Grove.
+    pub trees: u16,
+    /// Active provision focus buff label (e.g. `"Canned Coffee"`), if any.
+    pub active_provision: Option<String>,
+}
+
 /// Read-only output returned by [`FactorySim::step`] for `ui/factory_view/`.
 #[derive(Clone, Debug)]
 pub struct SimOutput {
@@ -448,6 +467,28 @@ impl FactorySim {
         &self.world.recent_builds
     }
 
+    /// Compact key-resource stock summary for the workshop HUD (`W:12 L:4 24c`).
+    pub fn stock_summary(&self) -> StockSummary {
+        let q = |id: ItemId| -> u32 {
+            crate::factory::brain::total_available_stock(
+                &self.catalog,
+                &self.world,
+                &self.brain.workers,
+                id,
+            )
+            .min(u64::from(u32::MAX)) as u32
+        };
+        StockSummary {
+            wood: q(self.catalog.wood_log_item),
+            planks: q(self.catalog.wood_plank_item),
+            leather: q(self.catalog.leather_item),
+            sail_cloth: q(self.catalog.sail_cloth_item),
+            credits: q(self.catalog.credit_item),
+            trees: self.world.tree_count() as u16,
+            active_provision: self.world.active_provision_name.clone(),
+        }
+    }
+
     /// Read-only access to active surface world ghosts (for `ui/factory_view/` chalk overlay).
     pub fn ghosts(&self) -> &BTreeMap<Pos, GhostOp> {
         &self.world.ghosts
@@ -627,6 +668,8 @@ impl FactorySim {
                                     | crate::factory::brain::Task::HandCraft { .. }
                                     | crate::factory::brain::Task::PlaceGhost { .. }
                                     | crate::factory::brain::Task::RemoveEntity { .. }
+                                    | crate::factory::brain::Task::TendTree { .. }
+                                    | crate::factory::brain::Task::Trade { .. }
                             )
                         ),
                 }

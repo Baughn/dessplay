@@ -9,6 +9,14 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-24
+
+- Added: Isako's Workshop now grows a timber grove from periods (`.`) mined
+  out of upper-third chat, mills planks for wooden windmills, cogwheels,
+  crates, and furniture, and runs an early Trade Post to sell surplus goods
+  for scrip and import leather and sail cloth—alongside multi-machine scaling,
+  provisions buffs, live crate fill bars, and compact stock telemetry.
+
 ## 2026-12-23
 
 - Added: Opt-in Houseguest v2 ("Isako's Workshop") mode in Settings →

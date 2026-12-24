@@ -18,6 +18,7 @@ struct Palette {
     truecolor: bool,
     floor_bg: Color,
     living_bg: Color,
+    grove_bg: Color,
     belt_bg: Color,
     header_bg: Color,
     frame_t1: Color,
@@ -27,6 +28,9 @@ struct Palette {
     shaft_live: Color,
     belt_t1: Color,
     belt_t3: Color,
+    tree_sprout: Color,
+    tree_sapling: Color,
+    tree_mature: Color,
     chalk: Color,
     compile_flash: Color,
     hair: Color,
@@ -44,6 +48,7 @@ impl Palette {
                 truecolor: true,
                 floor_bg: crate::ui::theme::TRUECOLOR_BACKGROUND,
                 living_bg: Color::Rgb(22, 27, 34),
+                grove_bg: Color::Rgb(15, 22, 18),
                 belt_bg: Color::Rgb(22, 27, 34),
                 header_bg: Color::Rgb(20, 25, 33),
                 frame_t1: Color::Rgb(110, 118, 129),
@@ -53,6 +58,9 @@ impl Palette {
                 shaft_live: Color::Rgb(176, 136, 62),
                 belt_t1: Color::Rgb(92, 104, 120),
                 belt_t3: Color::Rgb(210, 170, 75),
+                tree_sprout: Color::Rgb(86, 140, 86),
+                tree_sapling: Color::Rgb(63, 185, 80),
+                tree_mature: Color::Rgb(126, 231, 135),
                 chalk: Color::Rgb(88, 166, 255),
                 compile_flash: Color::Rgb(121, 192, 255),
                 hair: Color::Rgb(95, 86, 112),
@@ -67,6 +75,7 @@ impl Palette {
                 truecolor: false,
                 floor_bg: Color::Reset,
                 living_bg: Color::Reset,
+                grove_bg: Color::Reset,
                 belt_bg: Color::Reset,
                 header_bg: Color::Reset,
                 frame_t1: Color::Gray,
@@ -76,6 +85,9 @@ impl Palette {
                 shaft_live: Color::Yellow,
                 belt_t1: Color::DarkGray,
                 belt_t3: Color::Yellow,
+                tree_sprout: Color::Green,
+                tree_sapling: Color::Green,
+                tree_mature: Color::LightGreen,
                 chalk: Color::Cyan,
                 compile_flash: Color::LightCyan,
                 hair: Color::White,
@@ -202,16 +214,28 @@ pub(crate) fn paint_workshop(
     let tick_phase = (sim.world.tick & 1) == 1;
     let any_rpm = out.telemetry.total_supply_su > 0 && !out.telemetry.any_overstressed;
 
-    // 1. Opaque backdrop fill (workshop slate vs slightly warmer Living Space).
+    // 1. Opaque backdrop fill (workshop slate vs Living Space vs Timber Grove).
     let living = out.zones.living;
+    let grove = out.zones.grove;
+    let max_rpm_tier = sim
+        .world
+        .networks
+        .iter()
+        .filter(|n| n.supply_su > 0 && !n.overstressed)
+        .map(|n| n.rpm_tier)
+        .max()
+        .unwrap_or(1);
     for row in 0..canvas.height {
         let sy = canvas.top().saturating_add(row);
         for col in 0..canvas.width {
             let sx = canvas.left().saturating_add(col);
+            let p = Pos::new(col, row);
             let bg = if row == 0 {
                 pal.header_bg
-            } else if living.contains(Pos::new(col, row)) {
+            } else if living.contains(p) {
                 pal.living_bg
+            } else if grove.contains(p) {
+                pal.grove_bg
             } else {
                 pal.floor_bg
             };
@@ -229,19 +253,19 @@ pub(crate) fn paint_workshop(
     }
 
     // 2. Underfloor kinetic shafts (visible on empty floor cells; belts draw over).
-    paint_shafts(buf, sim, canvas, focus_punch, &pal, tick_phase, any_rpm);
+    paint_shafts(buf, sim, canvas, focus_punch, &pal, any_rpm, max_rpm_tier);
 
     // 3. Living Space enclosure, threshold hatch, and owned slot props.
     paint_living_space(buf, sim, out, canvas, focus_punch, &pal);
 
-    // 4. Surface logistics (belts, splitters, tunnels, floor piles + moving items).
-    paint_logistics(buf, sim, canvas, focus_punch, &pal, tick_phase);
+    // 4. Surface logistics (belts, splitters, tunnels, floor piles, trees + moving items).
+    paint_logistics(buf, sim, canvas, focus_punch, &pal, max_rpm_tier);
 
     // 5. Chalk blueprint ghosts (revealed progressively by chalk_revealed cursor).
     paint_ghosts(buf, sim, canvas, focus_punch, &pal);
 
-    // 6. Placed machines (2-frame 4 Hz animation, fault badges).
-    paint_machines(buf, sim, canvas, focus_punch, &pal, tick_phase);
+    // 6. Placed machines (RPM-scaled animation, live crate fill bars, fault badges).
+    paint_machines(buf, sim, canvas, focus_punch, &pal);
 
     // 7. Workers: Isako (2×2 upright forward-looking, omitted here while invading chat) + Mojos (1×1).
     paint_workers(
@@ -256,12 +280,12 @@ pub(crate) fn paint_workshop(
         isako_facing_left,
     );
 
-    // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks).
+    // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks, trade parcels).
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
     // 9. Compact top header, bottom-right `Recent` constructions pane,
     // consistent bottom grumble bar (` > isako: ... `), and `[ Slipstream Comms ]` footer.
-    paint_header(buf, out, canvas, focus_punch, &pal);
+    paint_header(buf, sim, out, canvas, focus_punch, &pal);
     let comms = sim.slipstream_comms();
     let comms_h: u16 = if !comms.is_empty() && canvas.height >= 10 {
         let max_body = if canvas.height >= 28 { 2 } else { 1 };
@@ -292,13 +316,27 @@ fn paint_shafts(
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
-    tick_phase: bool,
     any_rpm: bool,
+    max_rpm_tier: u8,
 ) {
     let fg = if any_rpm {
-        pal.shaft_live
+        if max_rpm_tier >= 3 {
+            pal.frame_t3
+        } else {
+            pal.shaft_live
+        }
     } else {
         pal.shaft_idle
+    };
+    let fast_phase = if max_rpm_tier >= 2 {
+        (sim.world.tick & 1) == 1
+    } else {
+        ((sim.world.tick / 2) & 1) == 1
+    };
+    let mods = if any_rpm && max_rpm_tier >= 3 {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
     };
     let max_y = canvas.height.min(sim.world.height);
     let max_x = canvas.width.min(sim.world.width);
@@ -310,14 +348,26 @@ fn paint_shafts(
             if let KineticTile::Shaft { horiz, vert, .. } = cell.kinetic {
                 let ch = match (horiz, vert) {
                     (true, true) => {
-                        if any_rpm && tick_phase {
+                        if any_rpm && fast_phase {
                             'x'
                         } else {
                             '+'
                         }
                     }
-                    (true, false) => '╌',
-                    (false, true) => '╎',
+                    (true, false) => {
+                        if any_rpm && max_rpm_tier >= 3 && fast_phase {
+                            '─'
+                        } else {
+                            '╌'
+                        }
+                    }
+                    (false, true) => {
+                        if any_rpm && max_rpm_tier >= 3 && fast_phase {
+                            '│'
+                        } else {
+                            '╎'
+                        }
+                    }
                     (false, false) => '·',
                 };
                 paint_cell(
@@ -327,7 +377,7 @@ fn paint_shafts(
                     ch,
                     fg,
                     pal.floor_bg,
-                    Modifier::empty(),
+                    mods,
                     focus_punch,
                 );
             }
@@ -513,8 +563,14 @@ fn paint_logistics(
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
-    tick_phase: bool,
+    max_rpm_tier: u8,
 ) {
+    let tick_phase = if max_rpm_tier >= 2 {
+        (sim.world.tick & 1) == 1
+    } else {
+        ((sim.world.tick / 2) & 1) == 1
+    };
+    let grove = sim.world.zones.grove;
     let max_y = canvas.height.min(sim.world.height);
     let max_x = canvas.width.min(sim.world.width);
     for y in 1..max_y {
@@ -634,6 +690,19 @@ fn paint_logistics(
                         focus_punch,
                     );
                 }
+                SurfaceTile::Tree { stage, .. } => {
+                    let (ch, fg, mods) = match stage {
+                        0 => (',', pal.tree_sprout, Modifier::empty()),
+                        1 => ('╽', pal.tree_sapling, Modifier::BOLD),
+                        _ => ('▓', pal.tree_mature, Modifier::BOLD),
+                    };
+                    let bg = if grove.contains(Pos::new(x, y)) {
+                        pal.grove_bg
+                    } else {
+                        pal.floor_bg
+                    };
+                    paint_cell(buf, sx, sy, ch, fg, bg, mods, focus_punch);
+                }
                 SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
             }
         }
@@ -706,7 +775,13 @@ fn paint_ghosts(
             continue;
         }
         match ghost {
-            GhostOp::BuildMachine { kind, .. } => {
+            GhostOp::BuildMachine { kind, .. } | GhostOp::UpgradeMachine { kind } => {
+                let is_upgrade = matches!(ghost, GhostOp::UpgradeMachine { .. });
+                let ghost_fg = if is_upgrade {
+                    pal.compile_flash
+                } else {
+                    pal.chalk
+                };
                 let def = sim.catalog.machine(*kind);
                 let (mw, mh) = def.effective_size(scale);
                 let art_idle = &def.effective_art(scale).idle;
@@ -750,13 +825,29 @@ fn paint_ghosts(
                             canvas.left().saturating_add(gx),
                             canvas.top().saturating_add(gy),
                             ch,
-                            pal.chalk,
+                            ghost_fg,
                             pal.floor_bg,
-                            mods,
+                            if is_upgrade {
+                                mods | Modifier::BOLD
+                            } else {
+                                mods
+                            },
                             focus_punch,
                         );
                     }
                 }
+            }
+            GhostOp::UpgradeBelt { .. } => {
+                paint_cell(
+                    buf,
+                    canvas.left().saturating_add(pos.x),
+                    canvas.top().saturating_add(pos.y),
+                    '»',
+                    pal.compile_flash,
+                    pal.floor_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
             }
             GhostOp::BuildBelt { dir, .. } => {
                 let ch = match dir {
@@ -822,8 +913,8 @@ fn paint_machines(
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
-    tick_phase: bool,
 ) {
+    const FILL_BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let scale = sim.grid_scale();
     let living = sim.world.zones.living;
     for m in sim.world.machines.values() {
@@ -835,13 +926,16 @@ fn paint_machines(
                 MachineBehavior::Generator { fueled: false, .. }
             )
             || m.fuel_ticks_left > 0;
-        let net_overstressed = sim
-            .world
-            .networks
-            .get(usize::from(m.network_id))
-            .is_some_and(|n| n.overstressed);
+        let net_info = sim.world.networks.get(usize::from(m.network_id));
+        let net_overstressed = net_info.is_some_and(|n| n.overstressed);
+        let rpm_tier = net_info.map_or(1, |n| n.rpm_tier);
+        let anim_phase = if rpm_tier >= 2 {
+            (sim.world.tick & 1) == 1
+        } else {
+            ((sim.world.tick / 2) & 1) == 1
+        };
         let art = def.effective_art(scale);
-        let art_rows = if running && tick_phase {
+        let art_rows = if running && anim_phase {
             &art.active
         } else {
             &art.idle
@@ -849,6 +943,20 @@ fn paint_machines(
         let (mw, _) = def.effective_size(scale);
         let badge_x = usize::from(mw / 2);
         let kinetic_port = def.effective_kinetic_port(scale);
+        let storage_fill = match def.behavior {
+            MachineBehavior::Storage { slots, stack_limit } => {
+                let used: u32 = m.inputs.values().copied().sum::<u32>()
+                    + m.outputs.values().copied().sum::<u32>();
+                let cap: u32 = (u32::from(slots).saturating_mul(stack_limit)).max(1);
+                let level = if used == 0 {
+                    0usize
+                } else {
+                    ((u64::from(used) * 8).div_ceil(u64::from(cap)).clamp(1, 8)) as usize
+                };
+                Some((FILL_BARS[level], used > 0))
+            }
+            _ => None,
+        };
         let fg = match item_def.tier {
             3.. => pal.frame_t3,
             2 => pal.frame_t2,
@@ -874,7 +982,17 @@ fn paint_machines(
                 let mut mods = Modifier::empty();
                 let is_kinetic_port = kinetic_port
                     .is_some_and(|p| usize::from(p.rel.0) == dx && usize::from(p.rel.1) == dy);
-                if (m.disabled || net_overstressed) && dy == 0 && dx == badge_x {
+                if let Some((fill_ch, has_items)) = storage_fill
+                    && ch == '▆'
+                {
+                    ch = fill_ch;
+                    cell_fg = if has_items { pal.chalk } else { pal.dim };
+                    mods = if has_items {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    };
+                } else if (m.disabled || net_overstressed) && dy == 0 && dx == badge_x {
                     ch = '!';
                     cell_fg = pal.fault;
                     mods = Modifier::BOLD;
@@ -883,7 +1001,11 @@ fn paint_machines(
                     mods = Modifier::BOLD;
                 } else if is_kinetic_port {
                     cell_fg = if running && !net_overstressed {
-                        pal.shaft_live
+                        if rpm_tier >= 3 {
+                            pal.frame_t3
+                        } else {
+                            pal.shaft_live
+                        }
                     } else {
                         pal.shaft_idle
                     };
@@ -1214,6 +1336,26 @@ fn paint_fx(
                     focus_punch,
                 );
             }
+            FxKind::TradeParcel { incoming, ref text } => {
+                let fg = if incoming { pal.chalk } else { pal.frame_t3 };
+                let label = format!(" {text} ");
+                let len = label.chars().count() as u16;
+                let start_x = canvas
+                    .right()
+                    .saturating_sub(len)
+                    .max(canvas.left().saturating_add(1));
+                paint_str(
+                    buf,
+                    start_x,
+                    sy,
+                    canvas.right(),
+                    &label,
+                    fg,
+                    pal.header_bg,
+                    Modifier::BOLD,
+                    focus_punch,
+                );
+            }
             FxKind::Bark { .. } => {}
         }
     }
@@ -1221,22 +1363,43 @@ fn paint_fx(
 
 fn paint_header(
     buf: &mut Buffer,
+    sim: &FactorySim,
     out: &SimOutput,
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
     let t = &out.telemetry;
+    let s = sim.stock_summary();
+    let wood_total = s.wood.saturating_add(s.planks);
+    let prov = s
+        .active_provision
+        .as_deref()
+        .map(|name| format!(" [{name}]"))
+        .unwrap_or_default();
+    let stock_seg = if canvas.width >= 60 {
+        let tree_seg = if s.trees > 0 {
+            format!(" T:{}", s.trees)
+        } else {
+            String::new()
+        };
+        format!(
+            "W:{wood_total} L:{} {}c{tree_seg}{prov}",
+            s.leather, s.credits
+        )
+    } else {
+        format!("W:{wood_total} {}c", s.credits)
+    };
     let status = if t.any_overstressed {
         format!(
-            " Isako's Workshop | T{} | ! OVERSTRESS {}/{} SU | {} ",
+            " Isako's Workshop | T{} | ! OVERSTRESS {}/{} SU | {stock_seg} | {} ",
             t.room_tier, t.total_demand_su, t.total_supply_su, t.goal
         )
     } else if let Some(bps) = t.escrow_bps
         && !t.goal.contains('%')
     {
         format!(
-            " Isako's Workshop | T{} | SU {}/{} | {} {}% ",
+            " Isako's Workshop | T{} | SU {}/{} | {stock_seg} | {} {}% ",
             t.room_tier,
             t.total_demand_su,
             t.total_supply_su,
@@ -1245,7 +1408,7 @@ fn paint_header(
         )
     } else {
         format!(
-            " Isako's Workshop | T{} | SU {}/{} | {} ",
+            " Isako's Workshop | T{} | SU {}/{} | {stock_seg} | {} ",
             t.room_tier, t.total_demand_su, t.total_supply_su, t.goal
         )
     };

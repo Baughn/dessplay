@@ -278,6 +278,27 @@ impl ChatQuarry {
         (h, w, solid, reachable)
     }
 
+    /// True iff at least one unmined cell matching `ore` exists anywhere in `incoming`.
+    pub fn has_unmined_ore(
+        &self,
+        catalog: &Catalog,
+        incoming: &[ChatScanRow],
+        ore: ItemId,
+    ) -> bool {
+        for (r_idx, row) in incoming.iter().take(self.rows.len()).enumerate() {
+            let mask = self.rows[r_idx].depleted_cols;
+            for &cell in &row.cells {
+                if cell.col >= 126 || (mask & (1u128 << cell.col)) != 0 {
+                    continue;
+                }
+                if Self::classify_cell(catalog, cell) == Some(ore) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Select an exposed-frontier chat cell for `preferred_ore`:
     /// - Only cells directly adjacent to the east-border flood-fill are mineable
     ///   (tunneling behind unmined letters is structurally unrepresentable!).

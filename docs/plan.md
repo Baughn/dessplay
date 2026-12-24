@@ -4194,6 +4194,18 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   non-CRDT `ServerControl::FactoryTraceBatch` bounded in-memory ring on
   `dessplay-rendezvous`, pre-session `dessplay --fetch-trace <user>`, and
   `dessplay/examples/factory_replay.rs` deterministic time-travel tool.
+- **Phase 2.5 (Trees, Early Trade & Marginal Scarcity Economy — implemented
+  2026-12-24, 0 protocol bump):**
+  Periods (`.`) in upper-third chat yield `tree_seed`s → physical Timber
+  Grove (`SurfaceTile::Tree` sprout/sapling/mature in `zones.grove`) →
+  `wood_log` / `wood_plank` + `Sawmill` + charcoal kiln; early `trade_post`
+  importing non-mineable `leather` (T1 belts) and `sail_cloth` (Windmill
+  sails) via `credit_scrip`; unified integer `marginal_value` scarcity
+  valuation across selling, charcoal burning, and emergency purchases;
+  multi-machine scaling (2nd Windmill, Crusher → Splitter → dual Smelters),
+  in-place `upgrade_from`, active Provisions consumption, RPM-scaled
+  cadence, trade parcel visual cues, live crate fill bars, and compact
+  stock telemetry.
 - **Phase 3 (Visual `easel` Living Space + Full `catalog.ron`, ~820 prod LOC):**
   `LivingZone` 3-stage carve-out (`Mezzanine Alcove` → `Workshop Studio` →
   `Encoder Sanctum`), cheap makeshift → mid → factory-forged slot ladder
@@ -4202,11 +4214,6 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   pre-exported `easel` PNG compositor (`< 2 MiB` RAM, zero `resvg`), diegetic
   `╠╤╣` threshold switch, and full `catalog.ron` 60–90h expansion
   (`mojo_kira_kernel_v2`, Daikoku Relay I–IV & V+) with zero engine edits.
-- **Phase 4+ (Future hooks):**
-  - Off-screen endgame destinations via the same `ProjectEscrow` +
-    `catalog.ron` + `Away` mechanism (e.g., theme park parts to visit with
-    Yasako, hiking-trail benches).
-  - **Periods → Seeds → Trees forestry chain (todo):** Periods (`.`) mined
-    from the upper third of chat yield `seed`s → Isako plants trees inside
-    the workshop to produce wood for crates and wooden furniture, or
-    sells/exports surplus seeds once she has enough trees.
+- **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
+  `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
+  to visit with Yasako, hiking-trail benches).

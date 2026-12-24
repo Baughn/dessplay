@@ -99,6 +99,26 @@ pub enum Task {
         /// Recipe to assign.
         recipe: RecipeId,
     },
+    /// Plant a `tree_seed` (`plant == true`) or chop a mature tree (`plant == false`)
+    /// inside the Timber Grove after `ticks_left` adjacent work ticks.
+    TendTree {
+        /// Target grove cell.
+        pos: Pos,
+        /// `true` to plant `1× tree_seed`, `false` to chop mature tree into `4 wood_log + 2 tree_seed`.
+        plant: bool,
+        /// Remaining adjacent work ticks (`2` plant, `4` chop).
+        ticks_left: u8,
+    },
+    /// Execute a trade at a placed `Trade Post` / `Slipstream Depot` (sell surplus
+    /// for `credit_scrip` or buy non-mineable `leather`/`sail_cloth`/provisions).
+    Trade {
+        /// Target `DepotPort` machine UID.
+        post_uid: u32,
+        /// Optional `(item, qty)` to sell for `qty * export_value` `credit_scrip`.
+        sell_item: Option<(ItemId, u32)>,
+        /// Optional market recipe (`trade` / `depot_order`) to buy with `credit_scrip`.
+        buy_recipe: Option<RecipeId>,
+    },
     /// Cozy rest / Mojo idle bounce / dumb Mojo comedy pause.
     Rest {
         /// Resting spot.
@@ -710,11 +730,27 @@ impl Brain {
             return;
         }
 
-        // 3. Pain-ROI Automation Scoring (emergently builds Smelter -> Press -> Belts -> Assembler -> Unlocked T2/T3).
+        // 3. In-place upgrade check (`upgrade_from` machines & express belts).
+        if self.queue_in_place_upgrades(catalog, world) {
+            self.mode = DirectorMode::SpeedUpMacro;
+            self.active_goal_label = "Upgrade Workshop Line".to_string();
+            return;
+        }
+
+        // 4. Pain-ROI Automation Scoring (emergently builds Smelter -> Trade Post -> Press ->
+        //    Belts -> Assembler -> 2nd Windmill / Crusher + Dual Smelters / Sawmill).
         if let Some((goal_name, nodes, nets)) =
             self.select_next_automation_blueprint(catalog, world)
         {
-            let belt_item = catalog.belt_t1_item;
+            let belt_item = if world
+                .completed_milestones
+                .iter()
+                .any(|&id| catalog.milestone(id).slug == "unlock_express_bus")
+            {
+                catalog.express_belt_item
+            } else {
+                catalog.belt_t1_item
+            };
             let report = plan_blueprint(catalog, world, nodes, &nets, belt_item);
             if report.ghosts_emitted > 0 {
                 self.mode = DirectorMode::SpeedUpMacro;
@@ -783,6 +819,13 @@ impl Brain {
             for r in catalog.recipes.iter().filter(|r| {
                 r.craft_tag == craft_tag && r.inputs.iter().all(|(id, _)| producible.contains(id))
             }) {
+                // Only consider charcoal kiln (`2 wood_log -> 1 coal`) when coal's marginal
+                // scarcity actually justifies burning wood (`mv(coal) > 2 * mv(wood_log)`).
+                if r.slug == "smelt_charcoal"
+                    && !should_burn_wood_for_charcoal(catalog, world, &self.workers)
+                {
+                    continue;
+                }
                 let hand = u64::from(r.hand_ticks.unwrap_or(999));
                 let gain = hand.saturating_sub(u64::from(r.machine_ticks));
                 let rolling = self.recent_hand_crafts.get(&r.id).copied().unwrap_or(0) + 1;
@@ -803,7 +846,78 @@ impl Brain {
             }
         }
 
-        // Also check if an existing Smelter -> Press edge needs belts routed!
+        // Build cheap 0-SU Trade Post early (right after Smelter) so leather & sail_cloth
+        // are available for Windmill and Belts!
+        if let Some(tp_id) = catalog.machine_id("trade_post")
+            && world.unlocked_machines.contains(&tp_id)
+            && world.machine_count(tp_id) == 0
+            && catalog
+                .machine_id("burner_smelter")
+                .is_some_and(|s| world.machine_count(s) > 0)
+        {
+            nodes.push(PlannedNode {
+                kind: tp_id,
+                recipe: None,
+                target_ore: None,
+                layer: 2,
+            });
+            return Some(("Build Trade Post".to_string(), nodes, nets));
+        }
+
+        // Multi-machine scaling: add a 2nd Windmill when kinetic SU headroom gets tight!
+        let (total_supply, total_demand) = world.networks.iter().fold((0u32, 0u32), |(s, d), n| {
+            (s.saturating_add(n.supply_su), d.saturating_add(n.demand_su))
+        });
+        if total_supply > 0
+            && total_demand.saturating_add(16) > total_supply
+            && let Some(wind_id) = catalog.machine_id("windmill")
+            && world.machine_count(wind_id) < 2
+            && catalog
+                .machine_id("coal_flywheel")
+                .is_none_or(|f| !world.unlocked_machines.contains(&f))
+        {
+            nodes.push(PlannedNode {
+                kind: wind_id,
+                recipe: None,
+                target_ore: None,
+                layer: 0,
+            });
+            return Some(("Expand Kinetic Windmill".to_string(), nodes, nets));
+        }
+
+        // Multi-machine scaling: once Millstone Crusher is up, add a 2nd Burner Smelter
+        // (1 Crusher -> 2 Smelters ratio!) and route crushed iron across both!
+        if let Some(crusher_id) = catalog.machine_id("millstone_crusher")
+            && let Some(smelter_id) = catalog.machine_id("burner_smelter")
+            && world.machine_count(crusher_id) > 0
+            && world.machine_count(smelter_id) == 1
+        {
+            let crushed_recipe = catalog
+                .recipes
+                .iter()
+                .find(|r| r.slug == "smelt_iron_crushed")
+                .map(|r| r.id);
+            let new_idx = nodes.len();
+            nodes.push(PlannedNode {
+                kind: smelter_id,
+                recipe: crushed_recipe,
+                target_ore: None,
+                layer: 1,
+            });
+            if let Some(cn) = nodes.iter().position(|n| n.kind == crusher_id)
+                && let Some(ci) = catalog.item_id("crushed_iron")
+            {
+                nets.push(PlannedNet {
+                    src: cn,
+                    dst: new_idx,
+                    item: ci,
+                });
+            }
+            return Some(("Add 2nd Smelter (Crusher 1:2)".to_string(), nodes, nets));
+        }
+
+        // Route belts along existing upstream -> downstream pairs (`Smelter -> Press`,
+        // `Gantry -> Crusher`, `Crusher -> Smelter`, `Press -> Assembler`)!
         if world.belt_count() == 0 {
             let smelter_node = nodes
                 .iter()
@@ -917,8 +1031,8 @@ impl Brain {
 
     /// Assign the next concrete reactive task stack for Isako (`workers[0]`).
     fn assign_isako_task(&mut self, catalog: &Catalog, world: &mut World) {
-        // 1. Cheap Night-1 makeshift Living Space props (install right after Press so the
-        //    alcove visibly warms up on Night 1 without blocking emergency/power/machine ghosts!).
+        // 0. Timber Grove upkeep: plant seeds early until grove has >= 3 trees, and
+        //    harvest mature trees when lumber is needed!
         let has_press = catalog
             .machine_id("mechanical_press")
             .is_some_and(|p| world.machine_count(p) > 0);
@@ -928,6 +1042,89 @@ impl Brain {
             .chain(world.kinetic_ghosts.values())
             .any(|g| g.build_priority(catalog) <= 3);
         let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
+        let isako_pos = self.workers[0].pos;
+        if world.tree_count() < 3
+            && self.workers[0].count(catalog.tree_seed_item) >= 1
+            && let Some(plant_pos) = world.find_grove_plant_pos()
+        {
+            let w = &mut self.workers[0];
+            w.stack.push(Task::TendTree {
+                pos: plant_pos,
+                plant: true,
+                ticks_left: 2,
+            });
+            w.stack.push(Task::MoveTo(plant_pos));
+            return;
+        }
+        if !has_urgent_ghost
+            && !has_blocked_machine
+            && total_available_stock(catalog, world, &self.workers, catalog.wood_log_item) < 24
+            && let Some(mature_pos) = world.find_mature_tree()
+        {
+            let w = &mut self.workers[0];
+            w.stack.push(Task::TendTree {
+                pos: mature_pos,
+                plant: false,
+                ticks_left: 4,
+            });
+            w.stack.push(Task::MoveTo(mature_pos));
+            return;
+        }
+
+        // 0b. Active Provisions consumption: consume any held provision immediately, or
+        //     order affordable coffee/tea/ramen from Trade Post when focus buff is idle!
+        if world.focus_buff_ticks == 0
+            && let Some(prov_item) = self.workers[0]
+                .inventory
+                .keys()
+                .copied()
+                .find(|&id| catalog.item(id).provision.is_some())
+        {
+            self.consume_provision(catalog, world, prov_item);
+            return;
+        }
+        if !has_urgent_ghost
+            && !has_blocked_machine
+            && world.focus_buff_ticks == 0
+            && self.workers[0].count(catalog.credit_item) >= 35
+            && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
+            && let Some(order_r) = best_affordable_provision_recipe(
+                catalog,
+                world,
+                self.workers[0].count(catalog.credit_item),
+            )
+        {
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Trade {
+                post_uid,
+                sell_item: None,
+                buy_recipe: Some(order_r),
+            });
+            w.stack.push(Task::MoveTo(post_pos));
+            return;
+        }
+
+        // 0c. Marginal-scarcity surplus selling: once grove is healthy (`>= 3` trees)
+        //     and Trade Post exists, sell overgrown seeds / surplus tradeables whose
+        //     `export_value * credit_mv > marginal_value(item)`!
+        if !has_urgent_ghost
+            && !has_blocked_machine
+            && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
+            && let Some((sell_id, sell_qty)) =
+                pick_surplus_to_sell_from_pocket(catalog, world, &self.workers)
+        {
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Trade {
+                post_uid,
+                sell_item: Some((sell_id, sell_qty)),
+                buy_recipe: None,
+            });
+            w.stack.push(Task::MoveTo(post_pos));
+            return;
+        }
+
+        // 1. Cheap Night-1 makeshift Living Space props (install right after Press so the
+        //    alcove visibly warms up on Night 1 without blocking emergency/power/machine ghosts!).
         if has_press
             && !has_urgent_ghost
             && !has_blocked_machine
@@ -965,7 +1162,6 @@ impl Brain {
         // 1b. Stash excess raw ore (> 24 units; keeps >= 12 in pocket so active crafts
         //     never starve!) into a StorageCrate if one has room, or onto an open
         //     FloorPile with a grumble when no crates exist yet!
-        let isako_pos = self.workers[0].pos;
         if let Some((excess_item, excess_qty)) = self.find_excess_raw_ore_to_stash(catalog) {
             if let Some((crate_uid, crate_pos)) = world
                 .machines
@@ -1195,6 +1391,177 @@ impl Brain {
             return true;
         }
 
+        // B2. Timber Grove resolution for `wood_log`: prefer harvesting mature trees or
+        //     planting & growing `tree_seed`s over emergency credit purchases!
+        if item == catalog.wood_log_item {
+            if let Some(mature_pos) = world.find_mature_tree() {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::TendTree {
+                    pos: mature_pos,
+                    plant: false,
+                    ticks_left: 4,
+                });
+                w.stack.push(Task::MoveTo(mature_pos));
+                return true;
+            }
+            if world.tree_count() < 3
+                && self.workers[0].count(catalog.tree_seed_item) >= 1
+                && let Some(plant_pos) = world.find_grove_plant_pos()
+            {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::TendTree {
+                    pos: plant_pos,
+                    plant: true,
+                    ticks_left: 2,
+                });
+                w.stack.push(Task::MoveTo(plant_pos));
+                return true;
+            }
+            if world.tree_count() > 0 {
+                // Trees are actively growing in the grove — wait briefly near grove instead of
+                // buying expensive emergency wood!
+                let wait_pos = Pos::new(world.zones.grove.x, world.zones.grove.y.max(1));
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Rest {
+                    pos: wait_pos,
+                    bark: None,
+                    ticks_left: 8,
+                });
+                return true;
+            }
+            // If grove & wood are completely empty AND emergency wood purchase is strictly
+            // justified by marginal scarcity AND we have a Trade Post + credits, buy wood!
+            if should_buy_emergency_wood(catalog, world, &self.workers)
+                && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
+                && let Some(buy_r) = catalog
+                    .recipes_producing(catalog.wood_log_item)
+                    .find(|r| r.craft_tag == catalog.trade_tag)
+            {
+                let need_c = buy_r
+                    .inputs
+                    .iter()
+                    .find(|&&(id, _)| id == catalog.credit_item)
+                    .map_or(12, |&(_, q)| q);
+                if self.workers[0].count(catalog.credit_item) >= need_c {
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::Trade {
+                        post_uid,
+                        sell_item: None,
+                        buy_recipe: Some(buy_r.id),
+                    });
+                    w.stack.push(Task::MoveTo(post_pos));
+                    return true;
+                }
+            }
+            // Otherwise mine `.` periods / west-seam for `tree_seed` to plant our grove!
+            return self.push_resolve_need(catalog, world, catalog.tree_seed_item, 1, visited);
+        }
+
+        // B3. Credit Scrip resolution: ensure Trade Post exists, then sell the lowest
+        //     `marginal_value / export_value` surplus item at the Trade Post!
+        if item == catalog.credit_item {
+            let Some((post_uid, post_pos)) = find_trade_post(catalog, world) else {
+                if let Some(tp_id) = catalog.machine_id("trade_post")
+                    && world.unlocked_machines.contains(&tp_id)
+                {
+                    let mut nodes = vec![PlannedNode {
+                        kind: tp_id,
+                        recipe: None,
+                        target_ore: None,
+                        layer: 2,
+                    }];
+                    for m in world.machines.values() {
+                        if m.kind != catalog.starter_kit.workbench_machine {
+                            nodes.push(PlannedNode {
+                                kind: m.kind,
+                                recipe: m.recipe,
+                                target_ore: m.target_ore,
+                                layer: 0,
+                            });
+                        }
+                    }
+                    plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
+                    return self.push_resolve_need(
+                        catalog,
+                        world,
+                        catalog.machine(tp_id).item,
+                        1,
+                        visited,
+                    );
+                }
+                return false;
+            };
+            if let Some((sell_id, sell_qty)) =
+                pick_item_to_sell_for_credits(catalog, world, &self.workers, missing)
+            {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::Trade {
+                    post_uid,
+                    sell_item: Some((sell_id, sell_qty)),
+                    buy_recipe: None,
+                });
+                w.stack.push(Task::MoveTo(post_pos));
+                return true;
+            }
+            // No tradeable surplus in pocket yet -> gather affordable coal/iron_ore to sell!
+            let sell_ore = catalog.item_id("iron_ore").unwrap_or(catalog.coal_item);
+            let need_ore = missing.clamp(4, 12);
+            return self.push_resolve_need(catalog, world, sell_ore, need_ore, visited);
+        }
+
+        // B4. Market-traded non-mineable items (`leather`, `sail_cloth`, provisions):
+        //     resolve `credit_scrip` and buy at Trade Post / DepotPort!
+        if let Some(trade_r) = catalog
+            .recipes_producing(item)
+            .find(|r| r.craft_tag == catalog.trade_tag || r.craft_tag == catalog.depot_order_tag)
+            && trade_r.slug != "buy_wood_emergency"
+        {
+            let Some((post_uid, post_pos)) = find_trade_post(catalog, world) else {
+                if let Some(tp_id) = catalog.machine_id("trade_post")
+                    && world.unlocked_machines.contains(&tp_id)
+                {
+                    let mut nodes = vec![PlannedNode {
+                        kind: tp_id,
+                        recipe: None,
+                        target_ore: None,
+                        layer: 2,
+                    }];
+                    for m in world.machines.values() {
+                        if m.kind != catalog.starter_kit.workbench_machine {
+                            nodes.push(PlannedNode {
+                                kind: m.kind,
+                                recipe: m.recipe,
+                                target_ore: m.target_ore,
+                                layer: 0,
+                            });
+                        }
+                    }
+                    plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
+                    return self.push_resolve_need(
+                        catalog,
+                        world,
+                        catalog.machine(tp_id).item,
+                        1,
+                        visited,
+                    );
+                }
+                return false;
+            };
+            for &(in_id, in_qty) in &trade_r.inputs {
+                if self.workers[0].count(in_id) < in_qty {
+                    return self.push_resolve_need(catalog, world, in_id, in_qty, visited);
+                }
+            }
+            let w = &mut self.workers[0];
+            w.stack.push(Task::Trade {
+                post_uid,
+                sell_item: None,
+                buy_recipe: Some(trade_r.id),
+            });
+            w.stack.push(Task::MoveTo(post_pos));
+            return true;
+        }
+
         // C. If a placed, powered Processor produces `item` (or can be configured to), gofer-feed it!
         if let Some(need) = find_processor_for_item(catalog, world, item) {
             if world.machines.get(&need.uid).and_then(|m| m.recipe) != Some(need.recipe) {
@@ -1245,13 +1612,17 @@ impl Brain {
             return true;
         }
 
-        // D. Hand-craftable recipe? Prefer lowest-tier hand-craftable recipe (avoiding emergency
-        //    6-stone panning when raw iron_ore is directly mineable!).
+        // D. Hand-craftable recipe? Prefer lowest-tier hand-craftable non-market recipe
+        //    (avoiding emergency 6-stone panning when raw iron_ore is directly mineable!).
         let is_raw_ore = catalog.ores.iter().any(|o| o.item == item);
         if !is_raw_ore
             && let Some(r) = catalog
                 .recipes_producing(item)
-                .filter(|r| r.hand_ticks.is_some())
+                .filter(|r| {
+                    r.hand_ticks.is_some()
+                        && r.craft_tag != catalog.trade_tag
+                        && r.craft_tag != catalog.depot_order_tag
+                })
                 .min_by_key(|r| r.tier)
         {
             for &(in_id, in_qty) in &r.inputs {
@@ -1818,9 +2189,25 @@ impl Brain {
                 }
 
                 // Target an exposed east-frontier cell in upper-third chat (never tunneling!).
+                // If the desired ore exists nowhere in upper-third chat and Isako already
+                // probed chat (~16 ticks), fall through cleanly to west-seam deep-bore so a
+                // period-free or vowel-free chat can never stall progression!
                 let cur_cp = self.workers[wid].active_chat_pos;
-                if let Some(target) =
-                    quarry.select_frontier_target(catalog, chat_rows, target_ore, cur_cp)
+                let chat_has_target =
+                    target_ore.is_none_or(|want| quarry.has_unmined_ore(catalog, chat_rows, want));
+                let target_in_west_seam = target_ore.is_some_and(|want| {
+                    catalog
+                        .ores
+                        .iter()
+                        .any(|o| o.item == want && o.west_seam_weight > 0)
+                });
+                let prefer_west_seam = !chat_has_target
+                    && target_in_west_seam
+                    && ticks_budget > 24
+                    && ticks_budget <= 144;
+                if !prefer_west_seam
+                    && let Some(target) =
+                        quarry.select_frontier_target(catalog, chat_rows, target_ore, cur_cp)
                 {
                     // Enter smoothly from the east border adjacent to the workshop seam!
                     let cur = match cur_cp {
@@ -1912,8 +2299,10 @@ impl Brain {
                     return;
                 }
                 let mut got_target = 0u8;
+                // Pass `&[]` so this west-seam deep-bore fallback always bores sub-strata
+                // instead of re-entering the dry chat frontier!
                 if let Some(hit) =
-                    quarry.mine_strike(catalog, chat_rows, target_ore, vein_mult, deep_bore_q8)
+                    quarry.mine_strike(catalog, &[], target_ore, vein_mult, deep_bore_q8)
                 {
                     self.workers[wid].add_item(hit.item, hit.qty);
                     *world.ledger.mined.entry(hit.item).or_insert(0) += u64::from(hit.qty);
@@ -2135,18 +2524,49 @@ impl Brain {
                             false
                         }
                     }
+                    GhostOp::UpgradeMachine { kind } => {
+                        if let Some(SurfaceTile::MachinePart { machine_uid, .. }) =
+                            world.cell(gpos).map(|c| c.surface)
+                            && let Some(m) = world.machines.get_mut(&machine_uid)
+                        {
+                            let old_item = catalog.machine(m.kind).item;
+                            m.kind = kind;
+                            self.workers[wid].add_item(old_item, 1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    GhostOp::UpgradeBelt { tier, backing_item } => {
+                        if let Some(c) = world.cell_mut(gpos)
+                            && let SurfaceTile::Belt {
+                                tier: cur_t,
+                                backing_item: cur_b,
+                                ..
+                            } = &mut c.surface
+                            && *cur_t < tier
+                        {
+                            let old_item = *cur_b;
+                            *cur_t = tier;
+                            *cur_b = backing_item;
+                            self.workers[wid].add_item(old_item, 1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     GhostOp::DeconstructSurface => false,
                 };
                 if placed {
                     self.workers[wid].take_item(req_item, 1);
                     world.push_fx(gpos, FxKind::CompileFlash, 2);
                     match &ghost {
-                        GhostOp::BuildMachine { kind, .. } => {
+                        GhostOp::BuildMachine { kind, .. } | GhostOp::UpgradeMachine { kind } => {
                             let label = catalog.item(catalog.machine(*kind).item).name.clone();
                             world.record_build(label, false);
                         }
                         GhostOp::BuildShaft { .. } => world.record_build("Shaft", true),
-                        GhostOp::BuildBelt { tier, .. } => {
+                        GhostOp::BuildBelt { tier, .. } | GhostOp::UpgradeBelt { tier, .. } => {
                             world.record_build(
                                 if *tier >= 3 { "Express Belt" } else { "Belt" },
                                 true,
@@ -2191,7 +2611,7 @@ impl Brain {
                         refund = items;
                     }
                 } else {
-                    refund = world.remove_surface_tile_raw(pos);
+                    refund = world.remove_surface_tile_raw(catalog, pos);
                 }
                 for (id, qty) in refund {
                     self.workers[wid].add_item(id, qty);
@@ -2297,6 +2717,120 @@ impl Brain {
                 self.workers[wid].stack.pop();
             }
 
+            Task::TendTree {
+                pos,
+                plant,
+                ticks_left,
+            } => {
+                if self.workers[wid].pos.manhattan(pos) > 1 {
+                    self.workers[wid].stack.push(Task::MoveTo(pos));
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::TendTree { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
+                if plant {
+                    if self.workers[wid].count(catalog.tree_seed_item) >= 1 && world.plant_tree(pos)
+                    {
+                        self.workers[wid].take_item(catalog.tree_seed_item, 1);
+                        world.push_fx(pos, FxKind::CompileFlash, 2);
+                        world.record_build("Tree Sapling", true);
+                        if wid == 0 && self.bark_cooldown == 0 {
+                            world.emit_bark(catalog, pos, BarkEvent::TreeFarm);
+                            self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                        }
+                    }
+                } else if let Some(yields) = world.chop_mature_tree(catalog, pos) {
+                    for (id, qty) in yields {
+                        self.workers[wid].add_item(id, qty);
+                    }
+                    world.push_fx(pos, FxKind::CompileFlash, 2);
+                    if wid == 0 && self.bark_cooldown == 0 {
+                        world.emit_bark(catalog, pos, BarkEvent::TreeFarm);
+                        self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                    }
+                }
+                self.workers[wid].stack.pop();
+            }
+
+            Task::Trade {
+                post_uid,
+                sell_item,
+                buy_recipe,
+            } => {
+                let post_pos = world
+                    .machines
+                    .get(&post_uid)
+                    .map(|m| m.pos)
+                    .unwrap_or(self.workers[wid].pos);
+                if let Some((item, qty)) = sell_item {
+                    let have = self.workers[wid].count(item).min(qty);
+                    let unit_val = u32::from(catalog.item(item).export_value);
+                    if have > 0 && unit_val > 0 {
+                        let credits = have.saturating_mul(unit_val);
+                        self.workers[wid].take_item(item, have);
+                        *world.ledger.depot_exported.entry(item).or_insert(0) += u64::from(have);
+                        self.workers[wid].add_item(catalog.credit_item, credits);
+                        *world
+                            .ledger
+                            .recipe_out
+                            .entry(catalog.credit_item)
+                            .or_insert(0) += u64::from(credits);
+                        world.push_fx(
+                            post_pos,
+                            FxKind::TradeParcel {
+                                incoming: false,
+                                text: format!("» +{credits}c"),
+                            },
+                            8,
+                        );
+                        if wid == 0 && self.bark_cooldown == 0 {
+                            world.emit_bark(catalog, post_pos, BarkEvent::TradeMarket);
+                            self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                        }
+                    }
+                }
+                if let Some(rid) = buy_recipe {
+                    let r = catalog.recipe(rid);
+                    let can_pay = r
+                        .inputs
+                        .iter()
+                        .all(|&(id, q)| self.workers[wid].count(id) >= q);
+                    if can_pay {
+                        for &(id, q) in &r.inputs {
+                            self.workers[wid].take_item(id, q);
+                            *world.ledger.recipe_in.entry(id).or_insert(0) += u64::from(q);
+                        }
+                        let mut label = String::new();
+                        for &(oid, oq) in &r.outputs {
+                            self.workers[wid].add_item(oid, oq);
+                            *world.ledger.recipe_out.entry(oid).or_insert(0) += u64::from(oq);
+                            if label.is_empty() {
+                                label = format!("« +{oq} {}", catalog.item(oid).name);
+                            }
+                        }
+                        world.push_fx(
+                            post_pos,
+                            FxKind::TradeParcel {
+                                incoming: true,
+                                text: label,
+                            },
+                            8,
+                        );
+                        if wid == 0 && self.bark_cooldown == 0 {
+                            world.emit_bark(catalog, post_pos, BarkEvent::TradeMarket);
+                            self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
+                        }
+                    }
+                }
+                self.workers[wid].stack.pop();
+            }
+
             Task::Rest {
                 pos,
                 bark,
@@ -2323,11 +2857,98 @@ impl Brain {
         }
     }
 
+    /// Consume `1×` provision item from Isako's inventory to activate its non-punishing
+    /// focus / Mojo speed buff (100% conserved via `ledger.consumed_provisions`).
+    fn consume_provision(&mut self, catalog: &Catalog, world: &mut World, item: ItemId) {
+        let Some(prov) = catalog.item(item).provision else {
+            return;
+        };
+        if self.workers[0].take_item(item, 1) == 0 {
+            return;
+        }
+        *world.ledger.consumed_provisions.entry(item).or_insert(0) += 1;
+        if prov.mojo_boost {
+            world.mojo_buff_ticks = world.mojo_buff_ticks.max(prov.duration_ticks);
+        } else {
+            world.focus_q8 = 256u16.saturating_add(prov.focus_bonus_q8);
+            world.focus_buff_ticks = prov.duration_ticks;
+            world.active_provision_name = Some(catalog.item(item).name.clone());
+        }
+        let pos = self.workers[0].pos;
+        world.push_fx(pos, FxKind::CompileFlash, 3);
+        if catalog.item(item).slug == "andagi_parcel" {
+            world.emit_bark(catalog, pos, BarkEvent::AndagiParcel);
+        }
+    }
+
+    /// Queue in-place `upgrade_from` machine upgrades (e.g. `gantry_rig` -> `brass_gantry_rig`)
+    /// and express belt upgrades once unlocked.
+    fn queue_in_place_upgrades(&self, catalog: &Catalog, world: &mut World) -> bool {
+        let mut emitted = false;
+        for m in &catalog.machines {
+            let Some(prev_kind) = m.upgrade_from else {
+                continue;
+            };
+            if !world.unlocked_machines.contains(&m.id) {
+                continue;
+            }
+            let targets: Vec<Pos> = world
+                .machines
+                .values()
+                .filter(|inst| inst.kind == prev_kind && !world.ghosts.contains_key(&inst.pos))
+                .map(|inst| inst.pos)
+                .collect();
+            for pos in targets {
+                world
+                    .ghosts
+                    .insert(pos, GhostOp::UpgradeMachine { kind: m.id });
+                world.record_ghost_pos(pos);
+                emitted = true;
+            }
+        }
+        let express_unlocked = world
+            .completed_milestones
+            .iter()
+            .any(|&id| catalog.milestone(id).slug == "unlock_express_bus");
+        if express_unlocked && !emitted {
+            let mut upgraded = 0usize;
+            for y in 1..world.height {
+                for x in 0..world.width {
+                    if upgraded >= 4 {
+                        break;
+                    }
+                    let pos = Pos::new(x, y);
+                    if !world.ghosts.contains_key(&pos)
+                        && matches!(
+                            world.cell(pos).map(|c| c.surface),
+                            Some(SurfaceTile::Belt { tier: 1, .. })
+                        )
+                    {
+                        world.ghosts.insert(
+                            pos,
+                            GhostOp::UpgradeBelt {
+                                tier: 3,
+                                backing_item: catalog.express_belt_item,
+                            },
+                        );
+                        world.record_ghost_pos(pos);
+                        emitted = true;
+                        upgraded += 1;
+                    }
+                }
+            }
+        }
+        emitted
+    }
+
     /// Find any raw ore in Isako's pockets above `24` units that can be stashed
     /// into a StorageCrate or onto a `SurfaceTile::FloorPile`.
     fn find_excess_raw_ore_to_stash(&self, catalog: &Catalog) -> Option<(ItemId, u32)> {
         let isako = self.workers.first()?;
         for ore in &catalog.ores {
+            if ore.item == catalog.tree_seed_item {
+                continue;
+            }
             let have = isako.count(ore.item);
             if have > 24 {
                 return Some((ore.item, have - 12));
@@ -2337,13 +2958,209 @@ impl Brain {
     }
 }
 
+/// Unified marginal scarcity valuation (`base * (target + 4) / (stock + 4)`):
+/// drives surplus selling, overgrown seed sales, charcoal kiln gating, and
+/// emergency lumber purchases from one single ~25-LOC economic principle!
+pub fn marginal_value(catalog: &Catalog, world: &World, workers: &[Worker], item: ItemId) -> u64 {
+    let stock = total_available_stock(catalog, world, workers, item);
+    let def = catalog.item(item);
+    let base: u64 = if item == catalog.credit_item {
+        10
+    } else {
+        u64::from(def.export_value.max(1)).saturating_mul(10)
+    };
+    let target: u64 = if item == catalog.tree_seed_item {
+        if world.tree_count() < 3 { 64 } else { 4 }
+    } else if item == catalog.wood_log_item {
+        if world.tree_count() == 0 { 40 } else { 24 }
+    } else if item == catalog.wood_plank_item || item == catalog.coal_item {
+        24
+    } else if item == catalog.credit_item {
+        16
+    } else if def.tier == 0 {
+        20
+    } else {
+        12
+    };
+    base.saturating_mul(target.saturating_add(4)) / stock.saturating_add(4)
+}
+
+/// Total immediately available stock of `item` across workers, crates, outputs, and floor piles.
+pub fn total_available_stock(
+    _catalog: &Catalog,
+    world: &World,
+    workers: &[Worker],
+    item: ItemId,
+) -> u64 {
+    let mut total = 0u64;
+    for w in workers {
+        total += u64::from(w.count(item));
+    }
+    for m in world.machines.values() {
+        total += u64::from(m.outputs.get(&item).copied().unwrap_or(0));
+        total += u64::from(m.inputs.get(&item).copied().unwrap_or(0));
+    }
+    for c in &world.cells {
+        if let SurfaceTile::FloorPile { item: it, count } = c.surface
+            && it == item
+        {
+            total += u64::from(count);
+        }
+    }
+    total
+}
+
+/// True iff selling `item` for `credit_scrip` is strictly beneficial under marginal scarcity
+/// (`export_value * mv(credit_scrip) > mv(item)`).
+pub fn should_sell_for_scrip(
+    catalog: &Catalog,
+    world: &World,
+    workers: &[Worker],
+    item: ItemId,
+) -> bool {
+    let def = catalog.item(item);
+    if !def.tradeable || def.export_value == 0 || item == catalog.credit_item {
+        return false;
+    }
+    let credit_mv = marginal_value(catalog, world, workers, catalog.credit_item);
+    let item_mv = marginal_value(catalog, world, workers, item);
+    u64::from(def.export_value).saturating_mul(credit_mv) > item_mv
+}
+
+/// True iff burning `2 wood_log -> 1 coal` in the charcoal kiln beats keeping the wood.
+pub fn should_burn_wood_for_charcoal(catalog: &Catalog, world: &World, workers: &[Worker]) -> bool {
+    let coal_mv = marginal_value(catalog, world, workers, catalog.coal_item);
+    let wood_mv = marginal_value(catalog, world, workers, catalog.wood_log_item);
+    coal_mv > wood_mv.saturating_mul(2)
+}
+
+/// True iff buying emergency wood (`12 credit_scrip -> 4 wood_log`) beats waiting for trees.
+pub fn should_buy_emergency_wood(catalog: &Catalog, world: &World, workers: &[Worker]) -> bool {
+    if world.tree_count() > 0 {
+        return false;
+    }
+    let wood_mv = marginal_value(catalog, world, workers, catalog.wood_log_item);
+    let credit_mv = marginal_value(catalog, world, workers, catalog.credit_item);
+    wood_mv.saturating_mul(4) > credit_mv.saturating_mul(12)
+}
+
+fn find_trade_post(catalog: &Catalog, world: &World) -> Option<(u32, Pos)> {
+    world
+        .machines
+        .values()
+        .find(|m| {
+            matches!(
+                catalog.machine(m.kind).behavior,
+                MachineBehavior::DepotPort { .. }
+            )
+        })
+        .map(|m| (m.uid, m.pos))
+}
+
+fn pick_surplus_to_sell_from_pocket(
+    catalog: &Catalog,
+    world: &World,
+    workers: &[Worker],
+) -> Option<(ItemId, u32)> {
+    let isako = workers.first()?;
+    let mut best: Option<(u64, ItemId, u32)> = None;
+    for (&id, &qty) in &isako.inventory {
+        let def = catalog.item(id);
+        if !def.tradeable || def.export_value == 0 {
+            continue;
+        }
+        // Only proactively sell overgrown seeds (when grove >= 3) or deep raw surplus.
+        let keep = if id == catalog.tree_seed_item {
+            if world.tree_count() < 3 { u32::MAX } else { 3 }
+        } else {
+            16
+        };
+        if qty <= keep {
+            continue;
+        }
+        if !should_sell_for_scrip(catalog, world, workers, id) {
+            continue;
+        }
+        let mv = marginal_value(catalog, world, workers, id).max(1);
+        let ratio = u64::from(def.export_value).saturating_mul(1000) / mv;
+        let sell_qty = (qty - keep).min(12);
+        if best.is_none_or(|(br, _, _)| ratio > br) {
+            best = Some((ratio, id, sell_qty));
+        }
+    }
+    best.map(|(_, id, q)| (id, q))
+}
+
+fn pick_item_to_sell_for_credits(
+    catalog: &Catalog,
+    world: &World,
+    workers: &[Worker],
+    need_credits: u32,
+) -> Option<(ItemId, u32)> {
+    let isako = workers.first()?;
+    let mut best: Option<(u64, ItemId, u32)> = None;
+    for (&id, &qty) in &isako.inventory {
+        let def = catalog.item(id);
+        if !def.tradeable || def.export_value == 0 || qty == 0 {
+            continue;
+        }
+        if id == catalog.tree_seed_item && world.tree_count() < 3 {
+            continue;
+        }
+        if id == catalog.leather_item || id == catalog.sail_cloth_item {
+            continue;
+        }
+        let keep = 2u32;
+        if qty <= keep {
+            continue;
+        }
+        let mv = marginal_value(catalog, world, workers, id).max(1);
+        let ratio = u64::from(def.export_value).saturating_mul(1000) / mv;
+        let needed_units = need_credits.div_ceil(u32::from(def.export_value));
+        let sell_qty = (qty - keep).min(needed_units.max(1)).min(16);
+        if best.is_none_or(|(br, _, _)| ratio > br) {
+            best = Some((ratio, id, sell_qty));
+        }
+    }
+    best.map(|(_, id, q)| (id, q))
+}
+
+fn best_affordable_provision_recipe(
+    catalog: &Catalog,
+    world: &World,
+    credits: u32,
+) -> Option<RecipeId> {
+    catalog
+        .recipes
+        .iter()
+        .filter(|r| r.craft_tag == catalog.depot_order_tag)
+        .filter_map(|r| {
+            let &(out_id, _) = r.outputs.first()?;
+            let prov = catalog.item(out_id).provision?;
+            if let Some(req_prop) = prov.req_prop
+                && !world.living_props.values().any(|&p| p == req_prop)
+            {
+                return None;
+            }
+            let cost = r
+                .inputs
+                .iter()
+                .find(|&&(id, _)| id == catalog.credit_item)
+                .map(|&(_, q)| q)?;
+            (cost <= credits).then_some((prov.focus_bonus_q8, r.id))
+        })
+        .max_by_key(|&(bonus, _)| bonus)
+        .map(|(_, id)| id)
+}
+
 /// Visible per-tile construction duration in 4 Hz ticks:
 /// `3` ticks (`0.75s`) per shaft/belt/tunnel/splitter/teardown tile,
 /// `5` ticks (`1.25s`) per machine.
 const fn ghost_build_ticks(ghost: &GhostOp) -> u8 {
     match ghost {
-        GhostOp::BuildMachine { .. } => 5,
+        GhostOp::BuildMachine { .. } | GhostOp::UpgradeMachine { .. } => 5,
         GhostOp::BuildBelt { .. }
+        | GhostOp::UpgradeBelt { .. }
         | GhostOp::BuildShaft { .. }
         | GhostOp::BuildTunnel { .. }
         | GhostOp::BuildSplitter { .. }

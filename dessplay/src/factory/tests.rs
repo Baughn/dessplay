@@ -1751,6 +1751,265 @@ fn isako_scoops_from_live_belt_and_barks_never_claim_missing_owned_machines() ->
 }
 
 #[test]
+fn marginal_scarcity_protects_scarce_wood_and_sells_overgrown_seeds() -> Result<(), String> {
+    use crate::factory::brain::{
+        should_burn_wood_for_charcoal, should_buy_emergency_wood, should_sell_for_scrip,
+    };
+
+    let mut sim = FactorySim::new(250, 78, 34).map_err(|e| e.0)?;
+    let seed = sim.catalog.tree_seed_item;
+    let wood = sim.catalog.wood_log_item;
+    let coal = sim.catalog.coal_item;
+    let credits = sim.catalog.credit_item;
+
+    // 1. With 0 trees and 2 seeds, marginal scarcity MUST refuse to sell scarce seeds!
+    sim.brain.workers[0].add_item(seed, 2);
+    *sim.world.ledger.mined.entry(seed).or_insert(0) += 2;
+    assert!(
+        !should_sell_for_scrip(&sim.catalog, &sim.world, &sim.brain.workers, seed),
+        "scarce tree_seed with 0 trees planted must NOT be sold!"
+    );
+
+    // 2. With 2 wood and 6 coal, marginal scarcity MUST refuse to burn scarce wood into charcoal!
+    sim.brain.workers[0].add_item(wood, 2);
+    sim.brain.workers[0].add_item(coal, 6);
+    *sim.world.ledger.recipe_out.entry(wood).or_insert(0) += 2;
+    *sim.world.ledger.mined.entry(coal).or_insert(0) += 6;
+    assert!(
+        !should_burn_wood_for_charcoal(&sim.catalog, &sim.world, &sim.brain.workers),
+        "must NOT burn scarce wood into charcoal when coal is stocked!"
+    );
+
+    // 3. With 0 trees, 0 wood, and 20 credits, emergency wood purchase IS allowed!
+    sim.brain.workers[0].take_item(wood, 2);
+    *sim.world.ledger.recipe_in.entry(wood).or_insert(0) += 2;
+    sim.brain.workers[0].add_item(credits, 20);
+    *sim.world.ledger.recipe_out.entry(credits).or_insert(0) += 20;
+    assert!(
+        should_buy_emergency_wood(&sim.catalog, &sim.world, &sim.brain.workers),
+        "empty grove + 0 wood + 20c should permit emergency wood purchase"
+    );
+
+    // 4. Plant 3 trees in the grove & give 10 surplus seeds + abundant 36 wood & 0 coal:
+    //    - Emergency wood purchase MUST turn OFF once trees exist!
+    //    - Overgrown seeds MUST become sellable for credit_scrip!
+    //    - Abundant wood with 0 coal MUST allow charcoal kiln!
+    for _ in 0..3 {
+        let p = sim
+            .world
+            .find_grove_plant_pos()
+            .ok_or("missing grove slot")?;
+        assert!(sim.world.plant_tree(p));
+        *sim.world.ledger.mined.entry(seed).or_insert(0) += 1;
+    }
+    sim.brain.workers[0].take_item(credits, 20);
+    *sim.world.ledger.recipe_in.entry(credits).or_insert(0) += 20;
+    sim.brain.workers[0].add_item(seed, 10);
+    *sim.world.ledger.mined.entry(seed).or_insert(0) += 10;
+    sim.brain.workers[0].take_item(coal, 6);
+    *sim.world.ledger.recipe_in.entry(coal).or_insert(0) += 6;
+    sim.brain.workers[0].add_item(wood, 36);
+    *sim.world.ledger.recipe_out.entry(wood).or_insert(0) += 36;
+
+    assert!(
+        !should_buy_emergency_wood(&sim.catalog, &sim.world, &sim.brain.workers),
+        "must NOT buy emergency wood once grove has planted trees!"
+    );
+    assert!(
+        should_sell_for_scrip(&sim.catalog, &sim.world, &sim.brain.workers, seed),
+        "overgrown seeds with >= 3 planted trees should be sold for credit_scrip!"
+    );
+    assert!(
+        should_burn_wood_for_charcoal(&sim.catalog, &sim.world, &sim.brain.workers),
+        "abundant wood with 0 coal should allow charcoal kiln!"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn tree_farm_plant_grow_chop_conserves_mass_and_builds_wooden_windmill() -> Result<(), String> {
+    let mut sim = FactorySim::new(251, 78, 34).map_err(|e| e.0)?;
+    // Chat rich in periods (`.`) + ores so Isako mines tree_seed, plants Timber Grove,
+    // grows & chops trees, builds Trade Post, buys sail_cloth, and crafts Windmill + Crate!
+    let chat = scan_lines(&[
+        "alice: iron. coal. stone... ok. fine. done.",
+        "bob: build. press. smelter... belt. wood. gears.",
+        "carol: wind. sail. logs... trade. scrip. power.",
+    ]);
+    sim.quarry.sync_rows(&chat);
+
+    let mut saw_tree_planted = false;
+    let mut saw_trade_parcel = false;
+    for tick in 0..8_000u64 {
+        sim.step_one_tick(&chat);
+        if tick % 20 == 0 {
+            sim.assert_conservation().map_err(|e| e.to_string())?;
+        }
+        if sim.world.tree_count() > 0 {
+            saw_tree_planted = true;
+        }
+        if sim
+            .world
+            .fx_ring
+            .iter()
+            .any(|fx| matches!(fx.kind, crate::factory::world::FxKind::TradeParcel { .. }))
+        {
+            saw_trade_parcel = true;
+        }
+        let has_windmill = sim
+            .catalog
+            .machine_id("windmill")
+            .is_some_and(|w| sim.world.machine_count(w) > 0);
+        let has_trade_post = sim
+            .catalog
+            .machine_id("trade_post")
+            .is_some_and(|t| sim.world.machine_count(t) > 0);
+        if saw_tree_planted && saw_trade_parcel && has_windmill && has_trade_post {
+            break;
+        }
+    }
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    assert!(
+        saw_tree_planted,
+        "Isako must plant seeds into the Timber Grove"
+    );
+    assert!(
+        saw_trade_parcel,
+        "Isako must execute trades at Trade Post emitting FxKind::TradeParcel"
+    );
+    let wind_id = sim
+        .catalog
+        .machine_id("windmill")
+        .ok_or("missing windmill")?;
+    assert!(
+        sim.world.machine_count(wind_id) >= 1,
+        "Isako must craft wooden + sail_cloth Windmill via grove + Trade Post"
+    );
+    Ok(())
+}
+
+#[test]
+fn provisions_buff_and_parallel_crusher_dual_smelters_work() -> Result<(), String> {
+    let mut sim = FactorySim::new(252, 78, 34).map_err(|e| e.0)?;
+    let tp_id = sim
+        .catalog
+        .machine_id("trade_post")
+        .ok_or("missing trade_post")?;
+    let tp_pos = Pos::new(40, 12);
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, tp_id, tp_pos, None, None)
+            .is_some()
+    );
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(tp_id).item)
+        .or_insert(0) += 1;
+
+    // 1. Give Isako surplus credits -> she orders & consumes Canned Coffee, activating focus buff!
+    let credits = sim.catalog.credit_item;
+    sim.brain.workers[0].add_item(credits, 60);
+    *sim.world.ledger.recipe_out.entry(credits).or_insert(0) += 60;
+    sim.world.unlocked_machines.clear();
+    sim.brain.workers[0].stack.clear();
+
+    let mut buff_activated = false;
+    for _ in 0..80 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.focus_buff_ticks > 0 && sim.world.focus_q8 > 256 {
+            buff_activated = true;
+            break;
+        }
+    }
+    assert!(
+        buff_activated,
+        "expected Isako to order & consume a provision activating focus_q8 > 256"
+    );
+    assert!(sim.stock_summary().active_provision.is_some());
+
+    // 2. Unlock & place Windmill + shaft + Millstone Crusher + 1 Burner Smelter ->
+    //    Director scales to 2nd Smelter behind Crusher (1:2 ratio)!
+    let wind_id = sim
+        .catalog
+        .machine_id("windmill")
+        .ok_or("missing windmill")?;
+    let crusher_id = sim
+        .catalog
+        .machine_id("millstone_crusher")
+        .ok_or("missing crusher")?;
+    let smelter_id = sim
+        .catalog
+        .machine_id("burner_smelter")
+        .ok_or("missing smelter")?;
+    let shaft_item = sim.catalog.shaft_item;
+    sim.world.unlocked_machines.insert(wind_id);
+    sim.world.unlocked_machines.insert(crusher_id);
+    sim.world.unlocked_machines.insert(smelter_id);
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, wind_id, Pos::new(7, 1), None, None)
+            .is_some()
+    );
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(wind_id).item)
+        .or_insert(0) += 1;
+    for y in 4u16..=5 {
+        if let Some(c) = sim.world.cell_mut(Pos::new(9, y)) {
+            c.kinetic = crate::factory::world::KineticTile::Shaft {
+                horiz: false,
+                vert: true,
+                backing_item: shaft_item,
+            };
+        }
+        *sim.world.ledger.recipe_out.entry(shaft_item).or_insert(0) += 1;
+    }
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, crusher_id, Pos::new(7, 6), None, None)
+            .is_some()
+    );
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(crusher_id).item)
+        .or_insert(0) += 1;
+    assert!(
+        sim.world
+            .place_machine_raw(&sim.catalog, smelter_id, Pos::new(15, 6), None, None)
+            .is_some()
+    );
+    *sim.world
+        .ledger
+        .recipe_out
+        .entry(sim.catalog.machine(smelter_id).item)
+        .or_insert(0) += 1;
+
+    // Trigger Director -> must emit a ghost for a 2nd Burner Smelter behind the Crusher!
+    sim.brain.last_director_tick = 0;
+    sim.brain.workers[0].stack.clear();
+    sim.step_one_tick(&[]);
+    let queued_second_smelter = sim.world.ghosts.values().any(|g| {
+        matches!(
+            g,
+            crate::factory::world::GhostOp::BuildMachine { kind, .. } if *kind == smelter_id
+        )
+    });
+    assert!(
+        queued_second_smelter,
+        "expected Director to queue a 2nd Burner Smelter behind Millstone Crusher (1:2 ratio), ghosts={:?}",
+        sim.world.ghosts
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
 fn four_friend_simultaneous_clash_and_cold_join_converge_in_one_round() -> Result<(), String> {
     use crate::factory::depot::{RemoteSyncSnapshot, RoleClaim, SlipstreamState};
     use crate::factory::persist::LocalDepotBridge;

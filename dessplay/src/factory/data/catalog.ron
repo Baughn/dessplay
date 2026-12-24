@@ -13,11 +13,20 @@
     ores: [
         (
             item: "stone",
-            chars: "aeiou.,-_'\"",
+            chars: "aeiou,-_'\"",
             match_digits: false,
             match_upper_run: false,
             match_non_ascii: false,
-            west_seam_weight: 50,
+            west_seam_weight: 44,
+            quiet_chat_source: true,
+        ),
+        (
+            item: "tree_seed",
+            chars: ".",
+            match_digits: false,
+            match_upper_run: false,
+            match_non_ascii: false,
+            west_seam_weight: 6,
             quiet_chat_source: true,
         ),
         (
@@ -68,15 +77,20 @@
     ],
 
     items: [
-        // --- 6 Raw Chat Ores ---
+        // --- 7 Raw Chat Ores (incl. '.' -> tree_seed) ---
         (slug: "stone", name: "Andesite", glyph: '▒', code: 'S', color: "slate", tier: 0, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "tree_seed", name: "Tree Seed", glyph: ',', code: 'e', color: "teal", tier: 0, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "wood_log", name: "Timber Log", glyph: '║', code: 'W', color: "gold_rust", tier: 0, export_value: 1, fuel_ticks: 16, placeable: None, provision: None, tradeable: true),
         (slug: "iron_ore", name: "Iron Ore", glyph: 'o', code: 'I', color: "rust", tier: 0, export_value: 1, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "coal", name: "Coal", glyph: '▴', code: 'C', color: "ember", tier: 0, export_value: 1, fuel_ticks: 48, placeable: None, provision: None, tradeable: true),
         (slug: "copper_ore", name: "Copper Ore", glyph: '⠶', code: 'u', color: "copper", tier: 0, export_value: 1, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "zinc_ore", name: "Zinc Ore", glyph: '◊', code: 'Z', color: "mint", tier: 0, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "kira_shard", name: "Kira Shard", glyph: '*', code: 'K', color: "kira", tier: 0, export_value: 8, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
 
-        // --- 13 Compressed Intermediates ---
+        // --- Intermediates & Traded Non-Mineables ---
+        (slug: "wood_plank", name: "Wood Plank", glyph: '═', code: 'w', color: "ochre", tier: 1, export_value: 1, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "leather", name: "Leather", glyph: '~', code: 'l', color: "gold_rust", tier: 1, export_value: 6, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
+        (slug: "sail_cloth", name: "Sail Cloth", glyph: '▒', code: 'k', color: "silver", tier: 1, export_value: 8, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "crushed_iron", name: "Crushed Iron", glyph: '⠿', code: 'r', color: "gold_rust", tier: 1, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "crushed_copper", name: "Crushed Copper", glyph: '⠿', code: 'q', color: "copper", tier: 2, export_value: 2, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
         (slug: "iron_ingot", name: "Iron Ingot", glyph: '▄', code: 'i', color: "steel", tier: 1, export_value: 4, fuel_ticks: 0, placeable: None, provision: None, tradeable: true),
@@ -100,11 +114,13 @@
 
         // --- Craftable Machine Items (1:1 Placeable) ---
         (slug: "alcove_workbench", name: "Alcove Workbench", glyph: '╦', code: 'W', color: "slate", tier: 0, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("alcove_workbench")), provision: None, tradeable: false),
+        (slug: "trade_post", name: "Trade Post", glyph: '╤', code: 'T', color: "bright_gold", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("trade_post")), provision: None, tradeable: false),
         (slug: "burner_smelter", name: "Burner Smelter", glyph: '▴', code: 'F', color: "ember", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("burner_smelter")), provision: None, tradeable: false),
         (slug: "storage_crate", name: "Storage Crate", glyph: '▆', code: 'U', color: "warm_slate", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("storage_crate")), provision: None, tradeable: false),
         (slug: "windmill", name: "Windmill Sail", glyph: '+', code: 'V', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("windmill")), provision: None, tradeable: false),
         (slug: "mechanical_press", name: "Mechanical Press", glyph: '╦', code: 'R', color: "silver", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("mechanical_press")), provision: None, tradeable: false),
         (slug: "deployer_assembler", name: "Deployer Assembler", glyph: '╦', code: 'Q', color: "brass", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("deployer_assembler")), provision: None, tradeable: false),
+        (slug: "sawmill", name: "Mechanical Saw", glyph: '+', code: 'S', color: "ochre", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("sawmill")), provision: None, tradeable: false),
         (slug: "millstone_crusher", name: "Millstone Crusher", glyph: '+', code: 'N', color: "gold_rust", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("millstone_crusher")), provision: None, tradeable: false),
         (slug: "bulk_washer", name: "Bulk Washer", glyph: '░', code: 'J', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("bulk_washer")), provision: None, tradeable: false),
         (slug: "gantry_rig", name: "Gantry Rig", glyph: '╤', code: 'O', color: "copper", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("gantry_rig")), provision: None, tradeable: false),
@@ -178,6 +194,60 @@
                 art: (
                     idle:   ["┌───┐", "│BNC│", "└╦─▄┘"],
                     active: ["┌...┐", "│BNC│", "└╦─▄┘"],
+                ),
+            ),
+        ),
+        (
+            slug: "trade_post",
+            item: "trade_post",
+            size: (3, 2),
+            behavior: DepotPort(batch_size: 4),
+            power_draw_su: 0,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            kinetic_port: None,
+            art: (idle: ["┌c┐", "└╤┘"], active: ["┌c┐", "▸╤▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: None,
+                art: (
+                    idle:   ["┌─c─┐", "│TRD│", "└─╤─┘"],
+                    active: ["┌─c─┐", "▸TRD▸", "└─╤─┘"],
+                ),
+            ),
+        ),
+        (
+            slug: "sawmill",
+            item: "sawmill",
+            size: (3, 2),
+            behavior: Processor(craft_tag: "saw", speed_q8: 256),
+            power_draw_su: 16,
+            fuel_tag: false,
+            upgrade_from: None,
+            ports: [
+                (rel: (0, 1), dir: West, io: In),
+                (rel: (2, 1), dir: East, io: Out),
+            ],
+            kinetic_port: Some((rel: (1, 0), dir: North, io: In)),
+            art: (idle: ["┌+┐", "└═┘"], active: ["┌x┐", "▸═▸"]),
+            spacious: (
+                size: (5, 3),
+                ports: [
+                    (rel: (0, 1), dir: West, io: In),
+                    (rel: (4, 1), dir: East, io: Out),
+                ],
+                kinetic_port: Some((rel: (2, 0), dir: North, io: In)),
+                art: (
+                    idle:   ["┌─+─┐", "│SAW│", "└─═─┘"],
+                    active: ["┌─x─┐", "▸SAW▸", "└─═─┘"],
                 ),
             ),
         ),
@@ -540,6 +610,13 @@
         (slug: "sift_copper", craft_tag: "crush", inputs: [("stone", 5)], outputs: [("crushed_copper", 1)], hand_ticks: None, machine_ticks: 8, tier: 2),
         (slug: "sift_zinc", craft_tag: "crush", inputs: [("stone", 6), ("coal", 1)], outputs: [("zinc_ore", 1)], hand_ticks: None, machine_ticks: 12, tier: 2),
 
+        // --- Forestry, Wood, Charcoal & Early Trade ---
+        (slug: "saw_wood_planks", craft_tag: "saw", inputs: [("wood_log", 1)], outputs: [("wood_plank", 2)], hand_ticks: Some(12), machine_ticks: 4, tier: 1),
+        (slug: "smelt_charcoal", craft_tag: "smelt", inputs: [("wood_log", 2)], outputs: [("coal", 1)], hand_ticks: None, machine_ticks: 8, tier: 1),
+        (slug: "buy_leather", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("leather", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
+        (slug: "buy_sail_cloth", craft_tag: "trade", inputs: [("credit_scrip", 16)], outputs: [("sail_cloth", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
+        (slug: "buy_wood_emergency", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("wood_log", 4)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
+
         // --- Smelting & Washing (Machine-only -> forces Burner Smelter #1) ---
         (slug: "smelt_iron_raw", craft_tag: "smelt", inputs: [("iron_ore", 4)], outputs: [("iron_ingot", 1)], hand_ticks: None, machine_ticks: 8, tier: 1),
         (slug: "smelt_iron_crushed", craft_tag: "smelt", inputs: [("crushed_iron", 2)], outputs: [("iron_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
@@ -553,7 +630,7 @@
         (slug: "belt_strip_wash", craft_tag: "wash", inputs: [("coal", 2), ("stone", 1)], outputs: [("cured_belt_strip", 2)], hand_ticks: Some(28), machine_ticks: 6, tier: 1),
         (slug: "press_iron_sheet", craft_tag: "press", inputs: [("iron_ingot", 2)], outputs: [("iron_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 1),
         (slug: "press_copper_sheet", craft_tag: "press", inputs: [("copper_ingot", 2)], outputs: [("copper_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 2),
-        (slug: "assemble_cogwheel", craft_tag: "assemble", inputs: [("andesite_alloy", 1), ("iron_sheet", 1)], outputs: [("cogwheel", 1)], hand_ticks: Some(32), machine_ticks: 4, tier: 1),
+        (slug: "assemble_cogwheel", craft_tag: "assemble", inputs: [("wood_plank", 1), ("andesite_alloy", 1)], outputs: [("cogwheel", 1)], hand_ticks: Some(28), machine_ticks: 4, tier: 1),
         (slug: "mix_brass", craft_tag: "mix", inputs: [("copper_ingot", 2), ("zinc_ore", 2)], outputs: [("brass_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 3),
         (slug: "condense_kira", craft_tag: "mix", inputs: [("zinc_ore", 2), ("copper_sheet", 2), ("coal", 2)], outputs: [("kira_shard", 1)], hand_ticks: None, machine_ticks: 16, tier: 3),
         (slug: "assemble_precision_mech", craft_tag: "assemble", inputs: [("brass_ingot", 3), ("cogwheel", 2), ("iron_sheet", 3)], outputs: [("precision_mech", 1)], hand_ticks: None, machine_ticks: 8, tier: 3),
@@ -562,17 +639,20 @@
 
         // --- Physical Logistics Items (1:1 Crafted) ---
         (slug: "craft_shaft_segment", craft_tag: "assemble", inputs: [("andesite_alloy", 1)], outputs: [("shaft_segment", 2)], hand_ticks: Some(20), machine_ticks: 4, tier: 1),
-        (slug: "craft_belt_segment", craft_tag: "assemble", inputs: [("iron_sheet", 1), ("cured_belt_strip", 1)], outputs: [("belt_segment", 2)], hand_ticks: Some(28), machine_ticks: 4, tier: 1),
+        (slug: "craft_belt_segment", craft_tag: "assemble", inputs: [("leather", 1), ("iron_sheet", 1)], outputs: [("belt_segment", 2)], hand_ticks: Some(24), machine_ticks: 4, tier: 1),
+        (slug: "craft_belt_synthetic", craft_tag: "assemble", inputs: [("cured_belt_strip", 1), ("iron_sheet", 1)], outputs: [("belt_segment", 4)], hand_ticks: None, machine_ticks: 4, tier: 2),
         (slug: "craft_tunnel_hood", craft_tag: "assemble", inputs: [("andesite_alloy", 2), ("belt_segment", 1)], outputs: [("tunnel_hood", 2)], hand_ticks: Some(24), machine_ticks: 4, tier: 1),
         (slug: "craft_splitter_unit", craft_tag: "assemble", inputs: [("andesite_alloy", 2), ("cogwheel", 1), ("iron_sheet", 1)], outputs: [("splitter_unit", 1)], hand_ticks: Some(28), machine_ticks: 6, tier: 2),
         (slug: "craft_express_belt", craft_tag: "assemble", inputs: [("belt_segment", 2), ("brass_ingot", 1), ("cogwheel", 1)], outputs: [("express_belt_segment", 2)], hand_ticks: None, machine_ticks: 4, tier: 3),
 
         // --- Affordable Unit Machines (Built repeatedly from Mall reserve) ---
+        (slug: "craft_trade_post", craft_tag: "bench", inputs: [("stone", 8)], outputs: [("trade_post", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
         (slug: "craft_burner_smelter", craft_tag: "assemble", inputs: [("stone", 12)], outputs: [("burner_smelter", 1)], hand_ticks: Some(16), machine_ticks: 6, tier: 1),
-        (slug: "craft_storage_crate", craft_tag: "assemble", inputs: [("stone", 4), ("andesite_alloy", 2)], outputs: [("storage_crate", 1)], hand_ticks: Some(16), machine_ticks: 6, tier: 1),
-        (slug: "craft_windmill", craft_tag: "assemble", inputs: [("andesite_alloy", 4), ("iron_sheet", 2), ("cogwheel", 1)], outputs: [("windmill", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 1),
+        (slug: "craft_storage_crate", craft_tag: "assemble", inputs: [("wood_plank", 6), ("andesite_alloy", 2)], outputs: [("storage_crate", 1)], hand_ticks: Some(16), machine_ticks: 6, tier: 1),
+        (slug: "craft_windmill", craft_tag: "assemble", inputs: [("wood_plank", 4), ("sail_cloth", 2), ("andesite_alloy", 4), ("cogwheel", 1)], outputs: [("windmill", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 1),
         (slug: "craft_mechanical_press", craft_tag: "assemble", inputs: [("andesite_alloy", 3), ("iron_ingot", 2), ("cogwheel", 1)], outputs: [("mechanical_press", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 1),
         (slug: "craft_deployer_assembler", craft_tag: "assemble", inputs: [("andesite_alloy", 6), ("iron_sheet", 6), ("cogwheel", 3)], outputs: [("deployer_assembler", 1)], hand_ticks: Some(32), machine_ticks: 10, tier: 1),
+        (slug: "craft_sawmill", craft_tag: "assemble", inputs: [("wood_plank", 8), ("andesite_alloy", 6), ("iron_sheet", 4), ("cogwheel", 2)], outputs: [("sawmill", 1)], hand_ticks: Some(28), machine_ticks: 10, tier: 2),
         (slug: "craft_millstone_crusher", craft_tag: "assemble", inputs: [("stone", 12), ("andesite_alloy", 8), ("cogwheel", 4)], outputs: [("millstone_crusher", 1)], hand_ticks: Some(32), machine_ticks: 10, tier: 2),
         (slug: "craft_bulk_washer", craft_tag: "assemble", inputs: [("andesite_alloy", 8), ("iron_sheet", 8), ("copper_sheet", 6), ("cogwheel", 4)], outputs: [("bulk_washer", 1)], hand_ticks: Some(36), machine_ticks: 12, tier: 2),
         (slug: "craft_gantry_rig", craft_tag: "assemble", inputs: [("andesite_alloy", 10), ("iron_sheet", 10), ("cogwheel", 6), ("copper_sheet", 4)], outputs: [("gantry_rig", 1)], hand_ticks: Some(40), machine_ticks: 12, tier: 2),
@@ -595,11 +675,11 @@
         (slug: "craft_kirabug_treat", craft_tag: "assemble", inputs: [("kira_shard", 1), ("coal", 2)], outputs: [("kirabug_treat", 1)], hand_ticks: Some(12), machine_ticks: 4, tier: 3),
 
         // --- Living Space Props: Cheap Hand-Crafted (Night 1) -> Mid -> Factory ---
-        (slug: "craft_crate_planning_table", craft_tag: "bench", inputs: [("stone", 4), ("andesite_alloy", 1)], outputs: [("crate_planning_table", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
+        (slug: "craft_crate_planning_table", craft_tag: "bench", inputs: [("wood_plank", 6), ("andesite_alloy", 1)], outputs: [("crate_planning_table", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
         (slug: "craft_iron_drafting_desk", craft_tag: "assemble", inputs: [("crate_planning_table", 1), ("andesite_alloy", 8), ("iron_sheet", 6)], outputs: [("iron_drafting_desk", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
         (slug: "craft_triple_crt_rack", craft_tag: "assemble", inputs: [("iron_drafting_desk", 1), ("logic_coil", 4), ("dennou_core", 1), ("copper_sheet", 8)], outputs: [("triple_crt_rack", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
 
-        (slug: "craft_bedroll_pallet", craft_tag: "bench", inputs: [("stone", 4), ("cured_belt_strip", 1)], outputs: [("bedroll_pallet", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
+        (slug: "craft_bedroll_pallet", craft_tag: "bench", inputs: [("wood_plank", 6), ("cured_belt_strip", 1)], outputs: [("bedroll_pallet", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
         (slug: "craft_camp_cot", craft_tag: "assemble", inputs: [("bedroll_pallet", 1), ("iron_sheet", 4), ("cured_belt_strip", 4)], outputs: [("camp_cot", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
         (slug: "craft_sage_sofa_futon", craft_tag: "assemble", inputs: [("camp_cot", 1), ("brass_ingot", 6), ("cured_belt_strip", 12), ("iron_sheet", 8)], outputs: [("sage_sofa_futon", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
 
@@ -612,7 +692,7 @@
         (slug: "craft_mini_fridge", craft_tag: "assemble", inputs: [("brass_kettle_bar", 1), ("precision_mech", 4), ("copper_sheet", 12), ("iron_sheet", 12)], outputs: [("mini_fridge", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
 
         (slug: "craft_chalk_wallboard", craft_tag: "bench", inputs: [("stone", 6), ("andesite_alloy", 2)], outputs: [("chalk_wallboard", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 2),
-        (slug: "craft_pointless_bookshelf", craft_tag: "assemble", inputs: [("andesite_alloy", 10), ("iron_sheet", 8), ("brass_ingot", 4)], outputs: [("pointless_bookshelf", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+        (slug: "craft_pointless_bookshelf", craft_tag: "assemble", inputs: [("wood_plank", 16), ("andesite_alloy", 8), ("brass_ingot", 4)], outputs: [("pointless_bookshelf", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
         (slug: "craft_relay_globe", craft_tag: "assemble", inputs: [("dennou_core", 1), ("brass_ingot", 6), ("kira_shard", 4)], outputs: [("relay_globe", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
 
         (slug: "craft_handheld_monitor", craft_tag: "assemble", inputs: [("copper_sheet", 6), ("iron_sheet", 4), ("cogwheel", 2)], outputs: [("handheld_monitor", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
@@ -665,6 +745,7 @@
     milestones: [
         // Week 1 (Hours 1.0 - 7.0 @ ~4,200 ore/hr)
         (slug: "unlock_auger", name: "Hand Auger", tier: 1, kind: ToolUnlock("kinetic_hand_auger"), bom: [("andesite_alloy", 40), ("iron_sheet", 40), ("cogwheel", 25)], relay_scalable: false),
+        (slug: "unlock_sawmill", name: "Mechanical Saw", tier: 2, kind: MachineUnlock("sawmill"), bom: [("wood_plank", 40), ("andesite_alloy", 30), ("iron_sheet", 20)], relay_scalable: false),
         (slug: "unlock_crusher", name: "Millstone Crusher", tier: 2, kind: MachineUnlock("millstone_crusher"), bom: [("stone", 120), ("andesite_alloy", 80), ("cogwheel", 45)], relay_scalable: false),
         (slug: "unlock_gantry", name: "West-Edge Gantry", tier: 2, kind: MachineUnlock("gantry_rig"), bom: [("andesite_alloy", 400), ("iron_sheet", 450), ("cogwheel", 220), ("copper_sheet", 150)], relay_scalable: false),
         (slug: "unlock_washer", name: "Bulk Washer", tier: 2, kind: MachineUnlock("bulk_washer"), bom: [("andesite_alloy", 250), ("iron_sheet", 250), ("copper_sheet", 200), ("cogwheel", 120)], relay_scalable: false),
@@ -773,6 +854,16 @@
         ]),
         (event: AndagiParcel, lines: [
             "Misrouted parcel. ...Sweet.",
+        ]),
+        (event: TradeMarket, lines: [
+            "Trade post cleared. Scrip balances out.",
+            "Sold surplus stock for parts we can't mine.",
+            "Parcel logged at the trade post.",
+        ]),
+        (event: TreeFarm, lines: [
+            "Tucked a seed in the timber patch.",
+            "Mature timber down. Time to saw planks.",
+            "Timber grove's holding steady.",
         ]),
     ],
 )

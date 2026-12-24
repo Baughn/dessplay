@@ -103,7 +103,10 @@ pub const FLOOR_PILE_CAP: u32 = 32;
 /// Maximum simultaneous [`SurfaceTile::FloorPile`] tiles on the workshop floor.
 pub const MAX_FLOOR_PILES: usize = 8;
 
-/// Surface layer tile (machines, belts, splitters, tunnels, floor piles).
+/// Growth ticks per Timber Grove tree stage (`0 -> 1 -> 2` = `120` ticks = `30s`).
+pub const TREE_STAGE_TICKS: u16 = 60;
+
+/// Surface layer tile (machines, belts, splitters, tunnels, floor piles, trees).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurfaceTile {
     /// Open walkable floor.
@@ -162,6 +165,14 @@ pub enum SurfaceTile {
         item: ItemId,
         /// Number of items stacked on this tile (`1..=32`).
         count: u32,
+    },
+    /// Growing or mature Timber Grove tree (`1:1` backed by `tree_seed` until chopped).
+    /// Stages: `0` = sprout, `1` = sapling, `2` = mature (harvestable into `4 wood_log + 2 tree_seed`).
+    Tree {
+        /// Growth stage (`0..=2`).
+        stage: u8,
+        /// Ticks accumulated toward next growth stage (`0..TREE_STAGE_TICKS`).
+        grow_ticks: u16,
     },
 }
 
@@ -366,6 +377,18 @@ pub enum GhostOp {
         /// Optional filter item.
         filter: Option<ItemId>,
     },
+    /// In-place upgrade of an existing machine (`upgrade_from` -> `kind`, `1:1` conserved).
+    UpgradeMachine {
+        /// Upgraded machine archetype.
+        kind: MachineId,
+    },
+    /// In-place upgrade of an existing surface belt (`belt_segment` -> `express_belt_segment`).
+    UpgradeBelt {
+        /// Target belt tier (`3`).
+        tier: u8,
+        /// Target backing item (`express_belt_segment`).
+        backing_item: ItemId,
+    },
     /// Dismantle an obsolete surface entity (`1:1` refunds into inventory).
     DeconstructSurface,
 }
@@ -373,7 +396,7 @@ pub enum GhostOp {
 impl GhostOp {
     /// Priority tier for machine-first execution:
     /// `0` = Deconstruct, `1` = Generators, `2` = Underfloor Shafts,
-    /// `3` = Processors/Storage/Miners, `4` = Surface Belts/Tunnels/Splitters.
+    /// `3` = Processors/Storage/Miners/Upgrades, `4` = Surface Belts/Tunnels/Splitters.
     /// Building Generators + Shafts before SU-drawing Machines prevents
     /// construction-time overstress faults.
     pub fn build_priority(&self, catalog: &Catalog) -> u8 {
@@ -390,15 +413,23 @@ impl GhostOp {
                 }
             }
             Self::BuildShaft { .. } => 2,
-            Self::BuildBelt { .. } | Self::BuildTunnel { .. } | Self::BuildSplitter { .. } => 4,
+            Self::UpgradeMachine { .. } => 3,
+            Self::BuildBelt { .. }
+            | Self::BuildTunnel { .. }
+            | Self::BuildSplitter { .. }
+            | Self::UpgradeBelt { .. } => 4,
         }
     }
 
     /// The exact `1:1` crafted item required to execute this build ghost (`None` for Deconstruct).
     pub fn required_item(&self, catalog: &Catalog) -> Option<ItemId> {
         match self {
-            Self::BuildMachine { kind, .. } => Some(catalog.machine(*kind).item),
-            Self::BuildBelt { backing_item, .. } => Some(*backing_item),
+            Self::BuildMachine { kind, .. } | Self::UpgradeMachine { kind } => {
+                Some(catalog.machine(*kind).item)
+            }
+            Self::BuildBelt { backing_item, .. } | Self::UpgradeBelt { backing_item, .. } => {
+                Some(*backing_item)
+            }
             Self::BuildShaft { .. } => Some(catalog.shaft_item),
             Self::BuildTunnel { .. } => Some(catalog.tunnel_item),
             Self::BuildSplitter { .. } => Some(catalog.splitter_item),
@@ -475,6 +506,13 @@ pub enum FxKind {
         item: ItemId,
         /// Quantity delivered.
         qty: u32,
+    },
+    /// Brief right-edge / trade-post parcel flash (`» +8c` / `« +2 leather`).
+    TradeParcel {
+        /// True when receiving bought goods, false when dispatching exported goods.
+        incoming: bool,
+        /// Compact label for renderer display.
+        text: String,
     },
 }
 
@@ -562,6 +600,9 @@ pub struct ZoneRects {
     pub east_dock: Rect,
     /// Central stratified production floor.
     pub production: Rect,
+    /// Compact reserved Timber Grove patch for planting & harvesting trees.
+    #[serde(default)]
+    pub grove: Rect,
     /// Reserved bottom-right rectangle for the Recent Constructions HUD pane (`None` when tiny).
     pub build_log: Option<Rect>,
 }
@@ -620,6 +661,9 @@ pub struct World {
     pub focus_q8: u16,
     /// Remaining ticks on active provision focus buff.
     pub focus_buff_ticks: u16,
+    /// Display name of the currently active provision buff (e.g. `"Coffee"`), if any.
+    #[serde(default)]
+    pub active_provision_name: Option<String>,
     /// Remaining ticks on active Mojo kirabug treat speed buff.
     pub mojo_buff_ticks: u16,
     /// Ephemeral VFX / bark ring (bounded to 32 entries).
@@ -662,6 +706,7 @@ impl World {
             macro_project: None,
             focus_q8: 256,
             focus_buff_ticks: 0,
+            active_provision_name: None,
             mojo_buff_ticks: 0,
             fx_ring: Vec::new(),
             recent_builds: VecDeque::new(),
@@ -739,6 +784,119 @@ impl World {
                 28,
             );
         }
+    }
+
+    /// Count active [`SurfaceTile::Tree`] tiles on the workshop grid.
+    pub fn tree_count(&self) -> usize {
+        self.cells
+            .iter()
+            .filter(|c| matches!(c.surface, SurfaceTile::Tree { .. }))
+            .count()
+    }
+
+    /// Find any mature (`stage == 2`) [`SurfaceTile::Tree`] tile on the grid.
+    pub fn find_mature_tree(&self) -> Option<Pos> {
+        for y in 1..self.height {
+            for x in 0..self.width {
+                let p = Pos::new(x, y);
+                if matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Tree { stage: 2, .. })
+                ) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Find an empty planting cell inside `zones.grove` (spaced nicely so trees look tidy).
+    pub fn find_grove_plant_pos(&self) -> Option<Pos> {
+        let g = self.zones.grove;
+        let y_hi = g.bottom().min(self.height);
+        let x_hi = g.right().min(self.width);
+        // Pass 1: staggered checkerboard spacing inside grove.
+        for y in g.y.max(1)..y_hi {
+            for x in g.x..x_hi {
+                if (x + y) % 2 != 0 {
+                    continue;
+                }
+                let p = Pos::new(x, y);
+                if !self.zones.living.contains(p)
+                    && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                    && !self.ghosts.contains_key(&p)
+                    && matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
+                {
+                    return Some(p);
+                }
+            }
+        }
+        // Pass 2: any remaining open cell inside grove.
+        for y in g.y.max(1)..y_hi {
+            for x in g.x..x_hi {
+                let p = Pos::new(x, y);
+                if !self.zones.living.contains(p)
+                    && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                    && !self.ghosts.contains_key(&p)
+                    && matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
+                {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Plant a stage-0 sprout at `pos` (caller deducts `1× tree_seed`).
+    pub fn plant_tree(&mut self, pos: Pos) -> bool {
+        if pos.y == 0
+            || self.zones.living.contains(pos)
+            || self.zones.build_log.is_some_and(|bl| bl.contains(pos))
+        {
+            return false;
+        }
+        let Some(c) = self.cell_mut(pos) else {
+            return false;
+        };
+        if matches!(c.surface, SurfaceTile::Empty) {
+            c.surface = SurfaceTile::Tree {
+                stage: 0,
+                grow_ticks: 0,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Harvest a mature (`stage == 2`) tree at `pos`, yielding `4 wood_log + 2 tree_seed`
+    /// with exact conservation-ledger accounting (`recipe_in: 1 tree_seed`,
+    /// `recipe_out: 4 wood_log + 2 tree_seed`).
+    pub fn chop_mature_tree(&mut self, catalog: &Catalog, pos: Pos) -> Option<Vec<(ItemId, u32)>> {
+        let c = self.cell_mut(pos)?;
+        if !matches!(c.surface, SurfaceTile::Tree { stage: 2, .. }) {
+            return None;
+        }
+        c.surface = SurfaceTile::Empty;
+        *self
+            .ledger
+            .recipe_in
+            .entry(catalog.tree_seed_item)
+            .or_insert(0) += 1;
+        *self
+            .ledger
+            .recipe_out
+            .entry(catalog.wood_log_item)
+            .or_insert(0) += 4;
+        *self
+            .ledger
+            .recipe_out
+            .entry(catalog.tree_seed_item)
+            .or_insert(0) += 2;
+        Some(vec![
+            (catalog.wood_log_item, 4),
+            (catalog.tree_seed_item, 2),
+        ])
     }
 
     /// Count active [`SurfaceTile::FloorPile`] tiles on the workshop grid.
@@ -874,6 +1032,7 @@ impl World {
             for x in 1..self.width.saturating_sub(1) {
                 let p = Pos::new(x, y);
                 if self.zones.living.contains(p)
+                    || self.zones.grove.contains(p)
                     || self.zones.build_log.is_some_and(|bl| bl.contains(p))
                     || self.ghosts.contains_key(&p)
                 {
@@ -1117,9 +1276,8 @@ impl World {
         Some(refund)
     }
 
-    /// Remove a surface logistics tile (Belt / Splitter / Tunnel) at `pos` and
-    /// return its backing item + any carried item (`1:1` conserved).
-    pub fn remove_surface_tile_raw(&mut self, pos: Pos) -> Vec<(ItemId, u32)> {
+    /// Remove a surface logistics/pile/tree tile at `pos` and return its conserved items.
+    pub fn remove_surface_tile_raw(&mut self, catalog: &Catalog, pos: Pos) -> Vec<(ItemId, u32)> {
         let Some(c) = self.cell_mut(pos) else {
             return Vec::new();
         };
@@ -1146,6 +1304,10 @@ impl World {
                 }
                 c.surface = SurfaceTile::Empty;
             }
+            SurfaceTile::Tree { .. } => {
+                refund.push((catalog.tree_seed_item, 1));
+                c.surface = SurfaceTile::Empty;
+            }
             SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
         }
         refund
@@ -1169,7 +1331,7 @@ impl World {
                 PortIo::Bidir => true,
             },
             SurfaceTile::MachinePart { .. } => true,
-            SurfaceTile::Empty | SurfaceTile::FloorPile { .. } => false,
+            SurfaceTile::Empty | SurfaceTile::FloorPile { .. } | SurfaceTile::Tree { .. } => false,
         }
     }
 
@@ -1271,6 +1433,67 @@ impl World {
     /// Advance all machines (fuel burn, crafting, belt I/O) and backpressure belts.
     pub fn step_machines_and_belts(&mut self, catalog: &Catalog) {
         self.recompute_kinetics(catalog);
+
+        // 0. Advance Timber Grove tree growth (`0 -> 1 -> 2` over 120 ticks = 30s).
+        for c in &mut self.cells {
+            if let SurfaceTile::Tree { stage, grow_ticks } = &mut c.surface
+                && *stage < 2
+            {
+                *grow_ticks = grow_ticks.saturating_add(1);
+                if *grow_ticks >= TREE_STAGE_TICKS {
+                    *grow_ticks = 0;
+                    *stage += 1;
+                }
+            }
+        }
+
+        // 0b. Powered Mechanical Saws passively harvest & replant mature grove trees!
+        if self.tick.is_multiple_of(20) {
+            let saw_uids: Vec<u32> = self
+                .machines
+                .values()
+                .filter(|m| {
+                    !m.disabled
+                        && matches!(
+                            catalog.machine(m.kind).behavior,
+                            MachineBehavior::Processor { craft_tag, .. } if craft_tag == catalog.saw_tag
+                        )
+                        && self
+                            .networks
+                            .get(usize::from(m.network_id))
+                            .is_some_and(|n| !n.overstressed && n.rpm_tier > 0)
+                })
+                .map(|m| m.uid)
+                .collect();
+            for uid in saw_uids {
+                let has_room = self
+                    .machines
+                    .get(&uid)
+                    .is_some_and(|m| m.outputs.values().copied().sum::<u32>() < 24);
+                if !has_room {
+                    continue;
+                }
+                if let Some(tree_pos) = self.find_mature_tree()
+                    && let Some(yield_items) = self.chop_mature_tree(catalog, tree_pos)
+                {
+                    // Immediately replant in-place using 1 of the 2 yielded seeds!
+                    let replanted = self.plant_tree(tree_pos);
+                    if let Some(m) = self.machines.get_mut(&uid) {
+                        for (id, qty) in yield_items {
+                            let add = if replanted && id == catalog.tree_seed_item {
+                                qty.saturating_sub(1)
+                            } else {
+                                qty
+                            };
+                            if add > 0 {
+                                *m.outputs.entry(id).or_insert(0) += add;
+                            }
+                        }
+                    }
+                    self.push_fx(tree_pos, FxKind::CompileFlash, 2);
+                }
+            }
+        }
 
         // 1. Step machines (fuel burn & recipe progress).
         let uids: Vec<u32> = self.machines.keys().copied().collect();
@@ -1426,8 +1649,19 @@ impl World {
         // 2. Machine port I/O with adjacent belts/tunnels/splitters.
         self.step_machine_belt_io(catalog);
 
-        // 3. Backpressure belt/splitter/tunnel advancement.
-        self.step_belts();
+        // 3. Backpressure belt/splitter/tunnel advancement (visibly scaled by active RPM tier).
+        let max_rpm = self
+            .networks
+            .iter()
+            .filter(|n| !n.overstressed)
+            .map(|n| n.rpm_tier)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        self.step_belts(max_rpm);
+        if max_rpm >= 3 {
+            self.step_belts(1);
+        }
     }
 
     fn step_machine_belt_io(&mut self, catalog: &Catalog) {
@@ -1527,13 +1761,13 @@ impl World {
         }
     }
 
-    fn step_belts(&mut self) {
+    fn step_belts(&mut self, rpm_step: u8) {
         let n = self.cells.len();
         let w = self.width;
         let h = self.height;
         let mut moved = vec![false; n];
 
-        // Decrement item transit timers first.
+        // Decrement item transit timers scaled by active kinetic RPM tier (`1..=3`).
         for c in &mut self.cells {
             match &mut c.surface {
                 SurfaceTile::Belt {
@@ -1545,7 +1779,7 @@ impl World {
                 | SurfaceTile::Tunnel {
                     item: Some((_, t)), ..
                 } => {
-                    *t = t.saturating_sub(1);
+                    *t = t.saturating_sub(rpm_step.max(1));
                 }
                 _ => {}
             }
@@ -1702,6 +1936,9 @@ impl World {
                 SurfaceTile::FloorPile { item, count } => {
                     *actual.entry(item).or_insert(0) += u64::from(count);
                 }
+                SurfaceTile::Tree { .. } => {
+                    *actual.entry(catalog.tree_seed_item).or_insert(0) += 1;
+                }
                 SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
             }
             if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
@@ -1762,6 +1999,7 @@ impl World {
             self.focus_buff_ticks -= 1;
             if self.focus_buff_ticks == 0 {
                 self.focus_q8 = 256;
+                self.active_provision_name = None;
             }
         }
         if self.mojo_buff_ticks > 0 {
@@ -1859,9 +2097,10 @@ impl World {
                         SurfaceTile::Belt { .. }
                         | SurfaceTile::Splitter { .. }
                         | SurfaceTile::Tunnel { .. }
-                        | SurfaceTile::FloorPile { .. },
+                        | SurfaceTile::FloorPile { .. }
+                        | SurfaceTile::Tree { .. },
                     ) => {
-                        refunds.extend(self.remove_surface_tile_raw(p));
+                        refunds.extend(self.remove_surface_tile_raw(catalog, p));
                     }
                     _ => {}
                 }
@@ -1905,9 +2144,13 @@ impl World {
                 MachineBehavior::DepotPort { .. } => {
                     depot_ok = true;
                     tags.insert(catalog.depot_order_tag);
+                    tags.insert(catalog.trade_tag);
                 }
                 _ => {}
             }
+        }
+        if items.contains(&catalog.tree_seed_item) {
+            items.insert(catalog.wood_log_item);
         }
         if depot_ok {
             items.insert(catalog.credit_item);
@@ -1916,7 +2159,13 @@ impl World {
         loop {
             let mut changed = false;
             for r in &catalog.recipes {
-                let can = r.hand_ticks.is_some() || tags.contains(&r.craft_tag);
+                let is_market =
+                    r.craft_tag == catalog.trade_tag || r.craft_tag == catalog.depot_order_tag;
+                let can = if is_market {
+                    tags.contains(&r.craft_tag)
+                } else {
+                    r.hand_ticks.is_some() || tags.contains(&r.craft_tag)
+                };
                 if !can {
                     continue;
                 }
@@ -2019,6 +2268,15 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     let prod_h = h.saturating_sub(prod_y);
     let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
 
+    // Compact bottom-left Timber Grove patch reserved inside the workshop floor.
+    let (grove_w, grove_h): (u16, u16) = if w >= 56 && h >= 22 { (8, 4) } else { (6, 3) };
+    let grove = Rect::new(
+        prod_x,
+        h.saturating_sub(grove_h.saturating_add(1)).max(prod_y),
+        grove_w.min(prod_w),
+        grove_h.min(prod_h),
+    );
+
     ZoneRects {
         living,
         threshold,
@@ -2026,6 +2284,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         power_spine,
         east_dock,
         production,
+        grove,
         build_log,
     }
 }
@@ -2034,6 +2293,7 @@ fn default_t1_machines(catalog: &Catalog) -> BTreeSet<MachineId> {
     let mut set = BTreeSet::new();
     for slug in [
         "alcove_workbench",
+        "trade_post",
         "burner_smelter",
         "storage_crate",
         "windmill",
@@ -2052,7 +2312,10 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         SurfaceTile::Belt { item, .. }
         | SurfaceTile::Splitter { item, .. }
         | SurfaceTile::Tunnel { item, .. } => *item = None,
-        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::FloorPile { .. } => {}
+        SurfaceTile::Empty
+        | SurfaceTile::MachinePart { .. }
+        | SurfaceTile::FloorPile { .. }
+        | SurfaceTile::Tree { .. } => {}
     }
 }
 
@@ -2061,7 +2324,10 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         SurfaceTile::Belt { item, .. }
         | SurfaceTile::Splitter { item, .. }
         | SurfaceTile::Tunnel { item, .. } => *item = Some(val),
-        SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::FloorPile { .. } => {}
+        SurfaceTile::Empty
+        | SurfaceTile::MachinePart { .. }
+        | SurfaceTile::FloorPile { .. }
+        | SurfaceTile::Tree { .. } => {}
     }
 }
 

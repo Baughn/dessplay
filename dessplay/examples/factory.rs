@@ -20,16 +20,16 @@ use tuirealm::ratatui::style::Style;
 use tuirealm::ratatui::widgets::{Block, Borders, Paragraph};
 
 const SYNTHETIC_CHAT: &[&str] = &[
-    "kim: episode 03 is 1080p!!",
-    "nero: iron copper coal stone",
-    "baughn: WHAT?! that twist!!",
-    "quickshot: lol nice sakuga",
-    "kim: 12:34 timestamp check",
-    "nero: wait pause? no keep on",
-    "baughn: crafting belts + cogs",
-    "quickshot: 1080p zinc veins!",
-    "kim: AMAZING animation here",
-    "nero: andesite smelter gooo",
+    "kim: episode 03 is 1080p...",
+    "nero: iron copper coal stone.",
+    "baughn: WHAT?! that twist...",
+    "quickshot: lol nice sakuga.",
+    "kim: 12:34 timestamp check...",
+    "nero: wait pause? no keep on.",
+    "baughn: crafting belts + cogs.",
+    "quickshot: 1080p zinc veins...",
+    "kim: AMAZING animation here.",
+    "nero: andesite smelter gooo...",
 ];
 
 #[derive(Clone, Copy)]

@@ -1275,4 +1275,63 @@ mod tests {
             "non-stepped resize repaint must still render mined chat holes"
         );
     }
+
+    #[test]
+    fn timber_grove_trade_parcel_crate_fill_and_stock_header_render_cleanly() {
+        use crate::factory::world::{FxKind, Pos, SurfaceTile};
+        let total = Rect::new(0, 0, 120, 34);
+        let canvas = Rect::new(42, 0, 78, 34);
+        let mut buf = Buffer::empty(total);
+        let mut sim = FactorySim::new(0x0001_5A40, 78, 34).unwrap();
+
+        // Plant all 3 tree stages inside the Timber Grove.
+        let gx = sim.world.zones.grove.x.max(2);
+        let gy = sim.world.zones.grove.y.max(2);
+        for (dx, stage) in [(0u16, 0u8), (1, 1), (2, 2)] {
+            if let Some(cell) = sim.world.cell_mut(Pos::new(gx + dx, gy)) {
+                cell.surface = SurfaceTile::Tree {
+                    stage,
+                    grow_ticks: 0,
+                };
+            }
+        }
+        // Emit a TradeParcel FX event at row 8.
+        sim.world.push_fx(
+            Pos::new(70, 8),
+            FxKind::TradeParcel {
+                incoming: true,
+                text: "« +2 Leather".to_string(),
+            },
+            8,
+        );
+        // Give Isako some credits & wood so stock header shows them.
+        let wood_id = sim.catalog.item_id("wood_log").unwrap();
+        let scrip_id = sim.catalog.credit_item;
+        if let Some(isako) = sim.brain.workers.first_mut() {
+            isako.add_item(wood_id, 9);
+            isako.add_item(scrip_id, 24);
+        }
+
+        render_sim_frame(&mut buf, &sim, canvas, None, true);
+        let rendered: String = (canvas.top()..canvas.bottom())
+            .map(|y| {
+                (canvas.left()..canvas.right())
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains(',') && rendered.contains('╽') && rendered.contains('▓'),
+            "all 3 Timber Grove stages (, ╽ ▓) must render:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("« +2 Leather"),
+            "TradeParcel FX text must render:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("W:9") && rendered.contains("24c") && rendered.contains("T:3"),
+            "compact stock telemetry (W:9, 24c, T:3) must render in header:\n{rendered}"
+        );
+    }
 }

@@ -198,9 +198,10 @@ pub fn plan_blueprint(
     let w = world.width;
     let h = world.height;
     let mut blocked = vec![false; usize::from(w) * usize::from(h)];
-    // Mark HUD header row 0, LivingZone, BuildLog HUD, and existing machines blocked for surface belts.
+    // Mark HUD header row 0, LivingZone, Timber Grove, BuildLog HUD, and existing machines blocked for surface belts.
     mark_rect(&mut blocked, w, h, Rect::new(0, 0, w, 1));
     mark_rect(&mut blocked, w, h, world.zones.living);
+    mark_rect(&mut blocked, w, h, world.zones.grove);
     if let Some(bl) = world.zones.build_log {
         mark_rect(&mut blocked, w, h, bl);
     }
@@ -421,7 +422,7 @@ fn best_generator(catalog: &Catalog, world: &World, prefer_passive: bool) -> Opt
 fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<Option<Pos>> {
     let mut result: Vec<Option<Pos>> = vec![None; nodes.len()];
     let mut claimed_existing: Vec<u32> = Vec::new();
-    let mut occupied_rects: Vec<Rect> = vec![world.zones.living];
+    let mut occupied_rects: Vec<Rect> = vec![world.zones.living, world.zones.grove];
     if let Some(bl) = world.zones.build_log {
         occupied_rects.push(bl);
     }

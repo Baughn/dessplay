@@ -255,6 +255,10 @@ pub enum BarkEvent {
     BookshelfVanity,
     /// Rare andagi parcel ordered.
     AndagiParcel,
+    /// Surplus sold or non-mineable components traded at Trade Post / Depot.
+    TradeMarket,
+    /// Planting or harvesting trees in the workshop Timber Grove.
+    TreeFarm,
 }
 
 /// What completing a multi-night `ProjectEscrow` milestone unlocks.
@@ -571,14 +575,30 @@ pub struct Catalog {
     pub bench_tag: TagId,
     /// Interned `"depot_order"` tag ID.
     pub depot_order_tag: TagId,
+    /// Interned `"trade"` tag ID (early Trade Post / Depot market).
+    pub trade_tag: TagId,
+    /// Interned `"saw"` tag ID (Mechanical Saw lumber processing).
+    pub saw_tag: TagId,
     /// Interned `"credit_scrip"` item ID.
     pub credit_item: ItemId,
     /// Interned `"coal"` item ID (primary burner fuel).
     pub coal_item: ItemId,
     /// Interned `"stone"` item ID.
     pub stone_item: ItemId,
+    /// Interned `"tree_seed"` item ID (mined from `.` periods in chat).
+    pub tree_seed_item: ItemId,
+    /// Interned `"wood_log"` item ID (harvested from mature Timber Grove trees).
+    pub wood_log_item: ItemId,
+    /// Interned `"wood_plank"` item ID.
+    pub wood_plank_item: ItemId,
+    /// Interned `"leather"` item ID (non-mineable traded component).
+    pub leather_item: ItemId,
+    /// Interned `"sail_cloth"` item ID (non-mineable traded component).
+    pub sail_cloth_item: ItemId,
     /// Interned `"belt_segment"` item ID.
     pub belt_t1_item: ItemId,
+    /// Interned `"express_belt_segment"` item ID.
+    pub express_belt_item: ItemId,
     /// Interned `"shaft_segment"` item ID.
     pub shaft_item: ItemId,
     /// Interned `"tunnel_hood"` item ID.
@@ -661,6 +681,8 @@ impl Catalog {
 
         let bench_tag = intern_tag("bench");
         let depot_order_tag = intern_tag("depot_order");
+        let trade_tag = intern_tag("trade");
+        let saw_tag = intern_tag("saw");
 
         for (idx, it) in raw.items.iter().enumerate() {
             if item_by_slug
@@ -1047,10 +1069,18 @@ impl Catalog {
             starter_kit,
             bench_tag,
             depot_order_tag,
+            trade_tag,
+            saw_tag,
             credit_item: lookup_item("credit_scrip")?,
             coal_item: lookup_item("coal")?,
             stone_item: lookup_item("stone")?,
+            tree_seed_item: lookup_item("tree_seed")?,
+            wood_log_item: lookup_item("wood_log")?,
+            wood_plank_item: lookup_item("wood_plank")?,
+            leather_item: lookup_item("leather")?,
+            sail_cloth_item: lookup_item("sail_cloth")?,
             belt_t1_item: lookup_item("belt_segment")?,
+            express_belt_item: lookup_item("express_belt_segment")?,
             shaft_item: lookup_item("shaft_segment")?,
             tunnel_item: lookup_item("tunnel_hood")?,
             splitter_item: lookup_item("splitter_unit")?,
@@ -1139,6 +1169,7 @@ impl Catalog {
                     MachineBehavior::DepotPort { .. } => {
                         depot_unlocked = true;
                         reachable_tags.insert(self.depot_order_tag);
+                        reachable_tags.insert(self.trade_tag);
                     }
                     MachineBehavior::Storage { .. }
                     | MachineBehavior::ChatMiner { .. }
@@ -1146,8 +1177,15 @@ impl Catalog {
                 }
             }
 
-            // Once Slipstream Depot is reachable, exporting any reachable tradeable
-            // item yields `credit_scrip`.
+            // Planting & chopping a Timber Grove tree turns `tree_seed` into `wood_log`.
+            if reachable_items.contains(&self.tree_seed_item)
+                && reachable_items.insert(self.wood_log_item)
+            {
+                changed = true;
+            }
+
+            // Once Trade Post or Slipstream Depot is reachable, exporting any reachable
+            // tradeable item yields `credit_scrip`.
             if depot_unlocked
                 && !reachable_items.contains(&self.credit_item)
                 && reachable_items
@@ -1159,8 +1197,15 @@ impl Catalog {
             }
 
             // Unlock recipes whose craft tag (or hand-craft) and inputs are reachable.
+            // Trade/depot_order recipes require an active Trade Post / DepotPort (`depot_unlocked`)!
             for r in &self.recipes {
-                let can_craft = r.hand_ticks.is_some() || reachable_tags.contains(&r.craft_tag);
+                let is_market =
+                    r.craft_tag == self.trade_tag || r.craft_tag == self.depot_order_tag;
+                let can_craft = if is_market {
+                    reachable_tags.contains(&r.craft_tag)
+                } else {
+                    r.hand_ticks.is_some() || reachable_tags.contains(&r.craft_tag)
+                };
                 if !can_craft {
                     continue;
                 }
