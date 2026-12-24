@@ -59,6 +59,8 @@ Add new days at the top. Add new entries at the bottom of existing days.
   from both. The Inventory box now lists just what she is carrying.
 - Fixed: Isako no longer stops working for good an hour or so in, stuck at
   "Hand Auger (0%)". Workshops where she already has will pick up again.
+- Fixed: Osaka's shelf no longer stays hidden after a window resize because of
+  text she had moved earlier; the text goes back where it came from.
 
 ## 2026-12-23
 

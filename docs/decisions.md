@@ -6831,3 +6831,14 @@ Rule: same proposal, "What Isako can carry".
   to the alcove, and escrow leaves only the reserve and what the job has staged.
   `isako_keeps_supplying_projects_with_what_she_can_carry` runs whole evenings,
   because the existing tests all stopped before the first project.
+
+## Moved text gives way to her shelf (2026-12-24)
+
+Rule: design.md, the houseguest's moved text.
+
+A pull was refused across her shelf's run, but text she had already moved was
+only re-checked against protected panes. A resize could then bring the shelf
+(anchored to a side of its pane) to that text, and the shelf stayed hidden until
+the text went back. The per-frame check now uses the same kept-out runs as the
+pull. The things she makes already did, and a resize clears them anyway.
+Found by `long_visits_with_a_shelf_and_the_chat_over_a_nook_never_touch_what_is_protected`.

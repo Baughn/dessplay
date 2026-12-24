@@ -1587,7 +1587,8 @@ this section states what is built.
   each moved glyph is dropped if its source no longer shows what she took
   or its target stopped being free (a free cell is blank, or a hole
   another moved glyph left); dropping repeats until stable. Wide glyphs
-  move whole. At most 60 glyphs. Her body never stands over moved text or
+  move whole. At most 60 glyphs. Text she moved goes back if her shelf's run
+  (shown or not) comes to where it sits, as on a resize. Her body never stands over moved text or
   holes. The goodbye rain re-knits holes and moved glyphs back to the
   real text; a moved wide glyph rains as one brick with the cell after
   it (whatever it covered there, a hole included), shows whole or not

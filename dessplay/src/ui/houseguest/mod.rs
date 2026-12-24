@@ -3254,7 +3254,12 @@ impl Guest {
                 // frame (her structures, written already, are on none of
                 // its cells), then its cells join the protected set so she
                 // never stands over moved text or the holes it left.
-                visit.layer.validate(buf, &view.protected);
+                // Her shelves' runs and margins count as protected, shown or
+                // not: a resize can bring one to where text she moved
+                // already sits, and it would stay hidden for as long.
+                let mut held = view.protected.clone();
+                held.extend(structures::kept_out(&self.ledger.home, &view.nooks));
+                visit.layer.validate(buf, &held);
                 // Her furniture stands on blank cells, clear of protected
                 // ones, moved text, and her; what doesn't fit is in the
                 // closet this frame. Placed, it's solid to text; she walks
