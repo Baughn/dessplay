@@ -257,6 +257,10 @@ pub struct FactoryOverlay {
     isako_facing_left: bool,
     /// Single-canvas opaque `easel` Living Space compositor (Kitty/iTerm2 truecolor).
     living_gfx: living_gfx::LivingCompositor,
+    /// True after an explicit user workshop reset until `UiSnapshot`'s CRDT
+    /// `factory_depot[self_user]` reflects the cleared default manifest, so
+    /// stale pre-reset frames never resurrect old Vault stock via `merge_monotonic`.
+    awaiting_remote_reset: bool,
 }
 
 impl FactoryOverlay {
@@ -283,6 +287,7 @@ impl FactoryOverlay {
             last_isako_x: None,
             isako_facing_left: false,
             living_gfx: living_gfx::LivingCompositor::default(),
+            awaiting_remote_reset: false,
         })
     }
 
@@ -304,7 +309,36 @@ impl FactoryOverlay {
             last_isako_x: None,
             isako_facing_left: false,
             living_gfx: living_gfx::LivingCompositor::default(),
+            awaiting_remote_reset: false,
         })
+    }
+
+    /// Replace the active simulation with a fresh Day-1 workshop in place,
+    /// preserving the terminal image picker and guarding against stale
+    /// pre-reset CRDT `factory_depot[self_user]` snapshots.
+    pub fn reset(&mut self, seed: u64) {
+        let (w, h) = (self.sim.world.width, self.sim.world.height);
+        match FactorySim::new(seed, w, h) {
+            Ok(sim) => {
+                self.sim = sim;
+                self.last_output = None;
+                self.last_step_ms = None;
+                self.last_save_ms = 0;
+                self.dirty_for_save = false;
+                self.keep_unsaved = false;
+                self.last_remote_key = None;
+                self.last_remote_apply_ms = 0;
+                self.wall_origin_ms = current_unix_ms();
+                self.monotonic_origin_ms = None;
+                self.last_isako_x = None;
+                self.isako_facing_left = false;
+                self.living_gfx.clear_cache();
+                self.awaiting_remote_reset = true;
+            }
+            Err(error) => {
+                tracing::error!(%error, "rebuilding houseguest v2 catalog during reset");
+            }
+        }
     }
 
     /// Supply the terminal's image-protocol picker (queried once by `shell.rs`)
@@ -363,14 +397,35 @@ impl FactoryOverlay {
     /// buffers stay compact while still advancing staleness/shipping timers.
     pub fn sync_remote(&mut self, sync: &RemoteSyncSnapshot, now: u64) {
         let wall_ms = self.wall_ms(now);
-        let key = RemoteSyncKey::from_snapshot(sync);
+        let effective_owned;
+        let effective = if self.awaiting_remote_reset {
+            let self_cleared = sync
+                .manifests
+                .get(&sync.self_user)
+                .is_none_or(|m| *m == LocalManifest::default());
+            if self_cleared {
+                self.awaiting_remote_reset = false;
+                sync
+            } else {
+                // Pre-reset manifest still visible in `UiSnapshot` while
+                // `SyncActor` applies the cleared default — strip `self_user`
+                // so `merge_monotonic` cannot resurrect old Vault stock!
+                let mut scrubbed = sync.clone();
+                scrubbed.manifests.remove(&scrubbed.self_user);
+                effective_owned = scrubbed;
+                &effective_owned
+            }
+        } else {
+            sync
+        };
+        let key = RemoteSyncKey::from_snapshot(effective);
         let changed = self.last_remote_key.as_ref() != Some(&key);
-        let due_refresh = sync.sync_adopted
+        let due_refresh = effective.sync_adopted
             && wall_ms.saturating_sub(self.last_remote_apply_ms) >= REMOTE_SYNC_REFRESH_MS;
         if !changed && !due_refresh {
             return;
         }
-        self.sim.apply_remote_sync(sync, wall_ms);
+        self.sim.apply_remote_sync(effective, wall_ms);
         self.last_remote_key = Some(key);
         self.last_remote_apply_ms = wall_ms;
     }
@@ -1510,6 +1565,79 @@ mod tests {
         assert!(
             !inner_text.contains("BNC") && !inner_text.contains("▛═") && !inner_text.contains("═▜"),
             "pixel Living Space must omit Unicode workbench & in-living worker tokens"
+        );
+    }
+
+    #[test]
+    fn factory_reset_wipes_workshop_and_ignores_stale_pre_reset_self_manifest() {
+        use std::collections::BTreeSet;
+        let (mut buf, chat, canvas, _) = sample_buffer();
+        let mut overlay = FactoryOverlay::new(77).unwrap();
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+        for step in 0..20u64 {
+            overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
+        }
+        assert!(overlay.sim().world.tick > 0);
+        assert!(overlay.dirty_for_save);
+
+        // Reset in place -> fresh Day-1 state, not dirty yet, awaiting remote reset.
+        overlay.reset(88);
+        assert_eq!(overlay.sim().world.tick, 0);
+        assert_eq!(overlay.sim().world.machines.len(), 1);
+        assert!(!overlay.dirty_for_save);
+        assert!(overlay.awaiting_remote_reset);
+
+        // Stale pre-reset CRDT snapshot still carrying old Vault stock for `kim`
+        // must NOT resurrect old Vault counters via `merge_monotonic`!
+        let mut stale_self = LocalManifest {
+            tech_tier: 3,
+            last_active_sec: 9_999,
+            ..LocalManifest::default()
+        };
+        stale_self.vault.insert(
+            "iron_ingot".to_string(),
+            LocalDepotCounter {
+                exported: 500,
+                imported: 0,
+            },
+        );
+        let stale_sync = RemoteSyncSnapshot {
+            self_user: "kim".to_string(),
+            sync_adopted: true,
+            shared_now_sec: 10_000,
+            present_peers: BTreeSet::from(["kim".to_string()]),
+            manifests: BTreeMap::from([("kim".to_string(), stale_self)]),
+        };
+        overlay.sync_remote(&stale_sync, 10_000);
+        assert!(
+            overlay.awaiting_remote_reset,
+            "stale pre-reset self manifest must keep reset guard armed"
+        );
+        assert_eq!(
+            overlay.sim().depot.vault.get("iron_ingot"),
+            None,
+            "stale pre-reset Vault stock must NOT be re-imported after reset"
+        );
+
+        // Once SyncActor delivers the cleared default manifest, the guard disarms.
+        let cleared_sync = RemoteSyncSnapshot {
+            manifests: BTreeMap::from([("kim".to_string(), LocalManifest::default())]),
+            ..stale_sync
+        };
+        overlay.sync_remote(&cleared_sync, 10_500);
+        assert!(
+            !overlay.awaiting_remote_reset,
+            "cleared default self manifest should disarm awaiting_remote_reset"
         );
     }
 }

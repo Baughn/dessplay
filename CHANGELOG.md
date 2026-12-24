@@ -21,6 +21,9 @@ Add new days at the top. Add new entries at the bottom of existing days.
   Unicode on other terminals), suppressing cleanly whenever a modal opens or a
   pane focuses over it, with a threshold scanline flash as Isako and her Mojos
   step inside.
+- Added: Settings → Houseguest now includes a confirmed "Reset Isako's
+  workshop" action to wipe local and synced workshop progress and watch Isako
+  start fresh from Day 1 without restarting.
 
 ## 2026-12-23
 

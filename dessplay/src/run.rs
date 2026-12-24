@@ -983,6 +983,13 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
                         tracing::error!(%error, "saving houseguest v2 state");
                     }
                 }
+                Some(UserAction::ResetFactory) => {
+                    if let Err(error) =
+                        setup_storage.set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, None)
+                    {
+                        tracing::error!(%error, "clearing houseguest v2 state");
+                    }
+                }
                 Some(UserAction::SaveSettings(saved, roots)) => {
                     if let Err(error) = crate::update_track::LauncherTrack::save_change(
                         settings.launcher_track.as_ref(),
@@ -1908,6 +1915,23 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                             ) {
                                 tracing::error!(%error, "saving houseguest v2 state");
                             }
+                        }
+                        Some(UserAction::ResetFactory) => {
+                            if let Err(error) = self
+                                .storage
+                                .set_setting(crate::ui::factory_view::FACTORY_STATE_KEY, None)
+                            {
+                                tracing::error!(%error, "clearing houseguest v2 state");
+                            }
+                            let _ = self
+                                .handle
+                                .sync
+                                .send(SyncCommand::Mutate(Box::new(
+                                    crate::actors::sync::Mutation::SetFactoryDepot {
+                                        manifest: dessplay_core::FactoryDepotManifest::default(),
+                                    },
+                                )))
+                                .await;
                         }
                         Some(UserAction::SyncFactoryDepot(manifest)) => {
                             // Deliberately do NOT call `self.refresh_ui().await` here:

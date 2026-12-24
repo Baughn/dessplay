@@ -202,6 +202,9 @@ pub enum Msg {
     /// "Osaka moved out" confirmed: the houseguest's home and record are
     /// wiped.
     HouseguestMovedOut,
+    /// "Reset Isako's workshop" confirmed: wipe local workshop state, reset
+    /// our own CRDT depot manifest, and start fresh from Day 1.
+    FactoryReset,
     /// Settings modal: save these settings + media roots.
     SettingsSaved(Box<Settings>, Vec<PathBuf>),
     /// List edit modal: save this entry, plus the edited progress register
@@ -308,6 +311,7 @@ impl Msg {
             Msg::OpenDirPicker => "OpenDirPicker",
             Msg::ResetSyncedState => "ResetSyncedState",
             Msg::HouseguestMovedOut => "HouseguestMovedOut",
+            Msg::FactoryReset => "FactoryReset",
             Msg::SettingsSaved(..) => "SettingsSaved",
             Msg::ListEntrySaved(..) => "ListEntrySaved",
             Msg::FocusNext => "FocusNext",
@@ -422,6 +426,9 @@ pub enum UserAction {
     /// Persist the Houseguest v2 ("Isako's Workshop") state blob (local,
     /// base64-encoded postcard under SQLite KV `"factory_state"`).
     SaveFactory(String),
+    /// Clear the local Houseguest v2 state blob in SQLite and reset our own
+    /// `CrdtState::factory_depot` manifest to default (single-writer per user).
+    ResetFactory,
     /// Publish this user's Houseguest v2 Slipstream depot manifest to
     /// `CrdtState::factory_depot` via `SyncActor` (coalesced; no immediate
     /// synchronous UI snapshot refresh).

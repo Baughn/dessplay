@@ -145,6 +145,7 @@ fn log_action(action: &UserAction) {
         UserAction::SaveLayoutSettings(..) => tracing::debug!("user action: SaveLayoutSettings"),
         UserAction::SaveHouseguest(..) => tracing::trace!("user action: SaveHouseguest"),
         UserAction::SaveFactory(..) => tracing::trace!("user action: SaveFactory"),
+        UserAction::ResetFactory => tracing::info!("user action: ResetFactory"),
         UserAction::SyncFactoryDepot(..) => tracing::trace!("user action: SyncFactoryDepot"),
         UserAction::SendFactoryTrace(..) => tracing::trace!("user action: SendFactoryTrace"),
         UserAction::AniDbSearch { query } => {
@@ -407,6 +408,8 @@ pub struct Ui {
     pub(crate) factory_state: Option<Result<String, ()>>,
     /// "Osaka moved out" was confirmed; the shell resets her.
     pub(crate) houseguest_moved_out: bool,
+    /// "Reset Isako's workshop" was confirmed; the shell resets `FactoryOverlay`.
+    pub(crate) factory_reset_pending: bool,
     layout_source: String,
     layout_revision: String,
     split_regions: Vec<super::layout::SplitRegion>,
@@ -562,6 +565,7 @@ impl Ui {
             houseguest_ledger: None,
             factory_state: None,
             houseguest_moved_out: false,
+            factory_reset_pending: false,
             layout_source: String::new(),
             layout_revision: String::new(),
             split_regions: Vec::new(),
@@ -3169,6 +3173,12 @@ impl Ui {
                 tracing::info!("user action: Osaka moved out");
                 self.houseguest_moved_out = true;
                 None
+            }
+            Msg::FactoryReset => {
+                tracing::info!("user action: reset Isako's workshop");
+                self.factory_reset_pending = true;
+                self.factory_state = None;
+                Some(UserAction::ResetFactory)
             }
             Msg::DirChosen(path) => {
                 self.pop_modal();

@@ -283,6 +283,11 @@ impl LivingCompositor {
         self.cached = None;
     }
 
+    /// Drop any cached encoded protocol frame (used when resetting the workshop).
+    pub(crate) fn clear_cache(&mut self) {
+        self.cached = None;
+    }
+
     /// True iff pixel Living Space rendering is supported and safe on this
     /// terminal (`TrueColor` + `Kitty` or `Iterm2` only; excludes `Sixel`,
     /// `Halfblocks`, `Limited`, `tmux`, and SSH).

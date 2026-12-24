@@ -1088,6 +1088,7 @@ enum SettingId {
     Houseguest,
     HouseguestResident,
     HouseguestMovedOut,
+    FactoryReset,
     MediaRoot(PathBuf),
     AddMediaRoot,
     ResetSyncedState,
@@ -1378,6 +1379,8 @@ impl SettingsForm {
         )
         .annotated("stays through playback and typing", theme::dim());
         let moved_out = FormRow::action(SettingId::HouseguestMovedOut, "Osaka moved out");
+        let factory_reset = FormRow::action(SettingId::FactoryReset, "Reset Isako's workshop");
+        let is_factory = self.settings.houseguest_mode.is_factory();
         vec![
             FormRow::choice(
                 SettingId::HouseguestMode,
@@ -1400,6 +1403,11 @@ impl SettingsForm {
                 moved_out
             } else {
                 moved_out.styled(theme::dim())
+            },
+            if is_factory {
+                factory_reset
+            } else {
+                factory_reset.styled(theme::dim())
             },
         ]
     }
@@ -1624,6 +1632,13 @@ impl FormModel for SettingsForm {
                     prompt: "Osaka moves out: her room and everything she owns go with her. Sure?"
                         .into(),
                     then: Box::new(Msg::HouseguestMovedOut),
+                }));
+            }
+            (SettingId::FactoryReset, FormEdit::Activate) => {
+                return Ok(FormEffect::Out(Msg::Confirm {
+                    prompt: "Reset Isako's workshop: her machines, timber grove, Living Space, and depot progress start over from Day 1. Sure?"
+                        .into(),
+                    then: Box::new(Msg::FactoryReset),
                 }));
             }
             (SettingId::ResetSyncedState, FormEdit::Activate) => {
@@ -5567,7 +5582,8 @@ mod tests {
                 SettingId::HouseguestMode,
                 SettingId::Houseguest,
                 SettingId::HouseguestResident,
-                SettingId::HouseguestMovedOut
+                SettingId::HouseguestMovedOut,
+                SettingId::FactoryReset,
             ]
         );
         assert_eq!(
@@ -5606,6 +5622,32 @@ mod tests {
             panic!("expected a confirmation");
         };
         assert_eq!(*then, Msg::HouseguestMovedOut);
+    }
+
+    /// "Reset Isako's workshop" asks for confirmation before wiping anything,
+    /// and confirming produces `Msg::FactoryReset`.
+    #[test]
+    fn resetting_isakos_workshop_asks_first() {
+        let mut modal = SettingsModal::new(
+            Settings {
+                houseguest_mode: crate::config::HouseguestMode::FactoryOnPlay,
+                ..Settings::default()
+            },
+            vec![],
+        );
+        modal.form.model.category = SettingsCategory::Houseguest;
+        let effect = modal
+            .form
+            .model
+            .apply(&SettingId::FactoryReset, FormEdit::Activate);
+        let Ok(FormEffect::Out(Msg::Confirm { then, prompt })) = effect else {
+            panic!("expected a confirmation before resetting Isako's workshop");
+        };
+        assert!(
+            prompt.contains("Day 1"),
+            "confirmation prompt should explain the Day-1 reset: {prompt}"
+        );
+        assert_eq!(*then, Msg::FactoryReset);
     }
 
     #[test]

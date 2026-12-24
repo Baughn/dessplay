@@ -563,6 +563,12 @@ where
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'ui,
                 }
             }
+            take_factory_reset(
+                &mut ui,
+                &mut factory,
+                &mut factory_unsent,
+                &mut manifest_unsent,
+            );
             if let Some(overlay) = ensure_factory_overlay(&mut ui, &mut factory) {
                 let now = now_millis();
                 if let Some(blob) = overlay.state_to_save(now) {
@@ -817,6 +823,12 @@ where
     if let Some(classic) = guest.as_mut() {
         take_move_out(&mut ui, classic);
     }
+    take_factory_reset(
+        &mut ui,
+        &mut factory,
+        &mut factory_unsent,
+        &mut manifest_unsent,
+    );
     let exit_now = now_millis();
     let exit = UiExit {
         houseguest: guest.as_mut().and_then(|g| g.final_ledger(exit_now)),
@@ -941,6 +953,25 @@ fn ensure_factory_overlay<'a>(
 fn take_move_out(ui: &mut Ui, guest: &mut super::houseguest::Guest) {
     if std::mem::take(&mut ui.houseguest_moved_out) {
         guest.move_out(rand::random());
+    }
+}
+
+/// Apply a confirmed "Reset Isako's workshop": drop any parked pre-reset save
+/// or manifest handouts and replace an active `FactoryOverlay`'s simulation
+/// with a fresh Day-1 workshop in place.
+fn take_factory_reset(
+    ui: &mut Ui,
+    factory: &mut Option<super::factory_view::FactoryOverlay>,
+    factory_unsent: &mut Option<String>,
+    manifest_unsent: &mut Option<dessplay_core::FactoryDepotManifest>,
+) {
+    if std::mem::take(&mut ui.factory_reset_pending) {
+        *factory_unsent = None;
+        *manifest_unsent = None;
+        ui.factory_state = None;
+        if let Some(overlay) = factory.as_mut() {
+            overlay.reset(rand::random());
+        }
     }
 }
 
