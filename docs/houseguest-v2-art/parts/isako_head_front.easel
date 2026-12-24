@@ -1,55 +1,55 @@
-# Shared frontal Isako head (EXACT 30px crown-to-chin y=6..36, high twin-tail ties + sleek thin-framed all-visor glasses).
+# Shared frontal Isako head (UNIFIED 25px crown-to-chin y=3.5..28.5, slimmer 12yo face, high twin-tails, thin-framed all-visor).
 # Painted ON TOP of torso/collar. Use @include isako_backhair_front.easel behind torso first.
-# Neck
-fill in=rect(29.0,34.2,6.0,6.5) color=$iskinS
-stroke path=29.0,34.5;29.0,40.8 width=$wi color=$ol cap=butt
-stroke path=35.0,34.5;35.0,40.8 width=$wi color=$ol cap=butt
+# Slender neck
+fill in=rect(29.8,27.2,4.4,6.4) color=$iskinS
+stroke path=29.8,27.6;29.8,33.6 width=$wi color=$ol cap=butt
+stroke path=34.2,27.6;34.2,33.6 width=$wi color=$ol cap=butt
 # Pale mint-sage hair ties right at the high twin-tail roots
-set ltie=ellipse(19.8,13.4,1.9,2.5)
-set rtie=ellipse(44.2,13.4,1.9,2.5)
+set ltie=ellipse(21.6,10.2,1.6,2.2)
+set rtie=ellipse(42.4,10.2,1.6,2.2)
 fill in=$ltie color=$ihtie
 fill in=$rtie color=$ihtie
-stroke path=$ltie width=1.3 color=$ol
-stroke path=$rtie width=1.3 color=$ol
+stroke path=$ltie width=1.2 color=$ol
+stroke path=$rtie width=1.2 color=$ol
 # Small ears peeking cleanly beneath temple locks
-fill in=ellipse(19.8,25.8,1.9,2.6) color=$iskinS
-fill in=ellipse(44.2,25.8,1.9,2.6) color=$iskinS
-stroke path=ellipse(19.8,25.8,1.9,2.6) width=1.5 color=$ol
-stroke path=ellipse(44.2,25.8,1.9,2.6) width=1.5 color=$ol
-# Face oval (y=12.5..36.2, x=20.4..43.6)
-set face=blob(20.4,20.5;21.2,28.8;25.4,34.4;32.0,36.2;38.6,34.4;42.8,28.8;43.6,20.5;32.0,12.2)
+fill in=ellipse(21.8,20.2,1.5,2.2) color=$iskinS
+fill in=ellipse(42.2,20.2,1.5,2.2) color=$iskinS
+stroke path=ellipse(21.8,20.2,1.5,2.2) width=1.3 color=$ol
+stroke path=ellipse(42.2,20.2,1.5,2.2) width=1.3 color=$ol
+# Slim tween face oval (y=8.8..28.6, x=22.4..41.6, sleeker jaw & chin)
+set face=blob(22.4,15.6;23.2,22.6;26.8,27.2;32.0,28.6;37.2,27.2;40.8,22.6;41.6,15.6;32.0,8.6)
 fill in=$face color=$iskin
 stroke path=$face width=$w color=$ol
 # Crown & sharp natural separated anime bangs (reference-faithful slender strands + cheek temple locks)
-set hairtop=poly(19.6,20.5;19.8,14.5;22.4,9.6;27.2,7.2;32.0,6.8;36.8,7.2;41.6,9.6;44.2,14.5;44.4,20.5;43.4,28.0;41.8,23.0;41.6,16.8;39.4,21.2;38.2,16.6;36.0,21.4;34.4,16.2;32.8,20.6;31.6,15.8;29.8,21.0;28.2,16.4;26.0,21.4;24.4,16.8;22.4,23.0;20.6,28.0)
+set hairtop=poly(21.6,15.8;22.0,10.4;24.2,6.2;28.0,4.2;32.0,3.8;36.0,4.2;39.8,6.2;42.0,10.4;42.4,15.8;41.4,22.4;40.0,18.2;39.8,12.8;38.0,16.4;37.0,12.6;35.2,16.6;34.0,12.2;32.6,15.8;31.6,11.8;30.2,16.2;28.8,12.4;27.0,16.6;25.8,12.8;24.0,18.2;22.6,22.4)
 fill in=$hairtop color=$ihair
 # Subtle hard cel crown shine arc
-stroke path=arc(32.0,19.8,11.2,218,322) width=1.8 color=$ihairL cap=butt
+stroke path=arc(32.0,14.8,9.2,218,322) width=1.6 color=$ihairL cap=butt
 # Outer crown outline + crisp bang strand lines
-stroke path=19.6,20.5;19.8,14.5;22.4,9.6;27.2,7.2;32.0,6.8;36.8,7.2;41.6,9.6;44.2,14.5;44.4,20.5 width=$w color=$ol
-stroke path=20.6,28.0;22.4,23.0;24.4,16.8;26.0,21.4;28.2,16.4;29.8,21.0;31.6,15.8;32.8,20.6;34.4,16.2;36.0,21.4;38.2,16.6;39.4,21.2;41.6,16.8;41.8,23.0;43.4,28.0 smooth=false width=1.0 color=$ol
+stroke path=21.6,15.8;22.0,10.4;24.2,6.2;28.0,4.2;32.0,3.8;36.0,4.2;39.8,6.2;42.0,10.4;42.4,15.8 width=$w color=$ol
+stroke path=22.6,22.4;24.0,18.2;25.8,12.8;27.0,16.6;28.8,12.4;30.2,16.2;31.6,11.8;32.6,15.8;34.0,12.2;35.2,16.6;37.0,12.6;38.0,16.4;39.8,12.8;40.0,18.2;41.4,22.4 smooth=false width=0.95 color=$ol
 # Cool calm chibi eyes (clean white sclera, slate-grey-teal iris, catchlight, composed lid)
-fill in=ellipse(26.5,25.6,3.1,3.2) color=$wht
-fill in=ellipse(37.5,25.6,3.1,3.2) color=$wht
-fill in=ellipse(26.9,25.8,1.9,2.2) color=$iiris
-fill in=ellipse(37.1,25.8,1.9,2.2) color=$iiris
-fill in=ellipse(27.0,26.0,0.9,1.1) color=$iirisD
-fill in=ellipse(37.0,26.0,0.9,1.1) color=$iirisD
-fill in=rect(25.5,24.1,1.1,1.1) color=#ffffff
-fill in=rect(36.7,24.1,1.1,1.1) color=#ffffff
-stroke path=23.4,23.3;25.4,22.4;27.8,22.5;29.6,23.3 width=1.1 color=$ol
-stroke path=34.4,23.3;36.2,22.5;38.6,22.4;40.6,23.3 width=1.1 color=$ol
+fill in=ellipse(27.4,20.0,2.5,2.7) color=$wht
+fill in=ellipse(36.6,20.0,2.5,2.7) color=$wht
+fill in=ellipse(27.7,20.2,1.6,1.9) color=$iiris
+fill in=ellipse(36.3,20.2,1.6,1.9) color=$iiris
+fill in=ellipse(27.8,20.4,0.8,0.95) color=$iirisD
+fill in=ellipse(36.2,20.4,0.8,0.95) color=$iirisD
+fill in=rect(26.6,18.7,1.0,1.0) color=#ffffff
+fill in=rect(35.8,18.7,1.0,1.0) color=#ffffff
+stroke path=24.8,18.0;26.5,17.2;28.4,17.3;30.0,18.0 width=1.0 color=$ol
+stroke path=34.0,18.0;35.6,17.3;37.5,17.2;39.2,18.0 width=1.0 color=$ol
 # Sleek ULTRA-THIN-FRAMED ALL-VISOR Dennou Coil glasses!
 # Single continuous wraparound translucent visor shield (frameless bottom, gentle nose-bridge arch)
-set visorpoly=poly(19.2,20.4;22.4,19.8;32.0,19.5;41.6,19.8;44.8,20.4;44.2,27.0;41.4,29.0;35.2,29.0;33.8,27.4;32.0,26.4;30.2,27.4;28.8,29.0;22.6,29.0;19.8,27.0)
+set visorpoly=poly(21.2,15.8;24.0,15.3;32.0,15.0;40.0,15.3;42.8,15.8;42.3,21.2;40.0,22.9;34.8,22.9;33.6,21.5;32.0,20.6;30.4,21.5;29.2,22.9;24.0,22.9;21.7,21.2)
 fill in=$visorpoly color=$ivlens alpha=0.19
 # Clean diagonal glass specular glints across the wide visor
-stroke path=22.2,27.4;25.6,21.2 width=1.1 color=#ffffff alpha=0.58 cap=butt
-stroke path=35.6,27.4;39.0,21.2 width=1.1 color=#ffffff alpha=0.58 cap=butt
-# Razor-sleek thin contrast hairline + crisp thin silver-white top rim & side edges (NO chunky frame!)
-stroke path=19.2,25.6;19.2,20.4;22.4,19.8;32.0,19.5;41.6,19.8;44.8,20.4;44.8,25.6 smooth=false width=1.6 color=$ivrimS alpha=0.55
-stroke path=19.2,25.4;19.2,20.4;22.4,19.8;32.0,19.5;41.6,19.8;44.8,20.4;44.8,25.4 smooth=false width=1.0 color=$ivrim
+stroke path=23.8,21.5;26.6,16.4 width=1.0 color=#ffffff alpha=0.58 cap=butt
+stroke path=35.0,21.5;37.8,16.4 width=1.0 color=#ffffff alpha=0.58 cap=butt
+# Razor-sleek thin contrast hairline + crisp thin silver-white top rim & side edges
+stroke path=21.2,20.2;21.2,15.8;24.0,15.3;32.0,15.0;40.0,15.3;42.8,15.8;42.8,20.2 smooth=false width=1.5 color=$ivrimS alpha=0.55
+stroke path=21.2,20.0;21.2,15.8;24.0,15.3;32.0,15.0;40.0,15.3;42.8,15.8;42.8,20.0 smooth=false width=0.95 color=$ivrim
 # Iconic fine nose-bridge arch & whisper-fine frameless glass bottom edge cue
-stroke path=29.8,28.4;31.0,26.9;32.0,26.4;33.0,26.9;34.2,28.4 width=0.85 color=$ivrimS alpha=0.85
-stroke path=19.8,27.0;22.6,29.0;28.8,29.0 width=0.55 color=$ivrim alpha=0.45
-stroke path=35.2,29.0;41.4,29.0;44.2,27.0 width=0.55 color=$ivrim alpha=0.45
+stroke path=30.0,22.4;31.0,21.1;32.0,20.6;33.0,21.1;34.0,22.4 width=0.8 color=$ivrimS alpha=0.85
+stroke path=21.7,21.2;24.0,22.9;29.2,22.9 width=0.5 color=$ivrim alpha=0.45
+stroke path=34.8,22.9;40.0,22.9;42.3,21.2 width=0.5 color=$ivrim alpha=0.45

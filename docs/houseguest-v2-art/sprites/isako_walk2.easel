@@ -1,58 +1,58 @@
-# Isako walk2 (64x80): right-facing 3/4-profile opposite stride (near leg back, subtle -1.5px bob).
+# Isako walk2 (64x80): right-facing 3/4-profile opposite lanky stride (near leg back, subtle -1.5px bob).
 layer name=fig
-# Far arm (swinging back, shaded)
-set fa=30.8,41.2;27.4,46.8;24.5,51.2
-stroke path=$fa width=6.2 color=$ol
-stroke path=$fa width=3.2 color=$ijktS
-fill in=circle(23.2,52.6,2.0) color=$iskinS
-stroke path=circle(23.2,52.6,2.0) width=$w color=$ol
-# Far leg (swinging forward, shaded)
-set fl=34.5,58.5;37.6,64.8;40.2,70.5
-stroke path=$fl width=6.4 color=$ol
-stroke path=$fl width=3.4 color=$iskinS
-stroke path=37.6,65.2;40.2,70.5 width=3.4 color=$isockS cap=butt
-set fsh=rrect(38.4,69.6,7.0,5.8,1.8)
+# Far arm (slender, swinging back, shaded)
+set fa=30.8,34.2;28.0,40.4;25.4,45.8
+stroke path=$fa width=4.8 color=$ol
+stroke path=$fa width=2.1 color=$ijktS
+fill in=circle(24.4,47.2,1.6) color=$iskinS
+stroke path=circle(24.4,47.2,1.6) width=1.6 color=$ol
+# Far leg (long & slender, swinging forward, shaded)
+set fl=34.2,52.8;37.2,61.6;40.0,70.8
+stroke path=$fl width=5.0 color=$ol
+stroke path=$fl width=2.3 color=$iskinS
+stroke path=38.2,65.4;40.0,70.8 width=2.3 color=$isockS cap=butt
+set fsh=rrect(38.2,70.2,6.2,5.6,1.6)
 fill in=$fsh color=$ishoeS
-fill in=rect(38.8,73.4,6.2,1.8) color=$ishoeW
-fill in=ellipse(44.0,73.6,1.4,1.2) color=$ishoeW
+fill in=rect(38.6,74.0,5.4,1.6) color=$ishoeW
+fill in=ellipse(43.2,74.2,1.2,1.1) color=$ishoeW
 stroke path=$fsh width=$w color=$ol
-# Near leg (planted back)
-set nl=30.2,58.5;27.4,65.0;24.8,71.2
-stroke path=$nl width=6.6 color=$ol
-stroke path=$nl width=3.6 color=$iskin
-stroke path=27.4,65.5;24.8,71.2 width=3.6 color=$isock cap=butt
-set nsh=rrect(21.4,70.2,7.0,6.0,1.8)
+# Near leg (long & slender, planted back)
+set nl=30.4,52.8;27.6,62.0;24.8,71.8
+stroke path=$nl width=5.2 color=$ol
+stroke path=$nl width=2.5 color=$iskin
+stroke path=26.6,66.2;24.8,71.8 width=2.5 color=$isock cap=butt
+set nsh=rrect(21.6,71.0,6.2,5.8,1.6)
 fill in=$nsh color=$ishoe
-fill in=rect(21.8,74.2,6.2,1.8) color=$ishoeW
+fill in=rect(22.0,74.8,5.4,1.8) color=$ishoeW
 stroke path=$nsh width=$w color=$ol
-# Matching fitted olive-sage mini skirt
-set sk=poly(27.0,50.5;39.0,50.5;40.8,60.2;39.6,61.4;26.0,61.4;25.2,59.8)
+# Narrow straight-cut olive-sage mini skirt (profile, -1.5px bob)
+set sk=poly(27.8,44.5;36.8,44.5;37.8,53.5;37.0,54.5;27.2,54.5;26.6,53.3)
 fill in=$sk color=$iskirt
-fill in=rect(26.2,58.6,13.6,2.6) color=$iskirtS
-stroke path=26.8,53.2;39.2,53.2 width=1.0 color=$ol smooth=false cap=butt
+fill in=rect(27.2,52.3,9.8,2.0) color=$iskirtS
+stroke path=27.6,46.9;37.0,46.9 width=0.95 color=$ol smooth=false cap=butt
 stroke path=$sk width=$w color=$ol
-# Cropped olive-sage jacket torso
-set tor=rrect(26.5,38.6,13.2,12.8,2.8)
+# Slim cropped olive-sage jacket torso (-1.5px bob)
+set tor=poly(27.6,31.7;37.0,31.7;36.8,44.9;27.8,44.9)
 fill in=$tor color=$ijkt
-fill in=rect(27.0,48.4,12.2,2.6) color=$ijktS
-fill in=rect(36.2,39.0,3.2,12.0) color=$ishirt
-stroke path=36.2,39.0;36.2,51.0 width=1.0 color=$ol cap=butt
-stroke path=27.0,44.4;36.2,44.4 width=0.9 color=$ijktS cap=butt
-fill in=circle(34.6,42.4,1.4) color=$ibtn
-stroke path=circle(34.6,42.4,1.4) width=0.8 color=$ol
-fill in=circle(34.6,47.4,1.4) color=$ibtn
-stroke path=circle(34.6,47.4,1.4) width=0.8 color=$ol
+fill in=rect(28.0,42.5,8.6,2.2) color=$ijktS
+fill in=rect(34.6,32.1,2.4,12.4) color=$ishirt
+stroke path=34.6,32.1;34.6,44.5 width=0.95 color=$ol cap=butt
+stroke path=28.0,37.5;34.6,37.5 width=0.85 color=$ijktS cap=butt
+fill in=circle(33.2,35.5,1.2) color=$ibtn
+stroke path=circle(33.2,35.5,1.2) width=0.75 color=$ol
+fill in=circle(33.2,40.5,1.2) color=$ibtn
+stroke path=circle(33.2,40.5,1.2) width=0.75 color=$ol
 stroke path=$tor width=$w color=$ol
 # Popped standing collar
-set col=poly(27.4,39.8;28.6,35.2;36.6,35.6;36.2,40.2)
+set col=poly(28.2,32.7;29.2,28.1;35.6,28.5;35.2,33.1)
 fill in=$col color=$ijktL
-stroke path=$col width=1.4 color=$ol
-# Head (EXACT same 30px height, shifted dy=-1.5 for natural walk bounce!)
+stroke path=$col width=1.3 color=$ol
+# Head (UNIFIED 25px height, shifted dy=-1.5 for natural walk bounce!)
 @include isako_head_walk.easel dx=0 dy=-1.5
-# Near arm (swinging forward!)
-set na=32.5,41.4;36.8,46.6;41.0,50.4
-stroke path=$na width=6.4 color=$ol
-stroke path=$na width=3.4 color=$ijkt
-stroke path=38.6,48.2;41.0,50.4 width=3.6 color=$ijktL cap=butt
-fill in=circle(42.4,51.6,2.0) color=$iskin
-stroke path=circle(42.4,51.6,2.0) width=$w color=$ol
+# Near arm (slender, swinging forward)
+set na=32.0,34.2;36.0,40.2;39.6,45.2
+stroke path=$na width=5.0 color=$ol
+stroke path=$na width=2.2 color=$ijkt
+stroke path=37.6,42.6;39.6,45.2 width=2.4 color=$ijktL cap=butt
+fill in=circle(40.8,46.6,1.65) color=$iskin
+stroke path=circle(40.8,46.6,1.65) width=1.6 color=$ol

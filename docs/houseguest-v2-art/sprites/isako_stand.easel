@@ -1,85 +1,88 @@
-# Isako stand (64x80): frontal cropped olive-sage popped-collar jacket, white tee, mini skirt, purple high-tops, thin-framed visor.
+# Isako stand (64x80): lanky 12yo beanstalk silhouette — narrow cropped olive-sage jacket, straight mini skirt, long slim legs, purple high-tops.
 layer name=fig
 @include isako_backhair_front.easel dx=0 dy=0
-# Legs + short white crew socks (floor y=76)
-set lleg=rect(25.4,59.5,4.2,13.0) rleg=rect(34.4,59.5,4.2,13.0)
+# Long slender tapered beanstalk legs + short white crew socks (floor y=77)
+# Draw crisp outer outline behind fills so slender limbs stay bright & un-muddied at 1x!
+set lleg=poly(27.0,54.8;30.2,54.8;29.8,63.2;29.6,71.8;27.4,71.8;27.2,63.2)
+set rleg=poly(33.8,54.8;37.0,54.8;36.8,63.2;36.6,71.8;34.4,71.8;34.2,63.2)
+stroke path=$lleg width=2.8 color=$ol
+stroke path=$rleg width=2.8 color=$ol
 fill in=$lleg color=$iskin
 fill in=$rleg color=$iskin
-fill in=rect(25.4,66.2,4.2,5.6) color=$isock
-fill in=rect(34.4,66.2,4.2,5.6) color=$isock
-fill in=rect(28.1,66.2,1.5,5.6) color=$isockS
-fill in=rect(37.1,66.2,1.5,5.6) color=$isockS
-stroke path=25.4,66.2;29.6,66.2 width=$wi color=$ol smooth=false cap=butt
-stroke path=34.4,66.2;38.6,66.2 width=$wi color=$ol smooth=false cap=butt
-stroke path=$lleg width=$w color=$ol
-stroke path=$rleg width=$w color=$ol
-# Dusky purple-mauve high-top sneakers with white rubber toe caps & soles
-set lsh=rrect(23.8,70.2,6.6,6.2,1.8) rsh=rrect(33.6,70.2,6.6,6.2,1.8)
+# Short white crew socks (lower third of long slim legs)
+set lsock=poly(27.2,66.2;29.8,66.2;29.6,71.8;27.4,71.8)
+set rsock=poly(34.2,66.2;36.8,66.2;36.6,71.8;34.4,71.8)
+fill in=$lsock color=$isock
+fill in=$rsock color=$isock
+fill in=rect(28.8,66.2,0.9,5.6) color=$isockS
+fill in=rect(35.8,66.2,0.9,5.6) color=$isockS
+stroke path=27.2,66.2;29.8,66.2 width=1.0 color=$ol smooth=false cap=butt
+stroke path=34.2,66.2;36.8,66.2 width=1.0 color=$ol smooth=false cap=butt
+# Sleek dusky purple-mauve high-top sneakers with white rubber toe caps & soles
+set lsh=rrect(25.8,70.8,5.4,6.0,1.6) rsh=rrect(32.8,70.8,5.4,6.0,1.6)
 fill in=$lsh color=$ishoe
 fill in=$rsh color=$ishoe
-fill in=rect(24.2,74.2,5.8,2.0) color=$ishoeW
-fill in=rect(34.0,74.2,5.8,2.0) color=$ishoeW
-fill in=ellipse(25.6,74.4,1.6,1.2) color=$ishoeW
-fill in=ellipse(38.4,74.4,1.6,1.2) color=$ishoeW
-stroke path=26.2,71.6;28.2,71.6 width=0.9 color=$ishoeW cap=butt
-stroke path=26.2,73.0;28.2,73.0 width=0.9 color=$ishoeW cap=butt
-stroke path=35.8,71.6;37.8,71.6 width=0.9 color=$ishoeW cap=butt
-stroke path=35.8,73.0;37.8,73.0 width=0.9 color=$ishoeW cap=butt
+fill in=rect(26.2,74.8,4.6,1.8) color=$ishoeW
+fill in=rect(33.2,74.8,4.6,1.8) color=$ishoeW
+fill in=ellipse(27.2,75.0,1.3,1.1) color=$ishoeW
+fill in=ellipse(36.8,75.0,1.3,1.1) color=$ishoeW
+stroke path=27.8,72.2;29.4,72.2 width=0.85 color=$ishoeW cap=butt
+stroke path=27.8,73.5;29.4,73.5 width=0.85 color=$ishoeW cap=butt
+stroke path=34.6,72.2;36.2,72.2 width=0.85 color=$ishoeW cap=butt
+stroke path=34.6,73.5;36.2,73.5 width=0.85 color=$ishoeW cap=butt
 stroke path=$lsh width=$w color=$ol
 stroke path=$rsh width=$w color=$ol
-# Matching fitted olive-sage mini skirt with waistband + center button
-set sk=poly(23.8,52.0;40.2,52.0;41.8,61.8;40.8,63.2;23.2,63.2;22.2,61.8)
+# Narrow straight-cut olive-sage mini skirt (slim hips, high hem exposing long legs)
+set sk=poly(26.4,46.2;37.6,46.2;38.4,55.2;37.8,56.2;26.2,56.2;25.6,55.2)
 fill in=$sk color=$iskirt
-fill in=rect(23.6,60.4,16.8,2.6) color=$iskirtS
-stroke path=23.6,54.8;40.4,54.8 width=1.0 color=$ol smooth=false cap=butt
-stroke path=32.0,54.8;32.0,62.8 width=0.9 color=$iskirtS cap=butt
-fill in=circle(32.0,53.4,1.1) color=$ibtn
-stroke path=circle(32.0,53.4,1.1) width=0.7 color=$ol
+fill in=rect(26.2,54.0,11.6,2.0) color=$iskirtS
+stroke path=26.3,48.6;37.7,48.6 width=0.95 color=$ol smooth=false cap=butt
+stroke path=32.0,48.6;32.0,55.8 width=0.85 color=$iskirtS cap=butt
+fill in=circle(32.0,47.4,0.95) color=$ibtn
+stroke path=circle(32.0,47.4,0.95) width=0.65 color=$ol
 stroke path=$sk width=$w color=$ol
-# Cropped olive-sage jacket torso (open front over crisp white tee)
-set tor=rrect(23.2,40.0,17.6,13.0,2.8)
+# Slim cropped olive-sage jacket torso (narrow shoulders, open front over crisp white tee)
+set tor=poly(25.8,33.2;38.2,33.2;37.8,46.6;26.2,46.6)
 fill in=$tor color=$ijkt
-fill in=rect(23.6,50.2,16.8,2.6) color=$ijktS
+fill in=rect(26.2,44.2,11.6,2.2) color=$ijktS
 # Crisp white cropped t-shirt visible through open front
-fill in=rect(28.4,40.4,7.2,12.2) color=$ishirt
-fill in=rect(28.4,50.2,7.2,2.2) color=$ishirtS
-stroke path=28.4,40.4;28.4,52.8 width=1.0 color=$ol cap=butt
-stroke path=35.6,40.4;35.6,52.8 width=1.0 color=$ol cap=butt
-# Horizontal jacket chest seam + iconic big pale round buttons!
-stroke path=23.6,46.0;28.4,46.0 width=0.9 color=$ijktS cap=butt
-stroke path=35.6,46.0;40.4,46.0 width=0.9 color=$ijktS cap=butt
-fill in=circle(36.9,43.8,1.5) color=$ibtn
-stroke path=circle(36.9,43.8,1.5) width=0.8 color=$ol
-fill in=circle(36.9,48.8,1.5) color=$ibtn
-stroke path=circle(36.9,48.8,1.5) width=0.8 color=$ol
+fill in=rect(29.6,33.6,4.8,12.6) color=$ishirt
+fill in=rect(29.6,44.2,4.8,2.0) color=$ishirtS
+stroke path=29.6,33.6;29.6,46.4 width=0.95 color=$ol cap=butt
+stroke path=34.4,33.6;34.4,46.4 width=0.95 color=$ol cap=butt
+# Horizontal jacket chest seam + iconic pale round buttons
+stroke path=26.2,39.2;29.6,39.2 width=0.85 color=$ijktS cap=butt
+stroke path=34.4,39.2;37.8,39.2 width=0.85 color=$ijktS cap=butt
+fill in=circle(35.9,37.0,1.25) color=$ibtn
+stroke path=circle(35.9,37.0,1.25) width=0.75 color=$ol
+fill in=circle(35.9,42.2,1.25) color=$ibtn
+stroke path=circle(35.9,42.2,1.25) width=0.75 color=$ol
 stroke path=$tor width=$w color=$ol
-# Popped upturned standing collar flaps around neck!
-set lcol=poly(24.6,41.4;25.4,36.6;29.6,37.4;29.4,42.2)
-set rcol=poly(39.4,41.4;38.6,36.6;34.4,37.4;34.6,42.2)
+# Popped upturned standing collar flaps framing slim neck
+set lcol=poly(26.6,34.4;27.4,29.6;30.4,30.4;30.2,34.8)
+set rcol=poly(37.4,34.4;36.6,29.6;33.6,30.4;33.8,34.8)
 fill in=$lcol color=$ijktL
 fill in=$rcol color=$ijktL
-stroke path=$lcol width=1.4 color=$ol
-stroke path=$rcol width=1.4 color=$ol
-# Jacket sleeves (narrow silhouette so twin-tails float clearly outside!)
-set la=24.2,42.2;22.4,48.0;22.0,54.8 ra=39.8,42.2;41.6,48.0;42.0,54.8
-stroke path=$la width=6.4 color=$ol
-stroke path=$ra width=6.4 color=$ol
-stroke path=$la width=3.4 color=$ijkt
-stroke path=$ra width=3.4 color=$ijkt
-stroke path=22.9,44.6;21.2,49.6;20.8,54.2 width=1.1 color=$ijktS cap=butt
-stroke path=41.1,44.6;42.8,49.6;43.2,54.2 width=1.1 color=$ijktS cap=butt
-# Jacket cuffs with tiny button
-set lc=rect(19.5,53.8,5.0,2.8) rc=rect(39.5,53.8,5.0,2.8)
+stroke path=$lcol width=1.3 color=$ol
+stroke path=$rcol width=1.3 color=$ol
+# Thin slender jacket sleeves hanging close to body
+set la=25.8,35.4;24.4,42.6;23.6,49.8 ra=38.2,35.4;39.6,42.6;40.4,49.8
+stroke path=$la width=5.0 color=$ol
+stroke path=$ra width=5.0 color=$ol
+stroke path=$la width=2.2 color=$ijkt
+stroke path=$ra width=2.2 color=$ijkt
+# Slim cuffs
+set lc=rect(21.8,48.6,3.6,2.4) rc=rect(38.6,48.6,3.6,2.4)
 fill in=$lc color=$ijktL
 fill in=$rc color=$ijktL
-stroke path=$lc width=1.2 color=$ol
-stroke path=$rc width=1.2 color=$ol
-# Hands
-fill in=circle(22.0,58.6,2.1) color=$iskin
-fill in=circle(42.0,58.6,2.1) color=$iskin
-stroke path=circle(22.0,58.6,2.1) width=$w color=$ol
-stroke path=circle(42.0,58.6,2.1) width=$w color=$ol
-# Head on top (EXACT 30px height)
+stroke path=$lc width=1.1 color=$ol
+stroke path=$rc width=1.1 color=$ol
+# Slender hands beside skirt
+fill in=circle(23.6,52.8,1.65) color=$iskin
+fill in=circle(40.4,52.8,1.65) color=$iskin
+stroke path=circle(23.6,52.8,1.65) width=1.6 color=$ol
+stroke path=circle(40.4,52.8,1.65) width=1.6 color=$ol
+# Head on top (UNIFIED 25px height)
 @include isako_head_front.easel dx=0 dy=0
 # Cool calm neutral mouth
-stroke path=30.6,32.4;33.4,32.4 width=1.0 color=$ol
+stroke path=30.8,25.4;33.2,25.4 width=0.95 color=$ol
