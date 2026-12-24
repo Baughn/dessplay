@@ -1,0 +1,36 @@
+# Shared Houseguest v2 ("Isako's Workshop") sticker palette.
+# All outer silhouette fills lifted to OKLCH L >= 0.43 so every sprite pops
+# crisply on the #1e2127 dark terminal backdrop.
+set ol=#3d3546 w=2.0 wi=1.1 wm=1.8
+set skin=#fcdcc4 skinS=#eab89c
+set hair=#625a82 hairS=#4b4368 hairL=#867eab
+set iris=#3f3666 irisD=#1e1836
+set wht=#fbf8f4 whtS=#d8d4e0
+set visor=#ff4455 visorD=#c92438 lens=#78eeff
+set jkt=#54799e jktS=#3e5d7d jktL=#7298bd
+set shirt=#f6f3ec shirtS=#d6d2df
+set skirt=#5a6280 skirtS=#444a64 skirtL=#737c9e
+set tie=#ff4455
+set sock=#f4f2ee sockS=#cfd0dc
+set shoe=#7d5c66 shoeS=#5c414b
+set mojo=#a6b850 mojoS=#7d8f36 mojoL=#cddc78 mojoB=#ece8c8
+set cyber=#5ef2ff amber=#ffbe42 kira=#ff76c8 kiraL=#ffb8e6
+set wood=#b8804e woodS=#8f5e35 woodL=#d49e6a woodD=#634024
+set iron=#7c879c ironS=#5b6578 ironL=#a3aec4 ironD=#464e5e
+set brass=#e0b248 brassS=#b5892b brassL=#f6d475
+set sage=#72ab9a sageS=#558879 sageL=#94c9b9
+set case=#d8d4cb caseS=#aeaaa0 caseL=#eeebe4
+set scr=#4384a3 scrL=#6ec2df scrH=#c8f4ff
+set scrW=#d98a38 scrWL=#f7c55c scrWH=#fff1b5
+set berry=#a8669c berryS=#804878 berryL=#c98bc0
+set glow=#ffcf56 glowH=#fff3b8 ember=#f0743a
+set bp=#4678ad bpL=#8ac7f7
+set chalk=#3f524c chalkL=#576e66
+set bookR=#d95663 bookT=#59a69a bookO=#e0a44a bookB=#6784c4
+set plant=#68b36b plantS=#49874d
+set mug=#e8b86d mugS=#c49145
+set red=#ff4455 grn=#7fe08a
+rename-layer name=paint to=fig
+layer name=preview-bg visible=false below=fig
+fill in=canvas color=#1e2127
+layer name=fig

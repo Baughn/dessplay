@@ -1,0 +1,35 @@
+# Shared right-facing 3/4-profile Isako head (EXACT 30px crown-to-chin y=6..36, back hair to y=46).
+# Matches frontal head height & mass so she NEVER shrinks when walking!
+set hm=blob(17.5,18;20.5,9.5;27,6.2;34.5,6.2;41,9.5;44.5,16;44,23;38,28;33,33;31,40;29,46;24,46.8;19.5,46;17.5,38;17,27)
+fill in=$hm color=$hair
+layer name=hmask visible=false
+clear
+fill in=$hm color=#000
+layer name=fig
+fill in=poly(24,26;34,25;32,48;22,48) color=$hairS clip=hmask
+stroke path=arc(31,19,12.5,205,310) width=2.0 color=$hairL cap=butt
+stroke path=$hm width=$w color=$ol
+# Profile face: wide readable face with nose bump & chin (y=13..36)
+set face=blob(31.5,14;37,12.5;42.5,14;44.5,19;45,23.8;46.4,26.6;46.2,28.0;44.8,28.8;44.6,31.6;42.8,34.4;39.4,36.2;34.5,36.0;31,33.5;30.5,24)
+fill in=$face color=$skin
+stroke path=$face width=$w color=$ol
+# Bangs + side lock clipped to forehead
+set edge=43.8,19.8;41.8,18.0;40.2,21.0;38.0,18.2;36.2,21.2;34.2,18.8;32.2,23.0;31.8,29.0;30.8,35.5;29.0,42.5
+fill in=poly(24,7;35,7.2;41.5,10;44.6,15;43.8,19.8;$edge;23,32) color=$hair
+stroke path=$edge smooth=false width=1.1 color=$ol
+# Profile eye (tall white oval, dark indigo iris forward, catchlight, lid)
+fill in=ellipse(39.6,25.2,2.8,4.0) color=$wht
+fill in=ellipse(40.6,26.0,1.9,2.8) color=$iris
+fill in=ellipse(41.0,26.4,0.9,1.3) color=$irisD
+fill in=rect(39.0,23.6,1.2,1.2) color=#ffffff
+stroke path=36.6,22.4;39.4,21.0;42.4,22.0 width=1.2 color=$ol
+# Mouth
+stroke path=42.8,31.8;44.4,32.0 width=0.9 color=$ol
+# Crimson AR glasses in profile (front lens frame + bold crimson temple bar!)
+set glP=rrect(36.4,21.2,8.4,7.6,2.0)
+fill in=$glP color=$lens alpha=0.25
+stroke path=38.0,26.6;40.8,22.8 width=1.2 color=#ffffff alpha=0.7 cap=butt
+stroke path=$glP width=2.8 color=$ol
+stroke path=$glP width=1.8 color=$visor
+stroke path=29.2,23.4;36.6,24.2 width=2.8 color=$ol cap=butt
+stroke path=29.2,23.4;36.6,24.2 width=1.7 color=$visor cap=butt

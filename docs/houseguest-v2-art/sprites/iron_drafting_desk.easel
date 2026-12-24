@@ -1,0 +1,36 @@
+# Iron Drafting Desk (64x48): angled steel drafting table with blueprint, T-square & side drawers.
+layer name=fig
+# Steel frame legs & crossbar
+stroke path=9,19;9,44.5 width=4.8 color=$ol cap=butt
+stroke path=9,19;9,44.5 width=2.2 color=$iron cap=butt
+stroke path=54,19;54,44.5 width=4.8 color=$ol cap=butt
+stroke path=54,19;54,44.5 width=2.2 color=$iron cap=butt
+stroke path=9,37;40,37 width=3.6 color=$ol cap=butt
+stroke path=9,37;40,37 width=1.6 color=$ironS cap=butt
+# Side steel drawer pedestal on right
+set ped=rrect(39,20,16,23.5,1.6)
+fill in=$ped color=$iron
+fill in=rect(41,22.5,12,6) color=$ironL
+fill in=rect(41,30.5,12,6) color=$ironL
+stroke path=rect(41,22.5,12,6) width=1.1 color=$ol
+stroke path=rect(41,30.5,12,6) width=1.1 color=$ol
+stroke path=45,25.5;49,25.5 width=1.6 color=$brass cap=butt
+stroke path=45,33.5;49,33.5 width=1.6 color=$brass cap=butt
+stroke path=$ped width=$w color=$ol
+# Slanted drafting board top
+set brd=poly(6,10.5;58,10.5;60,21.5;4,21.5)
+fill in=$brd color=$case
+fill in=poly(4.5,19.2;59.5,19.2;60,21.5;4,21.5) color=$caseS
+stroke path=$brd width=$w color=$ol
+# Crisp pinned technical blueprint on drafting board
+set bp2=poly(11,12.2;46,12.2;47.5,19.2;9.5,19.2)
+fill in=$bp2 color=$bp
+stroke path=14,14.5;42,14.5 width=1.0 color=$bpL cap=butt
+stroke path=13,17.0;35,17.0 width=1.0 color=$bpL cap=butt
+fill in=circle(39,16.2,1.8) color=$cyber
+stroke path=$bp2 width=1.4 color=$ol
+# Brass T-square resting along left edge
+stroke path=8,13.5;25,13.5 width=2.8 color=$ol cap=butt
+stroke path=8,13.5;25,13.5 width=1.3 color=$brass cap=butt
+fill in=rect(5.5,10.8,3.6,6.0) color=$brass
+stroke path=rect(5.5,10.8,3.6,6.0) width=1.3 color=$ol

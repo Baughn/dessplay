@@ -4206,14 +4206,18 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   in-place `upgrade_from`, active Provisions consumption, RPM-scaled
   cadence, trade parcel visual cues, live crate fill bars, and compact
   stock telemetry.
-- **Phase 3 (Visual `easel` Living Space + Full `catalog.ron`, ~820 prod LOC):**
-  `LivingZone` 3-stage carve-out (`Mezzanine Alcove` → `Workshop Studio` →
-  `Encoder Sanctum`), cheap makeshift → mid → factory-forged slot ladder
-  (`coal_oil_lamp` → `electric_strip_light`, `corner_provision_stack` →
-  `mini_fridge`, `pointless_bookshelf`, `retro_crt_tv`), single-canvas
-  pre-exported `easel` PNG compositor (`< 2 MiB` RAM, zero `resvg`), diegetic
-  `╠╤╣` threshold switch, and full `catalog.ron` 60–90h expansion
-  (`mojo_kira_kernel_v2`, Daikoku Relay I–IV & V+) with zero engine edits.
+- **Phase 3 (Visual `easel` Living Space — implemented 2026-12-24, 0 protocol
+  bump):**
+  Single-canvas opaque `easel` Living Space compositor
+  (`dessplay/src/ui/factory_view/living_gfx.rs`, `< 2 MiB` RAM, zero `resvg`,
+  `0 Hz` re-encoding when settled) embedding pre-exported chibi sticker PNGs
+  (`docs/houseguest-v2-art/` → `dessplay/src/ui/factory_view/sprites/*.png`)
+  for all 6 Isako poses, 3 Mojo poses, and the full cheap→mid→factory Living
+  Space prop ladder; strict Kitty/iTerm2 truecolor gate with automatic
+  Unicode fallback on `Limited`/Halfblocks/tmux/SSH; hard z-order
+  suppression under modals or intersecting `focus_punch`; diegetic `╤`
+  threshold crossing scanline (`LivingPose` + `threshold_crossing`), and
+  `examples/factory -- --export-living-png` visual verification hook.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

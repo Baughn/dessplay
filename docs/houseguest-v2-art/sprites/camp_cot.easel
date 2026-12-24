@@ -1,0 +1,35 @@
+# Camp Cot (80x48): folding X-frame steel camp cot with olive canvas, pillow & amber throw.
+layer name=fig
+# Folding steel X-legs
+stroke path=11,30;25,44.5 width=4.6 color=$ol
+stroke path=11,30;25,44.5 width=2.0 color=$iron
+stroke path=25,30;11,44.5 width=4.6 color=$ol
+stroke path=25,30;11,44.5 width=2.0 color=$ironL
+stroke path=55,30;69,44.5 width=4.6 color=$ol
+stroke path=55,30;69,44.5 width=2.0 color=$iron
+stroke path=69,30;55,44.5 width=4.6 color=$ol
+stroke path=69,30;55,44.5 width=2.0 color=$ironL
+# Center support bar
+stroke path=18,37.2;62,37.2 width=3.6 color=$ol cap=butt
+stroke path=18,37.2;62,37.2 width=1.5 color=$ironS cap=butt
+# Continuous steel side rail & taut olive canvas bed
+set rail=rrect(5,27.5,70,5.2,2.0)
+fill in=$rail color=$ironL
+fill in=rect(5.5,30.2,69,2.2) color=$ironS
+stroke path=$rail width=$w color=$ol
+set cnv=rrect(8,22.2,64,6.2,2.5)
+fill in=$cnv color=$sage
+fill in=rect(8.5,26.0,63,2.2) color=$sageS
+stroke path=$cnv width=$w color=$ol
+# Cozy folded warm ochre/amber blanket over right half
+set blk=rrect(30,20.2,40,9.2,2.4)
+fill in=$blk color=$amber
+fill in=rect(30.6,26.2,38.8,3.0) color=$brassS
+fill in=rect(30,20.2,4.5,9.2) color=$wht
+stroke path=34.5,20.4;34.5,29.2 width=1.2 color=$ol cap=butt
+stroke path=$blk width=$w color=$ol
+# Crisp white pillow at head end
+set pil=rrect(10,16.2,17.5,7.4,3.4)
+fill in=$pil color=$wht
+fill in=rect(11,21.2,15.5,2.2) color=$whtS
+stroke path=$pil width=$w color=$ol

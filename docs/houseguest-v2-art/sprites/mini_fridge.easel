@@ -1,0 +1,41 @@
+# Mini Fridge (48x56): charming rounded retro cream-mint mini-fridge with magnets & bottle!
+layer name=fig
+# Short rubber feet
+fill in=rect(10,49.5,5.5,4.0) color=$ironD
+fill in=rect(32.5,49.5,5.5,4.0) color=$ironD
+stroke path=rect(10,49.5,5.5,4.0) width=1.6 color=$ol
+stroke path=rect(32.5,49.5,5.5,4.0) width=1.6 color=$ol
+# Rounded retro fridge shell
+set body=rrect(7.5,11.5,33,39.0,5.2)
+fill in=$body color=$caseL
+fill in=rrect(8.2,43.5,31.6,6.5,3.0) color=$caseS
+# Subtle mint-cream door panel tint
+set door=rrect(10.0,14.0,28.0,33.5,3.5)
+fill in=$door color=#dcebe6
+fill in=rect(10.6,41.5,26.8,5.6) color=#b8d1c9
+# Freezer compartment seam
+stroke path=10.2,24.8;37.8,24.8 width=1.5 color=$ol cap=butt
+stroke path=$door width=1.4 color=$ol
+stroke path=$body width=$w color=$ol
+# Gleaming chrome handles (freezer & main door)
+set h1=rrect(32.0,16.8,3.2,6.2,1.4)
+set h2=rrect(32.0,27.8,3.2,10.5,1.4)
+fill in=$h1 color=$ironL
+fill in=$h2 color=$ironL
+stroke path=$h1 width=1.4 color=$ol
+stroke path=$h2 width=1.4 color=$ol
+# Cute workshop sticky notes & magnet on fridge door!
+fill in=rect(14.0,28.2,6.8,6.5) color=$glow
+stroke path=rect(14.0,28.2,6.8,6.5) width=1.1 color=$ol
+fill in=circle(17.4,28.4,1.2) color=$red
+fill in=rect(22.2,30.5,6.2,5.8) color=$kiraL
+stroke path=rect(22.2,30.5,6.2,5.8) width=1.1 color=$ol
+fill in=circle(25.3,30.7,1.2) color=$cyber
+# Small soda bottle & mug sitting on top of fridge
+set bot=rrect(14.5,4.2,5.0,7.5,1.5)
+fill in=$bot color=$scrL
+fill in=rect(15.6,2.4,2.8,2.2) color=$red
+stroke path=$bot width=1.4 color=$ol
+set mgt=rrect(25.0,6.2,6.5,5.5,1.2)
+fill in=$mgt color=$amber
+stroke path=$mgt width=1.4 color=$ol

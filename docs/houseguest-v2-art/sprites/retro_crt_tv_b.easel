@@ -1,0 +1,55 @@
+# Retro CRT TV frame B (64x56): identical cabinet, Frame B warm amber-gold broadcast glow!
+layer name=fig
+# Rabbit-ear antenna
+stroke path=32,10.5;22,3.0 width=3.0 color=$ol
+stroke path=32,10.5;43,2.5 width=3.0 color=$ol
+stroke path=32,10.5;22,3.0 width=1.2 color=$caseS
+stroke path=32,10.5;43,2.5 width=1.2 color=$caseS
+fill in=circle(21.6,2.8,1.7) color=$caseL
+fill in=circle(43.4,2.4,1.7) color=$caseL
+stroke path=circle(21.6,2.8,1.7) width=1.2 color=$ol
+stroke path=circle(43.4,2.4,1.7) width=1.2 color=$ol
+set ab=ellipse(32,11.2,6.2,3.0)
+fill in=$ab color=$caseS
+stroke path=$ab width=1.6 color=$ol
+# Wooden stand & VCR shelf
+fill in=rect(9.5,50.0,5.2,4.2) color=$woodD
+fill in=rect(49.3,50.0,5.2,4.2) color=$woodD
+stroke path=rect(9.5,50.0,5.2,4.2) width=1.6 color=$ol
+stroke path=rect(49.3,50.0,5.2,4.2) width=1.6 color=$ol
+set cab=rrect(7.5,39.0,49,12.0,1.4)
+fill in=$cab color=$wood
+fill in=rect(8.2,47.2,47.6,3.4) color=$woodS
+fill in=rect(12.5,41.2,39,7.6) color=$woodD
+# VCR deck inside bay (playing LED pulsing warm amber!)
+fill in=rect(15.5,43.0,33,5.2) color=$ironD
+fill in=rect(15.5,43.0,33,1.2) color=$iron
+stroke path=18.5,45.6;33.0,45.6 width=1.0 color=$ol cap=butt
+fill in=circle(44.0,45.6,1.1) color=$amber
+stroke path=rect(15.5,43.0,33,5.2) width=1.1 color=$ol
+stroke path=$cab width=$w color=$ol
+set top=rrect(5.0,36.2,54,3.8,1.2)
+fill in=$top color=$woodL
+stroke path=$top width=$w color=$ol
+# Chunky CRT television body
+set body=rrect(8.5,11.2,47,26.0,3.8)
+fill in=$body color=$case
+fill in=rrect(9.2,32.2,45.6,4.5,2.0) color=$caseS
+stroke path=$body width=$w color=$ol
+# Glowing CRT glass screen (Frame B: cozy warm golden-amber broadcast scene!)
+set scrn=rrect(12.5,14.2,31.0,19.5,4.2)
+fill in=$scrn color=$scrW
+fill in=rrect(14.5,16.0,27.0,15.8,3.2) color=$scrWL
+fill in=poly(17.5,17.2;27.0,17.2;20.0,26.5;16.8,26.5) color=$scrWH
+# Cozy silhouette hill + bright sparkle inside broadcast frame B
+fill in=ellipse(33.0,29.0,7.5,3.5) color=$ember alpha=0.55
+stroke path=21.0,24.0;27.0,26.5;32.5,21.5;38.0,24.5 width=1.6 color=#ffffff alpha=0.85
+stroke path=$scrn width=1.8 color=$ol
+# Side knobs + speaker grille + bright power LED
+fill in=circle(49.2,17.5,2.1) color=$caseS
+fill in=circle(49.2,23.2,2.1) color=$caseS
+stroke path=circle(49.2,17.5,2.1) width=1.1 color=$ol
+stroke path=circle(49.2,23.2,2.1) width=1.1 color=$ol
+stroke path=46.6,27.5;51.8,27.5 width=1.0 color=$ol cap=butt
+stroke path=46.6,30.0;51.8,30.0 width=1.0 color=$ol cap=butt
+fill in=circle(49.2,34.2,1.1) color=$grn

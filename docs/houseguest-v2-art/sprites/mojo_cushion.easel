@@ -1,0 +1,21 @@
+# Mojo Cushion (48x36): plump royal-berry tufted pet cushion with golden tassels!
+layer name=fig
+# Golden corner tassels
+fill in=circle(5.5,26.5,3.0) color=$brass
+fill in=circle(42.5,26.5,3.0) color=$brass
+stroke path=circle(5.5,26.5,3.0) width=1.5 color=$ol
+stroke path=circle(42.5,26.5,3.0) width=1.5 color=$ol
+# Plump tufted berry-kira cushion body
+set cush=blob(5.5,21.0;8.0,11.5;16.5,9.5;24.0,10.2;31.5,9.5;40.0,11.5;42.5,21.0;39.5,29.5;24.0,32.0;8.5,29.5)
+fill in=$cush color=$berry
+fill in=poly(7.5,24.5;40.5,24.5;39.0,30.0;9.0,30.0) color=$berryS
+# Soft upper highlight arcs
+stroke path=arc(16.5,16.5,5.5,200,310) width=2.0 color=$berryL cap=butt
+stroke path=arc(31.5,16.5,5.5,230,340) width=2.0 color=$berryL cap=butt
+# Piping seam around front edge
+stroke path=8.0,22.5;24.0,25.5;40.0,22.5 width=1.5 color=$brassL
+stroke path=$cush width=$w color=$ol
+# Center tufted golden button + dimple lines
+stroke path=18.5,16.5;24.0,19.2;29.5,16.5 width=1.2 color=$berryS
+fill in=circle(24.0,19.2,2.6) color=$brassL
+stroke path=circle(24.0,19.2,2.6) width=1.5 color=$ol

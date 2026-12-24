@@ -1,0 +1,37 @@
+# Bedroll Pallet (80x48): slatted timber shipping pallet with rolled sleeping mat & pillow.
+layer name=fig
+# Shipping pallet blocks (feet)
+fill in=rect(6,38.5,9,6.0) color=$woodD
+fill in=rect(35.5,38.5,9,6.0) color=$woodD
+fill in=rect(65,38.5,9,6.0) color=$woodD
+stroke path=rect(6,38.5,9,6.0) width=$w color=$ol
+stroke path=rect(35.5,38.5,9,6.0) width=$w color=$ol
+stroke path=rect(65,38.5,9,6.0) width=$w color=$ol
+# Pallet deck slats
+set pal=rrect(4,32.5,72,6.5,1.2)
+fill in=$pal color=$wood
+fill in=rect(4.5,36.2,71,2.5) color=$woodS
+stroke path=24,32.8;24,38.8 width=1.2 color=$ol cap=butt
+stroke path=56,32.8;56,38.8 width=1.2 color=$ol cap=butt
+stroke path=$pal width=$w color=$ol
+# Unrolled slate-indigo sleeping pad
+set mat=rrect(8,25.0,60,8.2,3.2)
+fill in=$mat color=$jkt
+fill in=rect(8.6,30.0,58.8,3.0) color=$jktS
+stroke path=$mat width=$w color=$ol
+# Rolled-up sleeping bag cylinder at foot end
+set roll=ellipse(67.5,27.5,6.2,5.8)
+fill in=$roll color=$jktL
+fill in=ellipse(67.5,27.5,3.2,3.0) color=$jktS
+stroke path=$roll width=$w color=$ol
+stroke path=ellipse(67.5,27.5,3.2,3.0) width=1.2 color=$ol
+# Cozy blanket fold over middle
+set blk=rrect(26,23.2,36,9.5,2.5)
+fill in=$blk color=$skirt
+fill in=rect(26.6,29.5,34.8,3.0) color=$skirtS
+stroke path=$blk width=$w color=$ol
+# Plump cream pillow at head end
+set pil=rrect(10,18.5,16,7.8,3.5)
+fill in=$pil color=$wht
+fill in=rect(10.8,23.6,14.4,2.4) color=$whtS
+stroke path=$pil width=$w color=$ol

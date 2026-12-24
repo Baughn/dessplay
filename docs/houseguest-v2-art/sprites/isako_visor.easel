@@ -1,0 +1,74 @@
+# Isako visor (64x80): iconic hand-on-AR-glasses threshold pose, IDENTICAL 30px head (dy=0).
+layer name=fig
+@include isako_backhair_front.easel dx=0 dy=0
+# Legs + socks (exact stand stance)
+set lleg=rect(25.2,59,4.4,14.5) rleg=rect(34.4,59,4.4,14.5)
+fill in=$lleg color=$skin
+fill in=$rleg color=$skin
+fill in=rect(25.2,66,4.4,7.5) color=$sock
+fill in=rect(34.4,66,4.4,7.5) color=$sock
+fill in=rect(28.0,66,1.6,7.5) color=$sockS
+fill in=rect(37.2,66,1.6,7.5) color=$sockS
+stroke path=25.2,66;29.6,66 width=$wi color=$ol smooth=false cap=butt
+stroke path=34.4,66;38.8,66 width=$wi color=$ol smooth=false cap=butt
+stroke path=$lleg width=$w color=$ol
+stroke path=$rleg width=$w color=$ol
+# Shoes
+set lsh=rrect(23.6,72.2,6.8,4.6,2.0) rsh=rrect(33.6,72.2,6.8,4.6,2.0)
+fill in=$lsh color=$shoe
+fill in=$rsh color=$shoe
+fill in=rect(24.0,74.8,6.0,1.6) color=$shoeS
+fill in=rect(34.0,74.8,6.0,1.6) color=$shoeS
+stroke path=$lsh width=$w color=$ol
+stroke path=$rsh width=$w color=$ol
+# Skirt
+set sk=poly(23.0,51.5;41.0,51.5;44.5,61.5;43.2,63.8;20.8,63.8;19.5,61.5)
+fill in=$sk color=$skirt
+stroke path=26.0,53.5;24.0,63.4 width=1.1 color=$skirtS cap=butt
+stroke path=29.0,53.5;28.0,63.4 width=1.1 color=$skirtS cap=butt
+stroke path=32.0,53.5;32.0,63.4 width=1.1 color=$skirtS cap=butt
+stroke path=35.0,53.5;36.0,63.4 width=1.1 color=$skirtS cap=butt
+stroke path=38.0,53.5;40.0,63.4 width=1.1 color=$skirtS cap=butt
+stroke path=$sk width=$w color=$ol
+# Torso
+set tor=rrect(23.2,39.8,17.6,14.5,3.2)
+fill in=$tor color=$jkt
+fill in=rect(23.6,50.8,16.8,3.2) color=$jktS
+stroke path=$tor width=$w color=$ol
+# Left arm relaxed
+set la=24.2,42.2;22.4,47.8;22.0,54.8
+stroke path=$la width=6.6 color=$ol
+stroke path=$la width=3.4 color=$jkt
+set lc=rect(19.3,54.2,5.4,2.8)
+fill in=$lc color=$shirt
+stroke path=$lc width=1.3 color=$ol
+fill in=circle(22.0,58.8,2.2) color=$skinS
+stroke path=circle(22.0,58.8,2.2) width=$w color=$ol
+# Shirt V + crimson tie
+set shv=poly(26.5,40.2;32.0,49.2;37.5,40.2)
+fill in=$shv color=$shirt
+stroke path=$shv width=$wi color=$ol
+set tiep=poly(30.8,43.0;33.2,43.0;33.8,49.8;32.0,52.0;30.2,49.8)
+fill in=$tiep color=$tie
+stroke path=$tiep width=0.9 color=$ol
+# Head on top (EXACT 30px height, dy=0)
+@include isako_head_front.easel dx=0 dy=0
+# Active AR visor cyan pulse across lenses!
+stroke path=21.6,25.0;29.8,25.0 width=1.6 color=$cyber alpha=0.85 cap=butt
+stroke path=34.2,25.0;42.4,25.0 width=1.6 color=$cyber alpha=0.85 cap=butt
+# Crisp 4-point AR sparkle at right lens corner
+stroke path=41.5,19.2;41.5,24.8 width=1.4 color=#ffffff cap=butt
+stroke path=38.7,22.0;44.3,22.0 width=1.4 color=#ffffff cap=butt
+# Right arm raised up to touch crimson AR glasses temple!
+set ra=39.8,42.2;48.4,37.8;46.0,26.8
+stroke path=$ra width=6.4 color=$ol
+stroke path=$ra width=3.2 color=$jkt
+# Cuff near wrist
+set rc=rrect(44.2,28.8,4.8,3.2,1.0)
+fill in=$rc color=$shirt
+stroke path=$rc width=1.2 color=$ol
+# Hand touching glasses temple
+fill in=circle(45.2,25.4,2.5) color=$skin
+stroke path=circle(45.2,25.4,2.5) width=1.8 color=$ol
+# Cool determined smirk
+stroke path=30.4,32.5;32.4,32.5;33.8,31.9 width=1.0 color=$ol

@@ -2377,3 +2377,191 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn isako_enters_living_space_and_triggers_threshold_crossing() -> Result<(), String> {
+    use crate::factory::LivingPose;
+    use crate::factory::brain::Task;
+
+    let mut sim = FactorySim::new(42, 72, 32).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    sim.quarry.sync_rows(&chat);
+
+    // Move Isako to a clear floor tile several steps outside `zones.living`.
+    let floor_pos = Pos::new(
+        sim.world.zones.living.x.saturating_sub(6),
+        sim.world.zones.living.y.saturating_add(2),
+    );
+    assert!(
+        !sim.world.zones.living.contains(floor_pos),
+        "floor_pos must start outside zones.living"
+    );
+    sim.brain.workers[0].pos = floor_pos;
+    sim.brain.workers[0].prev_in_living = false;
+    sim.brain.workers[0].threshold_ticks = 0;
+
+    let init_snap = sim.snapshot_view();
+    assert!(!init_snap.workers[0].in_living);
+    assert!(!init_snap.workers[0].threshold_crossing);
+
+    // Pick a hand-craftable recipe taking >= 4 ticks and grant its inputs conserved.
+    let recipe = sim
+        .catalog
+        .recipes
+        .iter()
+        .find(|r| r.hand_ticks.is_some_and(|t| t >= 4) && !r.inputs.is_empty())
+        .cloned()
+        .ok_or_else(|| "no hand-craftable recipe with >= 4 ticks found".to_string())?;
+    for &(in_id, in_qty) in &recipe.inputs {
+        sim.brain.workers[0].add_item(in_id, in_qty);
+        *sim.world.ledger.mined.entry(in_id).or_insert(0) += u64::from(in_qty);
+    }
+
+    let wb = sim.world.workbench_pos(&sim.catalog);
+    assert!(
+        sim.world.zones.living.contains(wb),
+        "workbench {wb:?} must lie inside zones.living {:?}",
+        sim.world.zones.living
+    );
+
+    // Queue: MoveTo(workbench) -> HandCraft -> Rest inside Living Space.
+    let sofa_pos = Pos::new(
+        sim.world
+            .zones
+            .living
+            .x
+            .saturating_add(sim.world.zones.living.w / 2),
+        sim.world
+            .zones
+            .living
+            .y
+            .saturating_add(sim.world.zones.living.h / 2),
+    );
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::Rest {
+        pos: sofa_pos,
+        bark: None,
+        ticks_left: 6,
+    });
+    sim.brain.workers[0]
+        .stack
+        .push(Task::HandCraft { recipe: recipe.id });
+    sim.brain.workers[0].stack.push(Task::MoveTo(wb));
+
+    let mut saw_walk1 = false;
+    let mut saw_walk2 = false;
+    let mut saw_enter_crossing = false;
+    let mut saw_visor_on_enter = false;
+    let mut saw_desk = false;
+    let mut saw_sofa = false;
+
+    for _ in 0..40 {
+        sim.step_one_tick(&chat);
+        let snap = sim.snapshot_view();
+        let isako = snap.workers[0];
+        if !isako.in_living {
+            if isako.living_pose == LivingPose::Walk1 {
+                saw_walk1 = true;
+            }
+            if isako.living_pose == LivingPose::Walk2 {
+                saw_walk2 = true;
+            }
+        }
+        if isako.in_living && isako.threshold_crossing {
+            saw_enter_crossing = true;
+            if isako.living_pose == LivingPose::Visor {
+                saw_visor_on_enter = true;
+            }
+        }
+        if isako.in_living && !isako.threshold_crossing && isako.living_pose == LivingPose::Desk {
+            saw_desk = true;
+        }
+        if isako.in_living && !isako.threshold_crossing && isako.living_pose == LivingPose::Sofa {
+            saw_sofa = true;
+            break;
+        }
+    }
+
+    assert!(
+        saw_walk1,
+        "expected LivingPose::Walk1 while walking toward Living Space"
+    );
+    assert!(
+        saw_walk2,
+        "expected LivingPose::Walk2 while walking toward Living Space"
+    );
+    assert!(
+        saw_enter_crossing,
+        "expected threshold_crossing == true on entering zones.living"
+    );
+    assert!(
+        saw_visor_on_enter,
+        "expected LivingPose::Visor on entering zones.living"
+    );
+    assert!(
+        saw_desk,
+        "expected LivingPose::Desk while hand-crafting at workbench"
+    );
+    assert!(
+        saw_sofa,
+        "expected LivingPose::Sofa while resting inside zones.living"
+    );
+
+    // Walk Isako back out to the factory floor and confirm threshold_crossing fires on exit too.
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::MoveTo(floor_pos));
+
+    let mut saw_exit_crossing = false;
+    let mut saw_visor_on_exit = false;
+    let mut settled_outside = false;
+    for _ in 0..25 {
+        sim.step_one_tick(&chat);
+        let snap = sim.snapshot_view();
+        let isako = snap.workers[0];
+        if !isako.in_living && isako.threshold_crossing {
+            saw_exit_crossing = true;
+            if isako.living_pose == LivingPose::Visor {
+                saw_visor_on_exit = true;
+            }
+        }
+        if !isako.in_living && !isako.threshold_crossing {
+            settled_outside = true;
+            break;
+        }
+    }
+    assert!(
+        saw_exit_crossing,
+        "expected threshold_crossing == true on exiting zones.living"
+    );
+    assert!(
+        saw_visor_on_exit,
+        "expected LivingPose::Visor on exiting zones.living"
+    );
+    assert!(
+        settled_outside,
+        "expected threshold_crossing to clear after 1-2 ticks outside"
+    );
+
+    // Verify Mojo poses inside Living Space: MojoSleep when resting, MojoTreat when buffed.
+    assert!(sim.brain.workers.len() >= 2, "expected starter Mojo worker");
+    sim.brain.workers[1].pos = sofa_pos;
+    sim.brain.workers[1].prev_in_living = true;
+    sim.brain.workers[1].threshold_ticks = 0;
+    sim.brain.workers[1].stack.clear();
+    sim.brain.workers[1].stack.push(Task::Rest {
+        pos: sofa_pos,
+        bark: None,
+        ticks_left: 6,
+    });
+    sim.world.mojo_buff_ticks = 0;
+    let snap_sleep = sim.snapshot_view();
+    assert!(snap_sleep.workers[1].in_living);
+    assert_eq!(snap_sleep.workers[1].living_pose, LivingPose::MojoSleep);
+
+    sim.world.mojo_buff_ticks = 12;
+    let snap_treat = sim.snapshot_view();
+    assert_eq!(snap_treat.workers[1].living_pose, LivingPose::MojoTreat);
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}

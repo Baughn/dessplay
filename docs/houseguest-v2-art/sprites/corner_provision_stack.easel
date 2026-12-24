@@ -1,0 +1,34 @@
+# Corner Provision Stack (48x48): cardboard supply cartons, canned coffee & cup-ramen tub!
+layer name=fig
+# Bottom large supply cardboard box
+set b1=rrect(5,26.5,38,18.0,1.8)
+fill in=$b1 color=$woodL
+fill in=rect(5.6,39.5,36.8,4.6) color=$wood
+# Packing tape stripe & shipping label
+fill in=rect(21,26.8,6,17.2) color=$case
+fill in=rect(9,31.0,9,6.5) color=$wht
+stroke path=10.5,33.2;16.5,33.2 width=1.0 color=$ol cap=butt
+stroke path=10.5,35.6;15.0,35.6 width=1.0 color=$ol cap=butt
+stroke path=$b1 width=$w color=$ol
+# Second smaller crate stacked left
+set b2=rrect(7,14.5,20,12.5,1.6)
+fill in=$b2 color=$wood
+fill in=rect(7.6,23.5,18.8,3.2) color=$woodS
+fill in=rect(14.5,14.8,5,11.8) color=$caseS
+stroke path=$b2 width=$w color=$ol
+# Canned coffee tins stacked on right of lower box
+set c1=rrect(30,17.8,6.5,9.0,1.4)
+fill in=$c1 color=$bookR
+fill in=rect(30.5,20.5,5.5,3.2) color=$wht
+stroke path=$c1 width=1.5 color=$ol
+set c2=rrect(36.2,17.8,6.5,9.0,1.4)
+fill in=$c2 color=$jkt
+fill in=rect(36.7,20.5,5.5,3.2) color=$wht
+stroke path=$c2 width=1.5 color=$ol
+# Iconic Cup Ramen tub perched on top of left box!
+set rmn=poly(11.5,6.2;23.5,6.2;22.2,14.8;12.8,14.8)
+fill in=$rmn color=$wht
+fill in=poly(11.8,8.5;23.2,8.5;22.8,11.4;12.2,11.4) color=$red
+fill in=rect(10.8,4.6,13.4,2.2) color=$amber
+stroke path=rect(10.8,4.6,13.4,2.2) width=1.4 color=$ol
+stroke path=$rmn width=1.6 color=$ol

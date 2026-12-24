@@ -156,6 +156,13 @@ pub struct Worker {
     pub stack: Vec<Task>,
     /// Ticks spent walking fractional step (Day-1 Mojos waddle at `0.5×` speed).
     pub move_accum: u8,
+    /// Whether this worker was inside `world.zones.living` at the end of the previous tick.
+    #[serde(default)]
+    pub prev_in_living: bool,
+    /// Remaining ticks (`0..=2`) to flag `WorkerView::threshold_crossing` after crossing
+    /// between `zones.living` and the factory floor.
+    #[serde(default)]
+    pub threshold_ticks: u8,
 }
 
 impl Worker {
@@ -235,21 +242,26 @@ impl Brain {
             active_craft: None,
             stack: Vec::new(),
             move_accum: 0,
+            prev_in_living: world.zones.living.contains(start),
+            threshold_ticks: 0,
         });
         for i in 0..catalog.starter_kit.starter_mojos {
+            let mojo_pos = Pos::new(
+                start.x.saturating_sub(u16::from(i) + 1),
+                start.y.min(world.height.saturating_sub(1)),
+            );
             workers.push(Worker {
                 id: 1 + i,
                 kind: WorkerKind::Mojo,
-                pos: Pos::new(
-                    start.x.saturating_sub(u16::from(i) + 1),
-                    start.y.min(world.height.saturating_sub(1)),
-                ),
+                pos: mojo_pos,
                 active_chat_pos: None,
                 inventory: BTreeMap::new(),
                 equipped_tool: None,
                 active_craft: None,
                 stack: Vec::new(),
                 move_accum: 0,
+                prev_in_living: world.zones.living.contains(mojo_pos),
+                threshold_ticks: 0,
             });
         }
         Self {
@@ -353,6 +365,14 @@ impl Brain {
                 }
             }
             self.step_worker(wid, catalog, world, quarry, chat_rows);
+            let now_in_living = world.zones.living.contains(self.workers[wid].pos);
+            if now_in_living != self.workers[wid].prev_in_living {
+                self.workers[wid].prev_in_living = now_in_living;
+                self.workers[wid].threshold_ticks = 2;
+            } else {
+                self.workers[wid].threshold_ticks =
+                    self.workers[wid].threshold_ticks.saturating_sub(1);
+            }
         }
     }
 
@@ -580,6 +600,8 @@ impl Brain {
                         active_craft: None,
                         stack: Vec::new(),
                         move_accum: 0,
+                        prev_in_living: world.zones.living.contains(start),
+                        threshold_ticks: 0,
                     });
                 }
                 world.record_build(format!("Mojo {tier:?}"), false);
@@ -1071,8 +1093,8 @@ impl Brain {
             return;
         }
 
-        // 0b. Active Provisions consumption: consume any held provision immediately, or
-        //     order affordable coffee/tea/ramen from Trade Post when focus buff is idle!
+        // 0b. Active Provisions consumption: step inside `zones.living` to enjoy held
+        //     provisions, or order affordable coffee/tea/ramen from Trade Post when idle!
         if world.focus_buff_ticks == 0
             && let Some(prov_item) = self.workers[0]
                 .inventory
@@ -1080,7 +1102,21 @@ impl Brain {
                 .copied()
                 .find(|&id| catalog.item(id).provision.is_some())
         {
+            let rest_pos =
+                living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
+            if world.zones.living.w > 0
+                && world.zones.living.h > 0
+                && !world.zones.living.contains(self.workers[0].pos)
+            {
+                self.workers[0].stack.push(Task::MoveTo(rest_pos));
+                return;
+            }
             self.consume_provision(catalog, world, prov_item);
+            self.workers[0].stack.push(Task::Rest {
+                pos: rest_pos,
+                bark: None,
+                ticks_left: 4,
+            });
             return;
         }
         if !has_urgent_ghost
@@ -1133,7 +1169,8 @@ impl Brain {
         {
             let prop_item = catalog.prop(prop_id).item;
             if self.workers[0].count(prop_item) >= 1 {
-                let target = world.zones.threshold;
+                let target =
+                    living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
                 self.workers[0].take_item(prop_item, 1);
                 let slot = catalog.prop(prop_id).slot;
                 if let Some(old) = world.living_props.insert(slot, prop_id) {
@@ -1301,13 +1338,16 @@ impl Brain {
             return;
         }
 
-        let rest_pos = world.zones.threshold;
+        let rest_pos =
+            living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
         self.workers[0].stack.push(Task::Rest {
             pos: rest_pos,
             bark: Some(BarkEvent::SanctumNominal),
             ticks_left: 12,
         });
-        self.workers[0].stack.push(Task::MoveTo(rest_pos));
+        if self.workers[0].pos != rest_pos {
+            self.workers[0].stack.push(Task::MoveTo(rest_pos));
+        }
     }
 
     /// Cycle-safe backward-chaining BOM solver: pushes tasks onto `workers[0].stack`
@@ -2076,8 +2116,18 @@ impl Brain {
             return;
         }
 
-        // Idle wander near threshold / Isako.
-        let rest = if mojo_pos.manhattan(isako_pos) > 8 {
+        // Idle wander: occasionally waddle into the Living Space for a nap or treat
+        // bounce, otherwise hover near the threshold / Isako.
+        let rest = if world.zones.living.w > 0
+            && world.zones.living.h > 0
+            && (world.mojo_buff_ticks > 0 || (world.tick + u64::from(wid as u16)).is_multiple_of(3))
+        {
+            living_interior_pos(
+                world,
+                2u16.saturating_add(wid as u16),
+                world.zones.living.h.saturating_sub(2),
+            )
+        } else if mojo_pos.manhattan(isako_pos) > 8 {
             isako_pos
         } else {
             world.zones.threshold
@@ -3412,4 +3462,23 @@ fn next_affordable_living_prop(catalog: &Catalog, world: &World) -> Option<PropI
                 && !world.living_props.contains_key(&p.slot)
         })
         .map(|p| p.id)
+}
+
+/// Return an interior coordinate strictly inside `world.zones.living` (avoiding the
+/// outer border wall whenever the Living Space is at least `3×3`).
+fn living_interior_pos(world: &World, offset_x: u16, offset_y: u16) -> Pos {
+    let l = world.zones.living;
+    if l.w == 0 || l.h == 0 {
+        return world.zones.threshold;
+    }
+    let max_x = l.right().saturating_sub(1);
+    let min_x = l.x.saturating_add(1).min(max_x);
+    let inner_max_x = l.right().saturating_sub(2).max(min_x).min(max_x);
+    let max_y = l.bottom().saturating_sub(1);
+    let min_y = l.y.saturating_add(1).min(max_y);
+    let inner_max_y = l.bottom().saturating_sub(2).max(min_y).min(max_y);
+    Pos::new(
+        l.x.saturating_add(offset_x).clamp(min_x, inner_max_x),
+        l.y.saturating_add(offset_y).clamp(min_y, inner_max_y),
+    )
 }

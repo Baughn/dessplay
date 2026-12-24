@@ -1,0 +1,53 @@
+# Isako walk2 (64x80): right-facing 3/4-profile opposite stride (near leg back, subtle -1.5px bob).
+layer name=fig
+# Far arm (swinging back, shaded)
+set fa=30.8,41.2;27.4,46.8;24.5,51.2
+stroke path=$fa width=6.4 color=$ol
+stroke path=$fa width=3.2 color=$jktS
+fill in=circle(23.2,52.8,2.1) color=$skinS
+stroke path=circle(23.2,52.8,2.1) width=$w color=$ol
+# Far leg (swinging forward, shaded)
+set fl=34.5,58.5;37.6,65.2;40.4,71.4
+stroke path=$fl width=6.6 color=$ol
+stroke path=$fl width=3.6 color=$skinS
+stroke path=37.6,65.2;40.4,71.4 width=3.6 color=$sockS cap=butt
+set fsh=rrect(38.6,71.2,7.0,4.4,1.8)
+fill in=$fsh color=$shoeS
+stroke path=$fsh width=$w color=$ol
+# Near leg (planted back)
+set nl=30.2,58.5;27.4,65.5;24.8,72.2
+stroke path=$nl width=6.8 color=$ol
+stroke path=$nl width=3.8 color=$skin
+stroke path=27.4,65.5;24.8,72.2 width=3.8 color=$sock cap=butt
+set nsh=rrect(21.4,72.0,7.0,4.6,2.0)
+fill in=$nsh color=$shoe
+stroke path=$nsh width=$w color=$ol
+# Skirt
+set sk=poly(26.5,50.0;39.2,50.0;43.0,59.8;41.4,61.8;24.2,61.8;23.2,59.2)
+fill in=$sk color=$skirt
+stroke path=29.5,52.0;27.6,61.4 width=1.1 color=$skirtS cap=butt
+stroke path=33.5,52.0;33.8,61.4 width=1.1 color=$skirtS cap=butt
+stroke path=37.0,52.0;39.4,61.4 width=1.1 color=$skirtS cap=butt
+stroke path=$sk width=$w color=$ol
+# Torso
+set tor=rrect(26.5,38.4,13.2,14.2,3.2)
+fill in=$tor color=$jkt
+fill in=rect(27.0,49.0,12.2,3.2) color=$jktS
+stroke path=$tor width=$w color=$ol
+# Collar & tie peek
+set shv=poly(35.0,38.8;39.4,39.4;38.5,46.4)
+fill in=$shv color=$shirt
+stroke path=$shv width=$wi color=$ol
+stroke path=38.0,41.6;39.2,48.0 width=2.2 color=$tie cap=butt
+# Back collar tab
+fill in=rect(26.2,39.4,5.2,4.2) color=$shirt
+stroke path=rect(26.2,39.4,5.2,4.2) width=$wi color=$ol
+# Head (EXACT same 30px height, shifted dy=-1.5 for natural walk bounce!)
+@include isako_head_walk.easel dx=0 dy=-1.5
+# Near arm (swinging forward!)
+set na=32.5,41.2;36.8,46.6;41.2,50.4
+stroke path=$na width=6.6 color=$ol
+stroke path=$na width=3.4 color=$jkt
+stroke path=38.6,48.2;41.2,50.4 width=3.6 color=$shirt cap=butt
+fill in=circle(42.6,51.6,2.1) color=$skin
+stroke path=circle(42.6,51.6,2.1) width=$w color=$ol

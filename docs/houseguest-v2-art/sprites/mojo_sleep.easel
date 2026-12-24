@@ -1,0 +1,29 @@
+# Mojo sleep (32x32): cozy curled-up loaf Mojo snoozing peacefully!
+layer name=fig
+# Drooped sleepy antenna with gentle dim glow
+stroke path=14.5,14.8;11.0,11.6 width=3.0 color=$ol
+stroke path=14.5,14.8;11.0,11.6 width=1.2 color=$amber
+fill in=circle(9.8,10.8,2.0) color=$cyber alpha=0.85
+stroke path=circle(9.8,10.8,2.0) width=1.3 color=$ol
+# Flattened ears
+fill in=ellipse(9.5,16.2,3.0,2.2) color=$mojo
+fill in=ellipse(22.5,16.2,3.0,2.2) color=$mojo
+stroke path=ellipse(9.5,16.2,3.0,2.2) width=$wm color=$ol
+stroke path=ellipse(22.5,16.2,3.0,2.2) width=$wm color=$ol
+# Low cozy loaf body resting on floor y=28.5
+set body=blob(5.2,23.2;6.8,16.6;16.0,14.4;25.2,16.6;26.8,23.2;25.0,27.8;16.0,28.8;7.0,27.8)
+fill in=$body color=$mojo
+fill in=ellipse(16,25.6,7.6,2.8) color=$mojoB
+stroke path=arc(16,21.5,8.0,220,320) width=2.0 color=$mojoL cap=butt
+stroke path=$body width=$wm color=$ol
+# Tucked little paws
+fill in=ellipse(11.4,27.4,2.6,1.6) color=$mojoS
+fill in=ellipse(20.6,27.4,2.6,1.6) color=$mojoS
+stroke path=ellipse(11.4,27.4,2.6,1.6) width=1.3 color=$ol
+stroke path=ellipse(20.6,27.4,2.6,1.6) width=1.3 color=$ol
+# Peaceful closed sleeping eyes (- -) + tiny snooze bubble
+stroke path=10.4,21.4;14.0,21.8 width=1.4 color=$ol
+stroke path=18.0,21.8;21.6,21.4 width=1.4 color=$ol
+stroke path=15.0,23.8;16.0,24.4;17.0,23.8 width=0.9 color=$ol
+# Floating soft cyan 'z'
+stroke path=22.4,7.4;26.4,7.4;22.6,11.2;26.6,11.2 width=1.3 color=$cyber smooth=false

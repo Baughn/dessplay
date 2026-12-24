@@ -1,0 +1,23 @@
+# Mojo Basket (48x36): woven warm-wicker oval pet basket with fluffy cream liner!
+layer name=fig
+# Soft fluffy cream liner pillow peeking over back rim
+set lin=ellipse(24,14.5,17.5,8.0)
+fill in=$lin color=$wht
+fill in=ellipse(24,16.5,15.5,5.2) color=$whtS
+stroke path=$lin width=$w color=$ol
+# Woven wicker basket bowl
+set bsk=blob(5.5,18.0;7.0,27.5;14.5,32.0;24.0,32.8;33.5,32.0;41.0,27.5;42.5,18.0;34.0,15.2;24.0,14.8;14.0,15.2)
+fill in=$bsk color=$woodL
+fill in=poly(7.5,25.5;40.5,25.5;38.0,31.5;10.0,31.5) color=$wood
+# Crisp wicker weave lines
+stroke path=9.0,21.5;39.0,21.5 width=1.2 color=$woodS cap=butt
+stroke path=10.5,26.5;37.5,26.5 width=1.2 color=$woodD cap=butt
+stroke path=16.0,16.5;16.5,31.5 width=1.1 color=$woodS cap=butt
+stroke path=24.0,16.0;24.0,32.2 width=1.1 color=$woodS cap=butt
+stroke path=32.0,16.5;31.5,31.5 width=1.1 color=$woodS cap=butt
+stroke path=$bsk width=$w color=$ol
+# Braided top rim band
+set rim=rrect(4.2,13.5,39.6,5.2,2.6)
+fill in=$rim color=$woodL
+fill in=rect(5.2,16.4,37.6,2.0) color=$wood
+stroke path=$rim width=1.8 color=$ol

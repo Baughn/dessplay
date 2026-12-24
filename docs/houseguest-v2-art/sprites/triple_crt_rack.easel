@@ -1,0 +1,57 @@
+# Triple-CRT Rack (80x48): industrial steel rack holding 3 chunky glowing CRT monitors!
+layer name=fig
+# Steel desk frame & legs
+fill in=rect(6,31,4.8,14) color=$ironS
+fill in=rect(69.2,31,4.8,14) color=$ironS
+stroke path=rect(6,31,4.8,14) width=$w color=$ol
+stroke path=rect(69.2,31,4.8,14) width=$w color=$ol
+# Lower tower/rack unit between legs
+set rack=rrect(16,32.5,48,11.5,1.5)
+fill in=$rack color=$ironD
+fill in=rect(18,34.5,44,3.5) color=$iron
+fill in=rect(18,39.2,44,3.0) color=$ironS
+fill in=circle(22,36.2,1.0) color=$grn
+fill in=circle(25.5,36.2,1.0) color=$cyber
+fill in=circle(29,36.2,1.0) color=$amber
+stroke path=36,36.2;58,36.2 width=1.2 color=$ol cap=butt
+stroke path=$rack width=$w color=$ol
+# Thick steel tabletop
+set top=rrect(3,27.5,74,5.5,1.5)
+fill in=$top color=$ironL
+fill in=rect(3.5,30.6,73,2.2) color=$ironS
+stroke path=$top width=$w color=$ol
+# Left CRT (cyan telemetry)
+set m1=rrect(5,8,22,19.5,2.5)
+fill in=$m1 color=$case
+fill in=rect(5.6,23.5,20.8,3.5) color=$caseS
+stroke path=$m1 width=$w color=$ol
+set s1=rrect(8,10.8,16,11.2,2.0)
+fill in=$s1 color=$scr
+fill in=rect(9.5,12.2,13,8.2) color=$scrL
+stroke path=10,17.5;13,14.5;16,17.5;19.5,13.5;21.5,16.0 width=1.2 color=$scrH
+stroke path=$s1 width=1.5 color=$ol
+fill in=circle(23.2,25.2,0.9) color=$grn
+# Center CRT (slightly taller, bright mint/cyan waveform)
+set m2=rrect(28,5.5,24,22.0,2.8)
+fill in=$m2 color=$case
+fill in=rect(28.6,23.5,22.8,3.5) color=$caseS
+stroke path=$m2 width=$w color=$ol
+set s2=rrect(31.2,8.5,17.6,13.0,2.2)
+fill in=$s2 color=$scr
+fill in=rect(32.8,10.0,14.4,9.8) color=$cyber
+stroke path=34,13.5;44,13.5 width=1.3 color=#ffffff cap=butt
+stroke path=34,16.5;41,16.5 width=1.2 color=$scrH cap=butt
+stroke path=$s2 width=1.6 color=$ol
+fill in=circle(48.2,25.2,1.0) color=$red
+# Right CRT (warm amber log console)
+set m3=rrect(53,8,22,19.5,2.5)
+fill in=$m3 color=$case
+fill in=rect(53.6,23.5,20.8,3.5) color=$caseS
+stroke path=$m3 width=$w color=$ol
+set s3=rrect(56,10.8,16,11.2,2.0)
+fill in=$s3 color=$scrW
+fill in=rect(57.5,12.2,13,8.2) color=$scrWL
+stroke path=59,14.5;68,14.5 width=1.2 color=$scrWH cap=butt
+stroke path=59,17.5;65,17.5 width=1.2 color=$scrWH cap=butt
+stroke path=$s3 width=1.5 color=$ol
+fill in=circle(71.2,25.2,0.9) color=$grn

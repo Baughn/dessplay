@@ -1,0 +1,33 @@
+# Relay Globe (48x56): illuminated cyber-relay globe in brass meridian cradle on wooden stand!
+layer name=fig
+# Soft prismatic cyber aura behind globe
+fill in=circle(24,22,16.5) color=$cyber alpha=0.20
+# Turned wooden pedestal base
+set base=rrect(11,45.5,26,6.5,2.6)
+fill in=$base color=$wood
+fill in=rect(11.8,49.2,24.4,2.4) color=$woodS
+stroke path=$base width=$w color=$ol
+set stem=rrect(21.2,37.0,5.6,9.5,1.4)
+fill in=$stem color=$brass
+fill in=rect(24.2,37.2,2.2,9.0) color=$brassS
+stroke path=$stem width=1.6 color=$ol
+# Brass meridian half-ring cradle
+stroke path=arc(24,22,15.2,-70,115) width=4.6 color=$ol
+stroke path=arc(24,22,15.2,-70,115) width=2.0 color=$brass
+# Glowing translucent relay sphere!
+fill in=circle(24,22,12.2) color=$bp
+fill in=circle(23,21,10.0) color=$scrL
+# Glowing latitude/longitude relay arcs + prism nodes
+stroke path=ellipse(24,22,12.0,4.5) width=1.2 color=$cyber
+stroke path=ellipse(24,22,5.5,12.0) width=1.2 color=$kiraL
+fill in=circle(19.5,19.5,1.8) color=#ffffff
+fill in=circle(29.0,24.5,1.6) color=$glow
+fill in=circle(24.5,15.5,1.5) color=$kira
+# Crisp specular crescent + bold outline
+stroke path=arc(24,22,8.8,200,260) width=2.2 color=#ffffff alpha=0.85
+stroke path=circle(24,22,12.2) width=$w color=$ol
+# Top & bottom brass axis pins
+fill in=circle(28.5,8.0,2.2) color=$brassL
+stroke path=circle(28.5,8.0,2.2) width=1.4 color=$ol
+fill in=circle(19.5,36.0,2.2) color=$brassL
+stroke path=circle(19.5,36.0,2.2) width=1.4 color=$ol

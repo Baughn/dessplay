@@ -16,6 +16,11 @@ Add new days at the top. Add new entries at the bottom of existing days.
   crates, and furniture, and runs an early Trade Post to sell surplus goods
   for scrip and import leather and sail cloth—alongside multi-machine scaling,
   provisions buffs, live crate fill bars, and compact stock telemetry.
+- Added: Isako's Living Space now renders with pre-exported chibi sticker art
+  on Kitty and iTerm2 truecolor terminals (falling back automatically to crisp
+  Unicode on other terminals), suppressing cleanly whenever a modal opens or a
+  pane focuses over it, with a threshold scanline flash as Isako and her Mojos
+  step inside.
 
 ## 2026-12-23
 

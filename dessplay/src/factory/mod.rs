@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
+use serde::{Deserialize, Serialize};
 
 use crate::factory::brain::{Brain, DirectorMode, WorkerKind};
 pub use crate::factory::catalog::GridScale;
@@ -82,6 +83,30 @@ pub struct HeaderTelemetry {
     pub latest_bark: Option<String>,
 }
 
+/// Living Space sprite pose selector for high-res Kitty/Halfblocks rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LivingPose {
+    /// Isako standing idle in the Living Space.
+    #[default]
+    Stand,
+    /// Isako walking animation frame 1.
+    Walk1,
+    /// Isako walking animation frame 2.
+    Walk2,
+    /// Isako tinkering / hand-crafting at the alcove workbench desk.
+    Desk,
+    /// Isako relaxing on the sofa / enjoying a provision break inside Living Space.
+    Sofa,
+    /// Isako pulling her cyber-visor down/up on crossing the Living Space threshold.
+    Visor,
+    /// Mojo happily bouncing / patrolling.
+    MojoBounce,
+    /// Mojo celebrating a kirabug treat speed boost.
+    MojoTreat,
+    /// Mojo napping inside the Living Space.
+    MojoSleep,
+}
+
 /// Lightweight worker snapshot exposed to `ui/factory_view/`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerView {
@@ -99,6 +124,10 @@ pub struct WorkerView {
     pub carrying: Option<ItemId>,
     /// True iff currently inside `zones.living` (drives `easel` ↔ Unicode threshold switch!).
     pub in_living: bool,
+    /// Semantic Living Space sprite pose for this worker on the current tick.
+    pub living_pose: LivingPose,
+    /// True for `1–2` ticks whenever this worker crosses the `zones.living` boundary.
+    pub threshold_crossing: bool,
     /// True iff actively executing a hand-craft, mining strike, or build task.
     pub busy: bool,
 }
@@ -653,13 +682,55 @@ impl FactorySim {
                             .map(|(&id, _)| id)
                     }
                 };
+                let in_living = self.world.zones.living.contains(w.pos);
+                let threshold_crossing = w.threshold_ticks > 0;
+                let living_pose = if w.kind == WorkerKind::Mojo {
+                    if self.world.mojo_buff_ticks > 0 {
+                        LivingPose::MojoTreat
+                    } else if in_living
+                        && matches!(
+                            w.stack.last(),
+                            Some(crate::factory::brain::Task::Rest { .. })
+                        )
+                    {
+                        LivingPose::MojoSleep
+                    } else {
+                        LivingPose::MojoBounce
+                    }
+                } else if threshold_crossing {
+                    LivingPose::Visor
+                } else if w.active_craft.is_some()
+                    || matches!(
+                        w.stack.last(),
+                        Some(crate::factory::brain::Task::HandCraft { .. })
+                    )
+                {
+                    LivingPose::Desk
+                } else if in_living
+                    && matches!(
+                        w.stack.last(),
+                        Some(crate::factory::brain::Task::Rest { .. })
+                    )
+                {
+                    LivingPose::Sofa
+                } else if matches!(w.stack.last(), Some(crate::factory::brain::Task::MoveTo(_))) {
+                    if self.world.tick.is_multiple_of(2) {
+                        LivingPose::Walk1
+                    } else {
+                        LivingPose::Walk2
+                    }
+                } else {
+                    LivingPose::Stand
+                };
                 WorkerView {
                     id: w.id,
                     kind: w.kind,
                     pos: w.pos,
                     chat_pos: w.active_chat_pos,
                     carrying,
-                    in_living: self.world.zones.living.contains(w.pos),
+                    in_living,
+                    living_pose,
+                    threshold_crossing,
                     busy: w.active_craft.is_some()
                         || matches!(
                             w.stack.last(),

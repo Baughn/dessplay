@@ -1,0 +1,26 @@
+# Electric Strip Light (64x32): sleek shop fluorescent strip light with warm-cyan tube glow!
+layer name=fig
+# Soft downward luminance halo
+fill in=poly(8,21;56,21;61,30;3,30) color=$scrH alpha=0.22
+# Mounting ceiling brackets
+fill in=rect(11,4.5,5.0,7.0) color=$ironS
+fill in=rect(48,4.5,5.0,7.0) color=$ironS
+stroke path=rect(11,4.5,5.0,7.0) width=1.6 color=$ol
+stroke path=rect(48,4.5,5.0,7.0) width=1.6 color=$ol
+# Brushed aluminum reflector housing
+set hsg=rrect(4.5,10.0,55,7.5,2.2)
+fill in=$hsg color=$ironL
+fill in=rect(5.2,14.8,53.6,2.4) color=$ironS
+stroke path=$hsg width=$w color=$ol
+# Bright glowing fluorescent glass tube
+set tube=rrect(7.5,16.8,49,6.2,2.8)
+fill in=$tube color=$scrH
+fill in=rect(9.0,18.2,46,2.4) color=#ffffff
+stroke path=$tube width=1.8 color=$ol
+# End caps on tube
+fill in=rect(6.0,16.5,4.2,6.8) color=$iron
+fill in=rect(53.8,16.5,4.2,6.8) color=$iron
+stroke path=rect(6.0,16.5,4.2,6.8) width=1.5 color=$ol
+stroke path=rect(53.8,16.5,4.2,6.8) width=1.5 color=$ol
+# Tiny green power indicator
+fill in=circle(51.2,13.2,1.1) color=$grn

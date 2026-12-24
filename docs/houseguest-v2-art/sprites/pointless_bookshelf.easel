@@ -1,0 +1,62 @@
+# Pointless Bookshelf (64x56): cozy wooden bookcase packed with colorful books & succulent!
+layer name=fig
+# Short feet
+fill in=rect(8,50.0,5.0,4.2) color=$woodD
+fill in=rect(51,50.0,5.0,4.2) color=$woodD
+stroke path=rect(8,50.0,5.0,4.2) width=1.6 color=$ol
+stroke path=rect(51,50.0,5.0,4.2) width=1.6 color=$ol
+# Main wooden bookcase body
+set bcase=rrect(6,9.5,52,41.5,2.0)
+fill in=$bcase color=$wood
+# Deep recessed shelf bays
+fill in=rect(10.5,13.5,43,10.5) color=$woodD
+fill in=rect(10.5,26.5,43,10.5) color=$woodD
+fill in=rect(10.5,39.5,43,9.5) color=$woodD
+# Top shelf books (row 1)
+fill in=rect(12.0,15.5,4.8,8.5) color=$bookR
+fill in=rect(17.2,14.5,5.2,9.5) color=$bookB
+fill in=rect(22.8,16.2,4.4,7.8) color=$bookO
+fill in=rect(27.6,15.0,5.0,9.0) color=$bookT
+fill in=poly(33.5,16.0;37.5,15.2;40.5,24.0;36.5,24.0) color=$berry
+stroke path=rect(12.0,15.5,4.8,8.5) width=1.2 color=$ol
+stroke path=rect(17.2,14.5,5.2,9.5) width=1.2 color=$ol
+stroke path=rect(22.8,16.2,4.4,7.8) width=1.2 color=$ol
+stroke path=rect(27.6,15.0,5.0,9.0) width=1.2 color=$ol
+stroke path=poly(33.5,16.0;37.5,15.2;40.5,24.0;36.5,24.0) width=1.2 color=$ol
+# Middle shelf books (row 2)
+fill in=rect(12.0,28.0,5.0,9.0) color=$bookT
+fill in=rect(17.4,29.0,4.6,8.0) color=$case
+fill in=rect(22.4,27.5,5.2,9.5) color=$bookR
+fill in=rect(34.0,32.5,14.0,4.5) color=$bookB
+fill in=rect(36.0,28.5,12.0,4.0) color=$bookO
+stroke path=rect(12.0,28.0,5.0,9.0) width=1.2 color=$ol
+stroke path=rect(17.4,29.0,4.6,8.0) width=1.2 color=$ol
+stroke path=rect(22.4,27.5,5.2,9.5) width=1.2 color=$ol
+stroke path=rect(34.0,32.5,14.0,4.5) width=1.2 color=$ol
+stroke path=rect(36.0,28.5,12.0,4.0) width=1.2 color=$ol
+# Bottom shelf binders & box (row 3)
+fill in=rect(12.5,41.0,14.0,8.0) color=$iron
+fill in=rect(31.0,40.5,5.0,8.5) color=$bookO
+fill in=rect(36.4,41.5,5.0,7.5) color=$berry
+fill in=rect(41.8,40.8,5.2,8.2) color=$bookT
+stroke path=rect(12.5,41.0,14.0,8.0) width=1.2 color=$ol
+stroke path=rect(31.0,40.5,5.0,8.5) width=1.2 color=$ol
+stroke path=rect(36.4,41.5,5.0,7.5) width=1.2 color=$ol
+stroke path=rect(41.8,40.8,5.2,8.2) width=1.2 color=$ol
+# Shelf dividers + outer outline
+stroke path=rect(10.5,13.5,43,10.5) width=1.4 color=$ol
+stroke path=rect(10.5,26.5,43,10.5) width=1.4 color=$ol
+stroke path=rect(10.5,39.5,43,9.5) width=1.4 color=$ol
+stroke path=$bcase width=$w color=$ol
+# Top cornice plank
+set top=rrect(4,8.2,56,3.6,1.2)
+fill in=$top color=$woodL
+stroke path=$top width=$w color=$ol
+# Cute tiny potted succulent sitting on top-right (inset >=2px from top edge)
+set pot=poly(42.5,4.2;51.5,4.2;50.2,8.4;43.8,8.4)
+fill in=circle(47.0,4.0,2.8) color=$plant
+fill in=circle(44.4,4.6,2.0) color=$plantS
+fill in=circle(49.6,4.6,2.0) color=$plantS
+stroke path=circle(47.0,4.0,2.8) width=1.2 color=$ol
+fill in=$pot color=$ember
+stroke path=$pot width=1.4 color=$ol

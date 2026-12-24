@@ -1,0 +1,35 @@
+# Handheld Monitor (48x48): chunky portable field CRT/LCD monitor with carry handle & antenna!
+layer name=fig
+# Telescoping whip antenna
+stroke path=36,15;40.5,4.5 width=3.2 color=$ol
+stroke path=36,15;40.5,4.5 width=1.3 color=$ironL
+fill in=circle(40.8,4.0,1.9) color=$red
+stroke path=circle(40.8,4.0,1.9) width=1.3 color=$ol
+# Carry handle loop on top
+stroke path=15,15;16.5,8.5;31.5,8.5;33,15 width=4.6 color=$ol
+stroke path=15,15;16.5,8.5;31.5,8.5;33,15 width=2.0 color=$iron
+# Angled kickstand feet
+fill in=rect(10,39.5,6.0,5.0) color=$ironD
+fill in=rect(32,39.5,6.0,5.0) color=$ironD
+stroke path=rect(10,39.5,6.0,5.0) width=1.6 color=$ol
+stroke path=rect(32,39.5,6.0,5.0) width=1.6 color=$ol
+# Rugged chunky portable casing
+set body=rrect(6.5,14.0,35,27.0,4.0)
+fill in=$body color=$ironL
+fill in=rrect(7.2,35.2,33.6,5.4,2.4) color=$ironS
+stroke path=$body width=$w color=$ol
+# Glowing cyan field screen
+set scrn=rrect(10.5,17.8,21.5,17.5,2.6)
+fill in=$scrn color=$scr
+fill in=rrect(12.2,19.4,18.2,14.2,2.0) color=$scrL
+fill in=poly(13.5,20.5;20.0,20.5;14.5,28.5;13.2,28.5) color=$scrH
+stroke path=14.0,29.0;18.5,26.0;22.0,29.5;27.5,24.5 width=1.4 color=#ffffff
+stroke path=$scrn width=1.6 color=$ol
+# Right-hand tuner dials & speaker slots
+fill in=circle(36.5,21.5,2.1) color=$brass
+stroke path=circle(36.5,21.5,2.1) width=1.2 color=$ol
+fill in=circle(36.5,27.5,2.1) color=$case
+stroke path=circle(36.5,27.5,2.1) width=1.2 color=$ol
+stroke path=34.2,32.0;38.8,32.0 width=1.0 color=$ol cap=butt
+stroke path=34.2,34.5;38.8,34.5 width=1.0 color=$ol cap=butt
+fill in=circle(36.5,38.0,1.1) color=$grn

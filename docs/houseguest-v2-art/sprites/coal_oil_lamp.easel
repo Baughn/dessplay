@@ -1,0 +1,36 @@
+# Coal Oil Lamp (48x48): vintage iron-and-brass caged lantern with warm glowing flame!
+layer name=fig
+# Soft ambient glow halo behind glass chimney
+fill in=circle(24,23,14.5) color=$glow alpha=0.22
+fill in=circle(24,23,9.5) color=$glowH alpha=0.28
+# Top carry handle bail
+stroke path=arc(24,11,7.5,185,355) width=3.4 color=$ol
+stroke path=arc(24,11,7.5,185,355) width=1.5 color=$brass
+# Glass chimney bulb
+set glass=blob(15.5,22;17.5,13.5;24,12.5;30.5,13.5;32.5,22;30.5,31.5;24,32.5;17.5,31.5)
+fill in=$glass color=$glow alpha=0.72
+# Dancing ember-gold flame inside
+set flm=blob(21.0,26.0;21.8,21.5;24.0,17.2;26.2,21.5;27.0,26.0;24.0,28.5)
+fill in=$flm color=$ember
+fill in=ellipse(24.0,25.0,1.9,3.2) color=$glowH
+# Glass highlight & outline
+stroke path=18.2,17.5;17.6,24.5 width=1.6 color=#ffffff alpha=0.75
+stroke path=$glass width=$w color=$ol
+# Vertical iron cage bars
+stroke path=15.0,14;15.0,32.5 width=2.2 color=$ol cap=butt
+stroke path=33.0,14;33.0,32.5 width=2.2 color=$ol cap=butt
+# Top brass hood cap
+set cap=rrect(16.5,9.5,15,4.8,2.0)
+fill in=$cap color=$brass
+fill in=rect(17,12.4,14,1.6) color=$brassS
+stroke path=$cap width=$w color=$ol
+# Heavy iron & brass fuel reservoir base
+set base=rrect(12.5,32.0,23,11.5,3.5)
+fill in=$base color=$iron
+fill in=rect(13.2,39.2,21.6,3.8) color=$ironS
+fill in=rect(16,32.2,16,3.2) color=$brass
+stroke path=16,35.4;32,35.4 width=1.1 color=$ol cap=butt
+stroke path=$base width=$w color=$ol
+# Tiny wick dial knob on right
+fill in=circle(36.8,35.8,2.0) color=$brass
+stroke path=circle(36.8,35.8,2.0) width=1.4 color=$ol

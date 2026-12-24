@@ -1,0 +1,46 @@
+# Sage Sofa Futon (80x48): lush two-seater sage-green sofa with rolled arms & warm throw pillow!
+layer name=fig
+# Turned wooden feet
+fill in=rect(9,40.5,5.0,5.5) color=$woodS
+fill in=rect(66,40.5,5.0,5.5) color=$woodS
+stroke path=rect(9,40.5,5.0,5.5) width=$w color=$ol
+stroke path=rect(66,40.5,5.0,5.5) width=$w color=$ol
+# Backrest frame
+set back=rrect(8,6.5,64,26.5,4.8)
+fill in=$back color=$sageS
+stroke path=$back width=$w color=$ol
+# Twin plump back cushions
+set bc1=rrect(12,9.8,28,20.5,4.0) bc2=rrect(40,9.8,28,20.5,4.0)
+fill in=$bc1 color=$sage
+fill in=$bc2 color=$sage
+fill in=rect(12.6,25.0,54.8,4.8) color=$sageS
+stroke path=arc(26,18,10,220,320) width=1.8 color=$sageL cap=butt
+stroke path=arc(54,18,10,220,320) width=1.8 color=$sageL cap=butt
+stroke path=$bc1 width=$w color=$ol
+stroke path=$bc2 width=$w color=$ol
+# Warm coral-amber throw pillow tucked in right corner
+set pil=rrect(54,16.5,12.5,11.5,3.2)
+fill in=$pil color=$amber
+fill in=rect(54.8,24.5,11.0,3.0) color=$ember
+stroke path=$pil width=1.8 color=$ol
+# Sofa base front
+set base=rrect(6,31.2,68,10.8,2.2)
+fill in=$base color=$sage
+fill in=rect(6.5,37.8,67,4.0) color=$sageS
+stroke path=$base width=$w color=$ol
+# Twin seat cushions
+set sc1=rrect(12,27.0,28,7.4,2.4) sc2=rrect(40,27.0,28,7.4,2.4)
+fill in=$sc1 color=$sage
+fill in=$sc2 color=$sage
+stroke path=$sc1 width=$w color=$ol
+stroke path=$sc2 width=$w color=$ol
+# Rolled arms (inset >= 3px from canvas edge so zero AA clipping!)
+set la=rrect(3.5,18.0,10.5,24.2,4.8) ra=rrect(66.0,18.0,10.5,24.2,4.8)
+fill in=$la color=$sage
+fill in=$ra color=$sage
+fill in=rect(4.0,37.8,9.5,4.0) color=$sageS
+fill in=rect(66.5,37.8,9.5,4.0) color=$sageS
+stroke path=$la width=$w color=$ol
+stroke path=$ra width=$w color=$ol
+stroke path=arc(8.8,23.2,2.8,200,340) width=1.1 color=$sageL
+stroke path=arc(71.2,23.2,2.8,200,340) width=1.1 color=$sageL

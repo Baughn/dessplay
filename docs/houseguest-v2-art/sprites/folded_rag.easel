@@ -1,0 +1,17 @@
+# Folded Rag (48x32): cozy neatly folded patchwork workshop cloth mat for Mojos.
+layer name=fig
+# Lower folded cloth layer
+set btm=rrect(4.5,15.0,39,12.5,4.2)
+fill in=$btm color=$iron
+fill in=rect(5.5,23.0,37,4.2) color=$ironS
+stroke path=$btm width=$w color=$ol
+# Upper folded ochre-cream patchwork flap
+set top=rrect(8.0,9.5,32,12.0,3.8)
+fill in=$top color=$case
+fill in=rrect(9.0,10.5,12.0,9.8,2.2) color=$jktL
+fill in=rect(8.6,18.2,30.8,3.0) color=$caseS
+stroke path=21.0,10.2;21.0,21.0 width=1.1 color=$ol cap=butt
+# Cute stitched cross-patch detail
+stroke path=29.0,13.5;33.5,17.5 width=1.2 color=$amber
+stroke path=33.5,13.5;29.0,17.5 width=1.2 color=$amber
+stroke path=$top width=$w color=$ol

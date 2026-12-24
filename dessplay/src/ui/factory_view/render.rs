@@ -206,6 +206,7 @@ pub(crate) fn paint_workshop(
     truecolor: bool,
     isako_in_chat: bool,
     isako_facing_left: bool,
+    pixel_living_active: bool,
 ) {
     if canvas.width < 12 || canvas.height < 6 {
         return;
@@ -255,8 +256,18 @@ pub(crate) fn paint_workshop(
     // 2. Underfloor kinetic shafts (visible on empty floor cells; belts draw over).
     paint_shafts(buf, sim, canvas, focus_punch, &pal, any_rpm, max_rpm_tier);
 
-    // 3. Living Space enclosure, threshold hatch, and owned slot props.
-    paint_living_space(buf, sim, out, canvas, focus_punch, &pal);
+    // 3. Living Space enclosure, threshold hatch (with crossing scanline), and
+    // Unicode slot props (skipped when the pixel `easel` canvas renders them).
+    paint_living_space(
+        buf,
+        sim,
+        out,
+        canvas,
+        focus_punch,
+        &pal,
+        tick_phase,
+        pixel_living_active,
+    );
 
     // 4. Surface logistics (belts, splitters, tunnels, floor piles, trees + moving items).
     paint_logistics(buf, sim, canvas, focus_punch, &pal, max_rpm_tier);
@@ -264,10 +275,12 @@ pub(crate) fn paint_workshop(
     // 5. Chalk blueprint ghosts (revealed progressively by chalk_revealed cursor).
     paint_ghosts(buf, sim, canvas, focus_punch, &pal);
 
-    // 6. Placed machines (RPM-scaled animation, live crate fill bars, fault badges).
-    paint_machines(buf, sim, canvas, focus_punch, &pal);
+    // 6. Placed machines (RPM-scaled animation, live crate fill bars, fault badges;
+    // skips `alcove_workbench` when pixel `easel` Living Space renders it).
+    paint_machines(buf, sim, canvas, focus_punch, &pal, pixel_living_active);
 
-    // 7. Workers: Isako (2×2 upright forward-looking, omitted here while invading chat) + Mojos (1×1).
+    // 7. Workers: Isako (2×2 upright forward-looking) + Mojos (1×1), omitting
+    // in-living workers when pixel `easel` Living Space renders them.
     paint_workers(
         buf,
         sim,
@@ -278,6 +291,7 @@ pub(crate) fn paint_workshop(
         tick_phase,
         isako_in_chat,
         isako_facing_left,
+        pixel_living_active,
     );
 
     // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks, trade parcels).
@@ -385,6 +399,7 @@ fn paint_shafts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_living_space(
     buf: &mut Buffer,
     sim: &FactorySim,
@@ -392,6 +407,8 @@ fn paint_living_space(
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
+    tick_phase: bool,
+    pixel_living_active: bool,
 ) {
     let l = out.zones.living;
     if l.w < 6 || l.h < 4 {
@@ -443,20 +460,30 @@ fn paint_living_space(
         }
     }
 
-    // Diegetic airlock threshold (`╤`) embedded directly in the clean unbroken
-    // Living Space bottom border (`by`) so it connects seamlessly to the floor.
+    // Diegetic airlock threshold (`╤`, flashing bright cyan scanline `▒`/`░`
+    // while any worker crosses the boundary between factory & Living Space).
     let hatch_x = out.zones.threshold.x.clamp(l.x + 1, rx.saturating_sub(1));
     if hatch_x < canvas.width && by > 0 && by < canvas.height {
+        let crossing = out.workers.iter().any(|w| w.threshold_crossing);
+        let (ch, fg) = if crossing {
+            (if tick_phase { '▒' } else { '░' }, pal.compile_flash)
+        } else {
+            ('╤', pal.chalk)
+        };
         paint_cell(
             buf,
             canvas.left().saturating_add(hatch_x),
             canvas.top().saturating_add(by),
-            '╤',
-            pal.chalk,
+            ch,
+            fg,
             pal.living_bg,
             Modifier::BOLD,
             focus_punch,
         );
+    }
+
+    if pixel_living_active {
+        return;
     }
 
     // Draw owned Living Space props in deterministic non-overlapping interior
@@ -913,12 +940,16 @@ fn paint_machines(
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
+    pixel_living_active: bool,
 ) {
     const FILL_BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let scale = sim.grid_scale();
     let living = sim.world.zones.living;
     for m in sim.world.machines.values() {
         let def = sim.catalog.machine(m.kind);
+        if pixel_living_active && def.slug == "alcove_workbench" && living.contains(m.pos) {
+            continue;
+        }
         let item_def = sim.catalog.item(def.item);
         let running = m.active_craft.is_some()
             || matches!(
@@ -1043,17 +1074,16 @@ fn paint_workers(
     tick_phase: bool,
     isako_in_chat: bool,
     isako_facing_left: bool,
+    pixel_living_active: bool,
 ) {
     // Paint Mojos first so Isako's upright `▛═` / `═▜` silhouette always draws on top.
     for w in out
         .workers
         .iter()
-        .filter(|w| w.kind == WorkerKind::Mojo)
-        .chain(
-            out.workers
-                .iter()
-                .filter(|w| w.kind == WorkerKind::Isako && !isako_in_chat),
-        )
+        .filter(|w| w.kind == WorkerKind::Mojo && !(pixel_living_active && w.in_living))
+        .chain(out.workers.iter().filter(|w| {
+            w.kind == WorkerKind::Isako && !isako_in_chat && !(pixel_living_active && w.in_living)
+        }))
     {
         let bg = if w.in_living {
             pal.living_bg

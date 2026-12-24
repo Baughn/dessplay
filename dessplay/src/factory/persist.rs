@@ -13,7 +13,7 @@ use crate::factory::chat_mine::ChatQuarry;
 use crate::factory::world::World;
 
 /// Current binary save format version stored in SQLite KV `"factory_state"`.
-pub const FACTORY_SAVE_VERSION: u16 = 5;
+pub const FACTORY_SAVE_VERSION: u16 = 6;
 
 /// Personal monotonic PN-counter for one item slug in the off-screen Vault.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

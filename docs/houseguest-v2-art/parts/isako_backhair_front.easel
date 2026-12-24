@@ -1,0 +1,6 @@
+# Back hair behind torso/arms (frontal Isako, y=6..47, overhangs narrow shoulders).
+set bh=blob(15.5,20;18,10;32,6;46,10;48.5,20;48.8,34;47.4,42;44.8,45.2;39,46.0;32,45.6;25,46.0;19.2,45.2;16.6,42;15.2,34)
+fill in=$bh color=$hair
+stroke path=$bh width=$w color=$ol
+# Inner hair shadow behind neck
+fill in=rect(21,34,22,11) color=$hairS

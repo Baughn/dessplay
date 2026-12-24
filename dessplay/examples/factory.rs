@@ -128,6 +128,16 @@ fn render_mock_ui(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--export-living-png") {
+        let out_path = args
+            .get(pos + 1)
+            .ok_or("--export-living-png requires an output PNG path")?;
+        dessplay::ui::factory_view::export_sanctum_preview_png(std::path::Path::new(out_path))?;
+        println!("Exported Encoder Sanctum Living Space preview to {out_path}");
+        return Ok(());
+    }
+
     // 1. Spacious stage: 78×34 workshop canvas (simulating a 156×38 terminal's right half).
     let spacious = StageSize {
         total_w: 42 + 78,

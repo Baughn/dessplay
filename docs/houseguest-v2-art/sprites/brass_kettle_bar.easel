@@ -1,0 +1,52 @@
+# Brass Kettle Bar (64x48): warm wood tea counter with gleaming brass kettle, mug & tea tin!
+layer name=fig
+# Wooden bar cabinet + feet
+fill in=rect(8,41.5,5.0,4.5) color=$woodD
+fill in=rect(51,41.5,5.0,4.5) color=$woodD
+stroke path=rect(8,41.5,5.0,4.5) width=$w color=$ol
+stroke path=rect(51,41.5,5.0,4.5) width=$w color=$ol
+set cab=rrect(6.5,24.5,51,18.0,1.6)
+fill in=$cab color=$wood
+fill in=rect(7.2,37.8,49.6,4.2) color=$woodS
+# Twin cabinet doors with brass pulls
+fill in=rect(10.5,28.0,19.5,10.5) color=$woodL
+fill in=rect(34.0,28.0,19.5,10.5) color=$woodL
+stroke path=rect(10.5,28.0,19.5,10.5) width=1.2 color=$ol
+stroke path=rect(34.0,28.0,19.5,10.5) width=1.2 color=$ol
+fill in=circle(27.0,33.2,1.3) color=$brass
+fill in=circle(37.0,33.2,1.3) color=$brass
+stroke path=$cab width=$w color=$ol
+# Countertop slab
+set top=rrect(4,21.0,56,4.5,1.4)
+fill in=$top color=$woodL
+stroke path=$top width=$w color=$ol
+# Gleaming brass gooseneck kettle (left-center)
+# Handle on right + gooseneck spout on left
+stroke path=31.0,11.5;35.8,12.5;35.5,18.5;30.8,19.0 width=3.2 color=$ol
+stroke path=31.0,11.5;35.8,12.5;35.5,18.5;30.8,19.0 width=1.4 color=$woodD
+stroke path=18.2,18.5;13.5,15.5;11.2,10.5 width=3.4 color=$ol
+stroke path=18.2,18.5;13.5,15.5;11.2,10.5 width=1.6 color=$brass
+set ket=poly(18.5,10.5;30.5,10.5;32.5,21.0;16.5,21.0)
+fill in=$ket color=$brass
+fill in=poly(17.2,17.5;31.8,17.5;32.5,21.0;16.5,21.0) color=$brassS
+stroke path=20.2,12.4;19.4,17.0 width=1.8 color=$brassL cap=butt
+stroke path=$ket width=1.8 color=$ol
+# Kettle lid + knob
+set lid=rrect(19.5,8.0,10.0,2.8,1.2)
+fill in=$lid color=$brassL
+stroke path=$lid width=1.4 color=$ol
+fill in=circle(24.5,6.6,1.6) color=$woodD
+stroke path=circle(24.5,6.6,1.6) width=1.2 color=$ol
+# Delicate steam curl from spout
+stroke path=10.8,8.5;9.6,5.8;11.2,3.5 width=1.2 color=$wht alpha=0.8
+# Ceramic tea mug + sage tea canister on right
+set mugb=rrect(40.5,13.8,7.2,7.2,1.6)
+stroke path=arc(48.0,17.4,2.0,-75,75) width=2.4 color=$ol
+stroke path=arc(48.0,17.4,2.0,-75,75) width=1.0 color=$wht
+fill in=$mugb color=$wht
+fill in=rect(41.0,18.5,6.2,2.2) color=$whtS
+stroke path=$mugb width=1.5 color=$ol
+set tin=rrect(51.0,11.0,7.5,10.0,1.4)
+fill in=$tin color=$sage
+fill in=rect(51.5,13.8,6.5,3.2) color=$wht
+stroke path=$tin width=1.5 color=$ol

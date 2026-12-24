@@ -925,7 +925,12 @@ fn ensure_factory_overlay<'a>(
                 Some(fresh)
             }
         };
-        *factory = overlay;
+        if let Some(mut overlay) = overlay {
+            if let Some(picker) = ui.image_picker() {
+                overlay.set_picker(picker);
+            }
+            *factory = Some(overlay);
+        }
     }
     factory.as_mut()
 }

@@ -1,0 +1,42 @@
+# Alcove Workbench (64x48): timber & iron workshop bench with vice, chalk blueprint & wrench.
+layer name=fig
+# Legs & lower shelf
+fill in=rect(8,22,5.5,23) color=$woodS
+fill in=rect(50.5,22,5.5,23) color=$woodS
+stroke path=rect(8,22,5.5,23) width=$w color=$ol
+stroke path=rect(50.5,22,5.5,23) width=$w color=$ol
+# Lower utility shelf + tool box
+set shf=rrect(12,35.5,40,4.5,1.2)
+fill in=$shf color=$wood
+stroke path=$shf width=$w color=$ol
+set tbox=rrect(17,27.5,16,8,1.5)
+fill in=$tbox color=$iron
+fill in=rect(17.5,32.8,15,2.4) color=$ironS
+stroke path=rect(22,25.5,6,2.2) width=1.4 color=$ol
+stroke path=$tbox width=1.6 color=$ol
+# Brass cog resting on shelf
+fill in=circle(42,32,3.4) color=$brass
+fill in=circle(42,32,1.2) color=$woodD
+stroke path=circle(42,32,3.4) width=1.5 color=$ol
+# Main thick bench slab
+set top=rrect(4,16.5,56,7.0,1.8)
+fill in=$top color=$wood
+fill in=rect(4.5,20.8,55,2.5) color=$woodS
+stroke path=$top width=$w color=$ol
+# Iron bench vice clamped on left edge
+set vice=rrect(5.5,11.5,9.0,6.0,1.4)
+fill in=$vice color=$ironL
+fill in=rect(6,15,8,2.2) color=$ironS
+stroke path=$vice width=1.6 color=$ol
+stroke path=3.0,14.5;6.0,14.5 width=2.2 color=$ol cap=butt
+# Pinned blueprint corner & workshop wrench on tabletop
+set bpp=poly(21,11.5;43,11.5;45,16.5;19,16.5)
+fill in=$bpp color=$bp
+stroke path=24,13.6;39,13.6 width=1.0 color=$bpL cap=butt
+stroke path=23,15.2;34,15.2 width=1.0 color=$bpL cap=butt
+stroke path=$bpp width=1.4 color=$ol
+# Wrench handle sticking up on right
+stroke path=48,16.2;53,10.5 width=4.0 color=$ol
+stroke path=48,16.2;53,10.5 width=1.8 color=$ironL
+fill in=circle(53.5,9.8,2.4) color=$ironL
+stroke path=circle(53.5,9.8,2.4) width=1.4 color=$ol

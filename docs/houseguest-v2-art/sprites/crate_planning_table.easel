@@ -1,0 +1,37 @@
+# Crate Planning Table (64x48): twin wooden crates bridged by plank & cyan blueprint.
+layer name=fig
+# Left wooden crate
+set c1=rrect(6,21,21,23,1.8)
+fill in=$c1 color=$wood
+fill in=rect(9.5,24.5,14,16) color=$woodS
+stroke path=9.5,24.5;23.5,40.5 width=2.6 color=$woodL cap=butt
+stroke path=rect(9.5,24.5,14,16) width=1.3 color=$ol
+stroke path=$c1 width=$w color=$ol
+# Right wooden crate
+set c2=rrect(37,21,21,23,1.8)
+fill in=$c2 color=$wood
+fill in=rect(40.5,24.5,14,16) color=$woodS
+stroke path=40.5,40.5;54.5,24.5 width=2.6 color=$woodL cap=butt
+stroke path=rect(40.5,24.5,14,16) width=1.3 color=$ol
+stroke path=$c2 width=$w color=$ol
+# Bridged tabletop plank
+set plank=rrect(4,16.5,56,5.5,1.4)
+fill in=$plank color=$woodL
+fill in=rect(4.5,19.8,55,2.0) color=$woodS
+stroke path=$plank width=$w color=$ol
+# Unrolled blueprint scroll hanging slightly over front edge
+set bpt=rrect(14,12.2,32,5.0,1.2)
+set bph=rrect(18,17.0,24,10.5,1.5)
+fill in=$bph color=$bp
+stroke path=21,20.0;38,20.0 width=1.0 color=$bpL cap=butt
+stroke path=21,23.0;35,23.0 width=1.0 color=$bpL cap=butt
+stroke path=28,18.5;28,26.0 width=1.0 color=$bpL cap=butt
+stroke path=$bph width=1.6 color=$ol
+fill in=$bpt color=$bpL
+stroke path=$bpt width=1.6 color=$ol
+# Pencil mug on right side
+set cup=rrect(49,9.5,6.5,7.2,1.2)
+stroke path=50.8,9.8;49.6,5.6 width=1.6 color=$amber
+stroke path=53.4,9.8;54.8,6.0 width=1.6 color=$red
+fill in=$cup color=$case
+stroke path=$cup width=1.5 color=$ol

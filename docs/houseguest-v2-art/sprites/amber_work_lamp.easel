@@ -1,0 +1,30 @@
+# Amber Work Lamp (48x48): articulated brass workshop lamp casting warm golden light!
+layer name=fig
+# Soft golden light cone beneath shade
+fill in=poly(21,21;36,21;42,43;15,43) color=$glow alpha=0.22
+# Weighted steel base
+set base=rrect(9,39.0,20,5.5,2.4)
+fill in=$base color=$iron
+fill in=rect(9.8,42.2,18.4,2.0) color=$ironS
+stroke path=$base width=$w color=$ol
+# Articulated double-jointed architect arm
+stroke path=17,39.2;10.5,25.5;21.5,11.5;27.5,14.5 width=5.0 color=$ol
+stroke path=17,39.2;10.5,25.5;21.5,11.5;27.5,14.5 width=2.2 color=$ironL
+# Brass hinge joints
+fill in=circle(10.5,25.5,2.6) color=$brass
+stroke path=circle(10.5,25.5,2.6) width=1.5 color=$ol
+fill in=circle(21.5,11.5,2.6) color=$brass
+stroke path=circle(21.5,11.5,2.6) width=1.5 color=$ol
+# Glowing warm bulb peeking under shade
+fill in=circle(29.0,22.2,4.2) color=$glowH
+stroke path=circle(29.0,22.2,4.2) width=1.5 color=$ol
+# Iconic dome brass shade
+set shd=poly(22.5,12.5;33.5,12.5;39.5,22.0;18.5,22.0)
+fill in=$shd color=$brass
+fill in=poly(20.0,19.0;38.0,19.0;39.5,22.0;18.5,22.0) color=$brassS
+stroke path=24.5,14.5;22.0,18.5 width=1.5 color=$brassL cap=butt
+stroke path=$shd width=$w color=$ol
+# Top ventilation cap on shade
+set cap=rrect(24.5,9.2,7.0,4.0,1.4)
+fill in=$cap color=$iron
+stroke path=$cap width=1.6 color=$ol

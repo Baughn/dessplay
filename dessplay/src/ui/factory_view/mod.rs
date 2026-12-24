@@ -8,7 +8,10 @@
 //! mined cells in the upper third of chat.
 
 mod chat_fx;
+mod living_gfx;
 mod render;
+
+pub use living_gfx::export_sanctum_preview_png;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -143,7 +146,17 @@ pub fn render_sim_frame(
     truecolor: bool,
 ) {
     let out = sim.snapshot_view();
-    render::paint_workshop(buf, sim, &out, canvas, focus_punch, truecolor, false, false);
+    render::paint_workshop(
+        buf,
+        sim,
+        &out,
+        canvas,
+        focus_punch,
+        truecolor,
+        false,
+        false,
+        false,
+    );
 }
 
 /// Comparison key for [`RemoteSyncSnapshot`] excluding `shared_now_sec`, so
@@ -242,6 +255,8 @@ pub struct FactoryOverlay {
     last_isako_x: Option<u16>,
     /// Whether Isako is currently facing left (`═▜`) vs right (`▛═`).
     isako_facing_left: bool,
+    /// Single-canvas opaque `easel` Living Space compositor (Kitty/iTerm2 truecolor).
+    living_gfx: living_gfx::LivingCompositor,
 }
 
 impl FactoryOverlay {
@@ -267,6 +282,7 @@ impl FactoryOverlay {
             monotonic_origin_ms: None,
             last_isako_x: None,
             isako_facing_left: false,
+            living_gfx: living_gfx::LivingCompositor::default(),
         })
     }
 
@@ -287,7 +303,14 @@ impl FactoryOverlay {
             monotonic_origin_ms: None,
             last_isako_x: None,
             isako_facing_left: false,
+            living_gfx: living_gfx::LivingCompositor::default(),
         })
+    }
+
+    /// Supply the terminal's image-protocol picker (queried once by `shell.rs`)
+    /// so Kitty/iTerm2 truecolor terminals render the `easel` Living Space.
+    pub fn set_picker(&mut self, picker: ratatui_image::picker::Picker) {
+        self.living_gfx.set_picker(picker);
     }
 
     /// Map monotonic `shell.rs::now_millis()` into a strictly monotonic Unix
@@ -434,6 +457,36 @@ impl FactoryOverlay {
             })
             .flatten();
 
+        // Determine whether the opaque pixel `easel` Living Space is safe & active.
+        let l = out.zones.living;
+        let living_screen = if l.x < view.canvas.width && l.y < view.canvas.height {
+            Rect::new(
+                view.canvas.left().saturating_add(l.x),
+                view.canvas.top().saturating_add(l.y),
+                l.w.min(view.canvas.width.saturating_sub(l.x)),
+                l.h.min(view.canvas.height.saturating_sub(l.y)),
+            )
+        } else {
+            Rect::default()
+        };
+        let living_inner = if living_screen.width >= 6 && living_screen.height >= 4 {
+            Rect::new(
+                living_screen.x.saturating_add(1),
+                living_screen.y.saturating_add(1),
+                living_screen.width.saturating_sub(2),
+                living_screen.height.saturating_sub(2),
+            )
+        } else {
+            Rect::default()
+        };
+        let punch_hits_living = view
+            .focus_punch
+            .is_some_and(|fp| living_gfx::rects_intersect(fp, living_screen));
+        let pixel_living_active = self.living_gfx.is_pixel_capable(view.truecolor)
+            && !view.suppressed
+            && !punch_hits_living
+            && !living_inner.is_empty();
+
         render::paint_workshop(
             buf,
             &self.sim,
@@ -443,7 +496,20 @@ impl FactoryOverlay {
             view.truecolor,
             isako_chat.is_some(),
             self.isako_facing_left,
+            pixel_living_active,
         );
+
+        if pixel_living_active {
+            let key = living_gfx::LivingCanvasKey::from_sim(
+                &self.sim,
+                &out,
+                view.playing,
+                living_inner.width,
+                living_inner.height,
+                self.living_gfx.cell_size(),
+            );
+            let _ = self.living_gfx.paint(buf, living_inner, key);
+        }
 
         if !view.chat_mining_paused {
             chat_fx::apply_chat_depletion(
@@ -1024,8 +1090,10 @@ mod tests {
             "Living Space border must not show Alcove/Studio/Sanctum text:\n{living_rendered}"
         );
         assert!(
-            living_rendered.contains('╤'),
-            "Living Space bottom border must retain the embedded ╤ hatch:\n{living_rendered}"
+            living_rendered.contains('╤')
+                || living_rendered.contains('░')
+                || living_rendered.contains('▒'),
+            "Living Space bottom border must retain the embedded ╤ hatch (or crossing scanline):\n{living_rendered}"
         );
     }
 
@@ -1332,6 +1400,116 @@ mod tests {
         assert!(
             rendered.contains("W:9") && rendered.contains("24c") && rendered.contains("T:3"),
             "compact stock telemetry (W:9, 24c, T:3) must render in header:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn pixel_living_space_caches_zero_hz_suppresses_on_punch_and_falls_back_on_limited() {
+        use ratatui_image::picker::{Picker, ProtocolType};
+
+        let total = Rect::new(0, 0, 120, 34);
+        let chat = Rect::new(0, 0, 42, 34);
+        let series = Rect::new(42, 0, 78, 12);
+        let canvas = Rect::new(42, 0, 78, 34);
+
+        let mut overlay = FactoryOverlay::new(42).unwrap();
+        let mut kitty_picker = Picker::halfblocks();
+        kitty_picker.set_protocol_type(ProtocolType::Kitty);
+        overlay.set_picker(kitty_picker);
+
+        // 1. Halfblocks/Limited fallback never triggers pixel recomposite and renders Unicode BNC.
+        let limited_view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: false,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: false,
+        };
+        let mut buf_lim = Buffer::empty(total);
+        overlay.paint(&mut buf_lim, &limited_view, 0);
+        assert_eq!(
+            overlay.living_gfx.recompose_count(),
+            0,
+            "Limited mode must fall back cleanly to Unicode Living Space"
+        );
+
+        // 2. Kitty + TrueColor composes ONCE, then holds 0 Hz while LivingCanvasKey is unchanged.
+        // Move Isako & Mojos outside Living Space so key stays steady across ticks.
+        for w in &mut overlay.sim.brain.workers {
+            w.pos = crate::factory::world::Pos::new(10, 16);
+        }
+        let rgb_view = FactoryView {
+            truecolor: true,
+            ..limited_view
+        };
+        let mut buf_rgb = Buffer::empty(total);
+        overlay.paint(&mut buf_rgb, &rgb_view, SIM_TICK_MS);
+        let count_after_first = overlay.living_gfx.recompose_count();
+        assert_eq!(
+            count_after_first, 1,
+            "first Kitty truecolor frame composes once"
+        );
+
+        // Non-stepped repaint (+10ms): exact same LivingCanvasKey -> 0 recomposites!
+        overlay.paint(&mut buf_rgb, &rgb_view, SIM_TICK_MS + 10);
+        assert_eq!(
+            overlay.living_gfx.recompose_count(),
+            count_after_first,
+            "unchanged LivingCanvasKey must incur 0 recomposites (0 Hz)"
+        );
+
+        // 3. focus_punch intersecting Living Space suppresses the protocol image completely.
+        let mut buf_punched = Buffer::empty(total);
+        for y in series.top()..series.bottom() {
+            buf_punched.set_string(
+                series.x,
+                y,
+                format!("SERIES_SENTINEL_{y:02}_UNTOUCHED"),
+                Style::default(),
+            );
+        }
+        let before_series: Vec<_> = (series.top()..series.bottom())
+            .flat_map(|y| (series.left()..series.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf_punched.cell((x, y)).unwrap().clone())
+            .collect();
+        let punched_view = FactoryView {
+            focus_punch: Some(series),
+            ..rgb_view.clone()
+        };
+        overlay.paint(&mut buf_punched, &punched_view, SIM_TICK_MS + 20);
+        let after_series: Vec<_> = (series.top()..series.bottom())
+            .flat_map(|y| (series.left()..series.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf_punched.cell((x, y)).unwrap().clone())
+            .collect();
+        assert_eq!(
+            before_series, after_series,
+            "focus_punch intersecting Living Space must suppress Kitty image cleanly"
+        );
+
+        // 4. In-living workers omit Unicode tokens in pixel mode (no `▛═` / `═▜` inside living inner).
+        let l = overlay.sim.world.zones.living;
+        if let Some(isako) = overlay.sim.brain.workers.first_mut() {
+            isako.pos = crate::factory::world::Pos::new(l.x + 2, l.y + 2);
+        }
+        let mut buf_in_living = Buffer::empty(total);
+        overlay.paint(&mut buf_in_living, &rgb_view, SIM_TICK_MS * 2);
+        assert!(
+            overlay.living_gfx.recompose_count() > count_after_first,
+            "Isako entering Living Space must recompose pixel canvas"
+        );
+        let inner_text: String = ((canvas.top() + l.y + 1)..(canvas.top() + l.bottom() - 1))
+            .flat_map(|y| {
+                ((canvas.left() + l.x + 1)..(canvas.left() + l.right() - 1)).map(move |x| (x, y))
+            })
+            .map(|(x, y)| buf_in_living.cell((x, y)).unwrap().symbol())
+            .collect();
+        assert!(
+            !inner_text.contains("BNC") && !inner_text.contains("▛═") && !inner_text.contains("═▜"),
+            "pixel Living Space must omit Unicode workbench & in-living worker tokens"
         );
     }
 }
