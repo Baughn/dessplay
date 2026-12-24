@@ -559,6 +559,7 @@ impl FactoryOverlay {
                 &self.sim,
                 &out,
                 view.playing,
+                self.isako_facing_left,
                 living_inner.width,
                 living_inner.height,
                 self.living_gfx.cell_size(),
@@ -1638,6 +1639,213 @@ mod tests {
         assert!(
             !overlay.awaiting_remote_reset,
             "cleared default self manifest should disarm awaiting_remote_reset"
+        );
+    }
+
+    #[test]
+    fn living_isako_facing_left_flips_sprite_horizontally_and_changes_cache_key() {
+        use crate::factory::LivingPose;
+        use living_gfx::{LivingCanvasKey, compose_living_rgba};
+
+        let base_key = LivingCanvasKey {
+            room_tier: 1,
+            props: Vec::new(),
+            has_workbench: false,
+            isako: Some((LivingPose::Walk1, 50, 80)),
+            isako_facing_left: false,
+            mojos: Vec::new(),
+            mojo_bounce_phase: false,
+            tv_frame: 0,
+            cols: 28,
+            rows: 10,
+            cell_w: 10,
+            cell_h: 20,
+        };
+        let left_key = LivingCanvasKey {
+            isako_facing_left: true,
+            ..base_key.clone()
+        };
+        assert_ne!(
+            base_key, left_key,
+            "facing left inside Living Space must produce a distinct LivingCanvasKey"
+        );
+
+        let right_img = compose_living_rgba(&base_key);
+        let left_img = compose_living_rgba(&left_key);
+        assert_ne!(
+            right_img.as_raw(),
+            left_img.as_raw(),
+            "walking left inside Living Space must horizontally flip Isako's sprite pixels"
+        );
+
+        // Seated desk/sofa poses stay aligned with their furniture even if facing_left is set.
+        let desk_right = LivingCanvasKey {
+            isako: Some((LivingPose::Desk, 36, 80)),
+            isako_facing_left: false,
+            ..base_key.clone()
+        };
+        let desk_left = LivingCanvasKey {
+            isako_facing_left: true,
+            ..desk_right.clone()
+        };
+        assert_eq!(
+            compose_living_rgba(&desk_right).as_raw(),
+            compose_living_rgba(&desk_left).as_raw(),
+            "seated Desk pose must stay furniture-aligned regardless of facing flag"
+        );
+
+        // When Isako is outside Living Space, `from_sim` normalizes `isako_facing_left` to false
+        // so walking around the factory floor never breaks 0 Hz Living Space caching.
+        let mut overlay = FactoryOverlay::new(11).unwrap();
+        for w in &mut overlay.sim.brain.workers {
+            w.pos = crate::factory::world::Pos::new(10, 16);
+        }
+        let out = overlay.sim.snapshot_view();
+        let outside_right =
+            LivingCanvasKey::from_sim(&overlay.sim, &out, false, false, 28, 10, (10, 20));
+        let outside_left =
+            LivingCanvasKey::from_sim(&overlay.sim, &out, false, true, 28, 10, (10, 20));
+        assert_eq!(
+            outside_right, outside_left,
+            "facing changes while Isako is outside Living Space must not churn LivingCanvasKey"
+        );
+    }
+
+    #[test]
+    fn action_chain_grey_line_renders_at_bottom_below_bark_and_respects_focus_punch() {
+        use tuirealm::ratatui::style::Color;
+
+        let total = Rect::new(0, 0, 120, 34);
+        let chat = Rect::new(0, 0, 42, 34);
+        let canvas = Rect::new(42, 0, 78, 34);
+        let mut overlay = FactoryOverlay::new(77).unwrap();
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat,
+            chat_mining_paused: false,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+
+        let mut buf = Buffer::empty(total);
+        let mut last_step = 0u64;
+        for step in 0..400u64 {
+            last_step = step;
+            buf = Buffer::empty(total);
+            for row in 1..10u16 {
+                buf.set_string(
+                    chat.x + 1,
+                    chat.y + row,
+                    "kim: iron copper coal stone wood...",
+                    Style::default(),
+                );
+            }
+            overlay.paint(&mut buf, &view, step * SIM_TICK_MS);
+            let has_bark = overlay
+                .last_output
+                .as_ref()
+                .and_then(|o| o.telemetry.latest_bark.as_ref())
+                .is_some();
+            if has_bark && !overlay.sim().action_chain().is_empty() {
+                break;
+            }
+        }
+
+        let action_chain = overlay.sim().action_chain();
+        assert!(
+            !action_chain.is_empty(),
+            "active workshop should report a non-empty action_chain"
+        );
+        let has_bark = overlay
+            .last_output
+            .as_ref()
+            .and_then(|o| o.telemetry.latest_bark.as_ref())
+            .is_some();
+        assert!(has_bark, "expected latest_bark within 400 ticks");
+
+        let row_str = |b: &Buffer, y: u16| -> String {
+            (canvas.left()..canvas.right())
+                .map(|x| b.cell((x, y)).unwrap().symbol())
+                .collect()
+        };
+
+        let action_y = canvas.bottom() - 1;
+        let bark_y = canvas.bottom() - 2;
+        let action_row = row_str(&buf, action_y);
+        let bark_row = row_str(&buf, bark_y);
+        assert!(
+            action_row.contains("Action:"),
+            "bottom row must show grey Action: chain, got: {action_row:?}"
+        );
+        assert!(
+            bark_row.contains("> isako:"),
+            "row immediately above Action: must show `> isako:`, got: {bark_row:?}"
+        );
+        // Verify TrueColor dim-grey foreground `#8b949e` on the Action: label.
+        let action_col = action_row.find("Action:").unwrap() as u16;
+        assert_eq!(
+            buf.cell((canvas.left() + action_col, action_y)).unwrap().fg,
+            Color::Rgb(139, 148, 158),
+            "TrueColor Action: line must render in #8b949e dim grey"
+        );
+
+        // Verify Recent box top border matches `zones.build_log.y`.
+        let expected_bl = overlay
+            .last_output
+            .as_ref()
+            .and_then(|o| o.zones.build_log)
+            .expect("78x34 canvas must have zones.build_log");
+        let recent_top_row = row_str(&buf, canvas.top() + expected_bl.y);
+        assert!(
+            recent_top_row.contains("Recent"),
+            "Recent box top border must match zones.build_log.y ({}), got: {recent_top_row:?}",
+            expected_bl.y
+        );
+
+        // Verify Limited color mode uses DarkGray foreground.
+        let limited_view = FactoryView {
+            truecolor: false,
+            ..view.clone()
+        };
+        let mut buf_lim = Buffer::empty(total);
+        overlay.paint(&mut buf_lim, &limited_view, last_step * SIM_TICK_MS + 10);
+        let lim_row = row_str(&buf_lim, action_y);
+        let lim_col = lim_row.find("Action:").unwrap() as u16;
+        assert_eq!(
+            buf_lim
+                .cell((canvas.left() + lim_col, action_y))
+                .unwrap()
+                .fg,
+            Color::DarkGray,
+            "Limited Action: line must render in DarkGray"
+        );
+
+        // Verify focus_punch covering the bottom pane leaves both bark and Action: untouched.
+        let punch = Rect::new(canvas.left(), canvas.bottom() - 6, canvas.width, 6);
+        let mut buf_punch = Buffer::empty(total);
+        for y in punch.top()..punch.bottom() {
+            buf_punch.set_string(punch.left(), y, "PUNCH_SENTINEL_BOTTOM", Style::default());
+        }
+        let before: Vec<_> = (punch.top()..punch.bottom())
+            .flat_map(|y| (punch.left()..punch.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf_punch.cell((x, y)).unwrap().clone())
+            .collect();
+        let punched_view = FactoryView {
+            focus_punch: Some(punch),
+            ..view
+        };
+        overlay.paint(&mut buf_punch, &punched_view, last_step * SIM_TICK_MS + 20);
+        let after: Vec<_> = (punch.top()..punch.bottom())
+            .flat_map(|y| (punch.left()..punch.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf_punch.cell((x, y)).unwrap().clone())
+            .collect();
+        assert_eq!(
+            before, after,
+            "Action: line and bark line must strictly respect focus_punch"
         );
     }
 }

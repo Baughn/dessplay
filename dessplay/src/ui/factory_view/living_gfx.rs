@@ -14,7 +14,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use image::imageops::{FilterType, overlay, resize};
+use image::imageops::{FilterType, flip_horizontal, overlay, resize};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
@@ -173,6 +173,7 @@ pub(crate) struct LivingCanvasKey {
     pub props: Vec<(LivingSlot, String)>,
     pub has_workbench: bool,
     pub isako: Option<(LivingPose, u8, u8)>,
+    pub isako_facing_left: bool,
     pub mojos: Vec<(LivingPose, u8, u8)>,
     pub mojo_bounce_phase: bool,
     pub tv_frame: u8,
@@ -188,6 +189,7 @@ impl LivingCanvasKey {
         sim: &FactorySim,
         out: &SimOutput,
         playing: bool,
+        isako_facing_left: bool,
         cols: u16,
         rows: u16,
         cell_size: (u16, u16),
@@ -245,6 +247,7 @@ impl LivingCanvasKey {
             room_tier: out.telemetry.room_tier,
             props,
             has_workbench,
+            isako_facing_left: isako.is_some() && isako_facing_left,
             isako,
             mojos,
             mojo_bounce_phase,
@@ -475,9 +478,18 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
         blit_scaled_lift(&mut canvas, img, ax, ay, scale, y_lift_px);
     }
 
-    // Layer 4: In-living Isako (drawn on top of furniture & Mojos).
+    // Layer 4: In-living Isako (drawn on top of furniture & Mojos; flipped
+    // horizontally when walking/facing left so she looks in her direction of travel).
     if let Some((pose, xp, yp)) = key.isako {
         let img = sprites.isako(pose);
+        let flipped;
+        let sprite =
+            if key.isako_facing_left && !matches!(pose, LivingPose::Desk | LivingPose::Sofa) {
+                flipped = flip_horizontal(img);
+                &flipped
+            } else {
+                img
+            };
         let (ax, ay) = match pose {
             LivingPose::Desk => {
                 if prop_slug(LivingSlot::Desk).is_some() {
@@ -493,7 +505,7 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
                 (0.74 + (f32::from(yp) / 100.0) * 0.22).clamp(0.74, 0.96),
             ),
         };
-        blit_scaled(&mut canvas, img, ax, ay, scale);
+        blit_scaled(&mut canvas, sprite, ax, ay, scale);
     }
 
     canvas
@@ -596,6 +608,7 @@ pub fn export_sanctum_preview_png(path: &Path) -> Result<(), String> {
         ],
         has_workbench: true,
         isako: Some((LivingPose::Sofa, 65, 80)),
+        isako_facing_left: false,
         mojos: vec![
             (LivingPose::MojoSleep, 20, 90),
             (LivingPose::MojoTreat, 48, 82),

@@ -395,29 +395,25 @@ pub enum GhostOp {
 
 impl GhostOp {
     /// Priority tier for machine-first execution:
-    /// `0` = Deconstruct, `1` = Generators, `2` = Underfloor Shafts,
-    /// `3` = Processors/Storage/Miners/Upgrades, `4` = Surface Belts/Tunnels/Splitters.
-    /// Building Generators + Shafts before SU-drawing Machines prevents
-    /// construction-time overstress faults.
+    /// `0` = Deconstruct, `1` = Trade Post / DepotPort (0 SU, unlocks market goods
+    /// needed by Generators), `2` = Generators, `3` = Underfloor Shafts,
+    /// `4` = Processors/Storage/Miners/Upgrades, `5` = Surface Belts/Tunnels/Splitters.
+    /// Building DepotPorts + Generators + Shafts before SU-drawing Machines prevents
+    /// both market-dependency deadlocks and construction-time overstress faults.
     pub fn build_priority(&self, catalog: &Catalog) -> u8 {
         match self {
             Self::DeconstructSurface => 0,
-            Self::BuildMachine { kind, .. } => {
-                if matches!(
-                    catalog.machine(*kind).behavior,
-                    MachineBehavior::Generator { .. }
-                ) {
-                    1
-                } else {
-                    3
-                }
-            }
-            Self::BuildShaft { .. } => 2,
-            Self::UpgradeMachine { .. } => 3,
+            Self::BuildMachine { kind, .. } => match catalog.machine(*kind).behavior {
+                MachineBehavior::DepotPort { .. } => 1,
+                MachineBehavior::Generator { .. } => 2,
+                _ => 4,
+            },
+            Self::BuildShaft { .. } => 3,
+            Self::UpgradeMachine { .. } => 4,
             Self::BuildBelt { .. }
             | Self::BuildTunnel { .. }
             | Self::BuildSplitter { .. }
-            | Self::UpgradeBelt { .. } => 4,
+            | Self::UpgradeBelt { .. } => 5,
         }
     }
 
@@ -1025,11 +1021,15 @@ impl World {
         if pile_count >= MAX_FLOOR_PILES {
             return None;
         }
+        let (eff_w, eff_h) = self.active_bounds();
         let mut best: Option<(u16, Pos)> = None;
         let y_lo = self.zones.production.y.max(1);
-        let y_hi = self.height.saturating_sub(1);
+        let y_hi = eff_h
+            .saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)
+            .max(y_lo.saturating_add(1))
+            .min(eff_h);
         for y in y_lo..y_hi {
-            for x in 1..self.width.saturating_sub(1) {
+            for x in 1..eff_w.saturating_sub(1) {
                 let p = Pos::new(x, y);
                 if self.zones.living.contains(p)
                     || self.zones.grove.contains(p)
@@ -1146,17 +1146,41 @@ impl World {
         }
     }
 
-    /// Check if `pos` is a legal footprint placement for machine `kind` (surface free).
+    /// Effective active layout bounds clamped to the live viewport so zones,
+    /// Living Space, `Recent` box, and new placements never oscillate between
+    /// `world.width` and `world.viewport`.
+    pub fn active_bounds(&self) -> (u16, u16) {
+        let vw = if self.viewport.0 > 0 {
+            self.viewport.0
+        } else {
+            self.width
+        };
+        let vh = if self.viewport.1 > 0 {
+            self.viewport.1
+        } else {
+            self.height
+        };
+        (vw.min(self.width), vh.min(self.height))
+    }
+
+    /// Check if `pos` is a legal footprint placement for machine `kind` (surface free,
+    /// below header row 0, and outside the bottom-right `Recent` box).
     pub fn can_place_machine(&self, catalog: &Catalog, kind: MachineId, pos: Pos) -> bool {
         let sz = catalog.machine(kind).effective_size(self.scale);
         let fw = u16::from(sz.0);
         let fh = u16::from(sz.1);
-        if pos.x.saturating_add(fw) > self.width || pos.y.saturating_add(fh) > self.height {
+        if pos.y == 0
+            || pos.x.saturating_add(fw) > self.width
+            || pos.y.saturating_add(fh) > self.height
+        {
             return false;
         }
         for dy in 0..fh {
             for dx in 0..fw {
                 let p = Pos::new(pos.x + dx, pos.y + dy);
+                if self.zones.build_log.is_some_and(|bl| bl.contains(p)) {
+                    return false;
+                }
                 if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty)) {
                     return false;
                 }
@@ -2082,13 +2106,24 @@ impl World {
             }
         }
 
-        // Evacuate any surface entity overlapping the new alcove footprint with 100% refund.
+        // Evacuate any surface entity overlapping the new alcove footprint with 100% refund,
+        // and clear any stale ghosts/reservations at those cells.
         let mut refunds: Vec<(ItemId, u32)> = Vec::new();
         for dy in 0..fh {
             for dx in 0..fw {
                 let p = Pos::new(new_pos.x + dx, new_pos.y + dy);
+                if self.ghosts.remove(&p).is_some() {
+                    self.reserved.remove(&p);
+                    self.on_ghost_removed(p);
+                }
                 match self.cell(p).map(|c| c.surface) {
                     Some(SurfaceTile::MachinePart { machine_uid, .. }) if machine_uid != wb_uid => {
+                        if let Some(evac_pos) = self.machines.get(&machine_uid).map(|m| m.pos)
+                            && self.ghosts.remove(&evac_pos).is_some()
+                        {
+                            self.reserved.remove(&evac_pos);
+                            self.on_ghost_removed(evac_pos);
+                        }
                         if let Some(r) = self.remove_machine_raw(catalog, machine_uid) {
                             refunds.extend(r);
                         }
@@ -2126,6 +2161,167 @@ impl World {
                 *wb.outputs.entry(id).or_insert(0) += qty;
             }
         }
+    }
+
+    /// Prune unbuilt non-deconstruct ghosts that now overlap `zones.living`,
+    /// `zones.build_log`, or fall outside `active_bounds()` (zero conservation impact).
+    pub fn prune_invalid_ghosts(&mut self, catalog: &Catalog) {
+        let (eff_w, eff_h) = self.active_bounds();
+        let living = self.zones.living;
+        let build_log = self.zones.build_log;
+
+        let bad_surface: Vec<Pos> = self
+            .ghosts
+            .iter()
+            .filter_map(|(&pos, g)| match g {
+                GhostOp::DeconstructSurface => None,
+                GhostOp::BuildMachine { kind, .. } => {
+                    let sz = catalog.machine(*kind).effective_size(self.scale);
+                    let fw = u16::from(sz.0);
+                    let fh = u16::from(sz.1);
+                    if pos.y == 0
+                        || pos.x.saturating_add(fw) > eff_w
+                        || pos.y.saturating_add(fh) > eff_h
+                    {
+                        return Some(pos);
+                    }
+                    for dy in 0..fh {
+                        for dx in 0..fw {
+                            let p = Pos::new(pos.x + dx, pos.y + dy);
+                            if living.contains(p) || build_log.is_some_and(|bl| bl.contains(p)) {
+                                return Some(pos);
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => {
+                    if pos.y == 0
+                        || pos.x >= eff_w
+                        || pos.y >= eff_h
+                        || living.contains(pos)
+                        || build_log.is_some_and(|bl| bl.contains(pos))
+                    {
+                        Some(pos)
+                    } else {
+                        None
+                    }
+                }
+            })
+            .collect();
+        for p in bad_surface {
+            self.ghosts.remove(&p);
+            self.reserved.remove(&p);
+            self.on_ghost_removed(p);
+        }
+
+        let bad_kinetic: Vec<Pos> = self
+            .kinetic_ghosts
+            .keys()
+            .copied()
+            .filter(|&p| {
+                p.y == 0
+                    || p.x >= eff_w
+                    || p.y >= eff_h
+                    || living.contains(p)
+                    || build_log.is_some_and(|bl| bl.contains(p))
+            })
+            .collect();
+        for p in bad_kinetic {
+            self.kinetic_ghosts.remove(&p);
+            self.reserved.remove(&p);
+            self.on_ghost_removed(p);
+        }
+    }
+
+    /// Structural invariant verifier: asserts every `MachinePart` cell matches a live
+    /// machine's exact current footprint, `alcove_workbench` sits strictly inside
+    /// `zones.living`, and no two `BuildMachine` ghosts overlap.
+    pub fn assert_footprint_integrity(&self, catalog: &Catalog) -> Result<(), String> {
+        let wb_kind = catalog.starter_kit.workbench_machine;
+        for m in self.machines.values() {
+            let sz = catalog.machine(m.kind).effective_size(self.scale);
+            let fw = u16::from(sz.0);
+            let fh = u16::from(sz.1);
+            if m.pos.x.saturating_add(fw) > self.width || m.pos.y.saturating_add(fh) > self.height {
+                return Err(format!(
+                    "machine uid={} at {:?} ({fw}×{fh}) out of bounds {}×{}",
+                    m.uid, m.pos, self.width, self.height
+                ));
+            }
+            for dy in 0..sz.1 {
+                for dx in 0..sz.0 {
+                    let p = Pos::new(m.pos.x + u16::from(dx), m.pos.y + u16::from(dy));
+                    let expected = SurfaceTile::MachinePart {
+                        machine_uid: m.uid,
+                        rel_x: dx,
+                        rel_y: dy,
+                    };
+                    let actual = self.cell(p).map(|c| c.surface);
+                    if actual != Some(expected) {
+                        return Err(format!(
+                            "machine uid={} footprint mismatch at {p:?}: expected {expected:?}, got {actual:?}",
+                            m.uid
+                        ));
+                    }
+                    if m.kind == wb_kind && !self.zones.living.contains(p) {
+                        return Err(format!(
+                            "alcove_workbench cell {p:?} outside zones.living {:?}",
+                            self.zones.living
+                        ));
+                    }
+                }
+            }
+        }
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let p = Pos::new(x, y);
+                if let Some(SurfaceTile::MachinePart {
+                    machine_uid,
+                    rel_x,
+                    rel_y,
+                }) = self.cell(p).map(|c| c.surface)
+                {
+                    let Some(m) = self.machines.get(&machine_uid) else {
+                        return Err(format!("orphaned MachinePart uid={machine_uid} at {p:?}"));
+                    };
+                    let sz = catalog.machine(m.kind).effective_size(self.scale);
+                    if rel_x >= sz.0
+                        || rel_y >= sz.1
+                        || m.pos.x + u16::from(rel_x) != x
+                        || m.pos.y + u16::from(rel_y) != y
+                    {
+                        return Err(format!(
+                            "stale MachinePart uid={machine_uid} at {p:?} (machine at {:?}, sz={sz:?})",
+                            m.pos
+                        ));
+                    }
+                }
+            }
+        }
+        let machine_ghosts: Vec<(Pos, u16, u16)> = self
+            .ghosts
+            .iter()
+            .filter_map(|(&p, g)| match g {
+                GhostOp::BuildMachine { kind, .. } => {
+                    let sz = catalog.machine(*kind).effective_size(self.scale);
+                    Some((p, u16::from(sz.0), u16::from(sz.1)))
+                }
+                _ => None,
+            })
+            .collect();
+        for i in 0..machine_ghosts.len() {
+            for j in (i + 1)..machine_ghosts.len() {
+                let (p1, w1, h1) = machine_ghosts[i];
+                let (p2, w2, h2) = machine_ghosts[j];
+                if p1.x < p2.x + w2 && p2.x < p1.x + w1 && p1.y < p2.y + h2 && p2.y < p1.y + h1 {
+                    return Err(format!(
+                        "overlapping BuildMachine ghosts at {p1:?} ({w1}×{h1}) and {p2:?} ({w2}×{h2})"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compute the exact set of items producible given `world.unlocked_machines`
@@ -2207,6 +2403,33 @@ impl World {
     }
 }
 
+/// Reserved bottom footer height (`> isako:` bark line + dim-grey `Action:` line)
+/// above which the bottom-right `Recent` constructions HUD sits.
+pub const DEFAULT_BUILD_LOG_FOOTER_H: u16 = 2;
+
+/// Compute the bottom-right `Recent` constructions HUD rectangle for a live
+/// `(w, h)` viewport and `footer_h` bottom status rows (`22×7` on `>= 56×20`,
+/// `18×5` on `>= 36×16`, lifted above the bottom footer).
+pub fn compute_build_log_rect(w: u16, h: u16, footer_h: u16) -> Option<Rect> {
+    let (bw, bh) = if w >= 56 && h >= 20 {
+        (22u16, 7u16)
+    } else if w >= 36 && h >= 16 {
+        (18u16, 5u16)
+    } else {
+        return None;
+    };
+    let avail_bottom = h.saturating_sub(footer_h);
+    if avail_bottom <= bh.saturating_add(1) || bw > w {
+        return None;
+    }
+    Some(Rect::new(
+        w.saturating_sub(bw),
+        avail_bottom.saturating_sub(bh),
+        bw,
+        bh,
+    ))
+}
+
 /// Compute proportional dynamic macro-zones for any `(width, height)` canvas
 /// (`45×24` up to `100×50`+) and `room_tier ∈ 1..=3`.
 pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRects {
@@ -2231,13 +2454,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         living.bottom().min(h.saturating_sub(1)),
     );
 
-    let build_log = if w >= 56 && h >= 22 {
-        Some(Rect::new(w.saturating_sub(22), h.saturating_sub(7), 22, 7))
-    } else if w >= 44 && h >= 18 {
-        Some(Rect::new(w.saturating_sub(18), h.saturating_sub(5), 18, 5))
-    } else {
-        None
-    };
+    let build_log = compute_build_log_rect(w, h, DEFAULT_BUILD_LOG_FOOTER_H);
 
     let west_w = 5u16.min(w / 6).max(3);
     let west_frontier = Rect::new(0, HEADER_Y, west_w, h.saturating_sub(HEADER_Y));
@@ -2251,7 +2468,9 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         power_h,
     );
     let east_w = 5u16.min(w / 6).max(4);
-    let east_bottom = build_log.map_or(h, |b| b.y.saturating_sub(1));
+    let east_bottom = build_log.map_or(h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H), |b| {
+        b.y.saturating_sub(1)
+    });
     let east_y = living
         .bottom()
         .saturating_add(1)
@@ -2265,16 +2484,27 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     let prod_x = west_w.saturating_add(1);
     let prod_y = power_spine.bottom().saturating_add(1);
     let prod_w = east_dock.x.saturating_sub(prod_x);
-    let prod_h = h.saturating_sub(prod_y);
+    let prod_h = h
+        .saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)
+        .saturating_sub(prod_y);
     let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
 
-    // Compact bottom-left Timber Grove patch reserved inside the workshop floor.
+    // Compact bottom-left Timber Grove patch reserved inside the workshop floor
+    // (strictly left of `build_log` and above the bottom footer).
     let (grove_w, grove_h): (u16, u16) = if w >= 56 && h >= 22 { (8, 4) } else { (6, 3) };
+    let grove_max_w = build_log.map_or(prod_w, |b| b.x.saturating_sub(prod_x).min(prod_w));
+    let grove_y = h
+        .saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)
+        .saturating_sub(grove_h)
+        .max(prod_y);
     let grove = Rect::new(
         prod_x,
-        h.saturating_sub(grove_h.saturating_add(1)).max(prod_y),
-        grove_w.min(prod_w),
-        grove_h.min(prod_h),
+        grove_y,
+        grove_w.min(grove_max_w),
+        grove_h.min(
+            h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)
+                .saturating_sub(grove_y),
+        ),
     );
 
     ZoneRects {

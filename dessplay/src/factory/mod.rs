@@ -168,6 +168,9 @@ pub struct SimOutput {
     pub fx: Vec<FxEvent>,
     /// Installed Living Space props by slot.
     pub living_props: BTreeMap<LivingSlot, PropId>,
+    /// Concise current action / multi-step dependency chain for Isako
+    /// (e.g. `"Windmill › Wood Plank › Chop Tree"`).
+    pub action_chain: String,
 }
 
 /// Complete headless Houseguest v2 simulation instance.
@@ -606,6 +609,12 @@ impl FactorySim {
         self.snapshot_output(false)
     }
 
+    /// Return a concise readout of Isako's current action and any multi-step
+    /// dependency chain (e.g. `"Windmill › Wood Plank › Chop Tree"`).
+    pub fn action_chain(&self) -> String {
+        self.brain.action_chain(&self.catalog, &self.world)
+    }
+
     fn snapshot_output(&self, dirty: bool) -> SimOutput {
         let (total_supply_su, total_demand_su, any_overstressed) =
             self.world
@@ -747,6 +756,7 @@ impl FactorySim {
             })
             .collect();
 
+        let action_chain = self.brain.action_chain(&self.catalog, &self.world);
         SimOutput {
             dirty,
             telemetry,
@@ -755,6 +765,7 @@ impl FactorySim {
             depleted_chat_masks: self.quarry.depleted_masks(),
             fx: self.world.fx_ring.clone(),
             living_props: self.world.living_props.clone(),
+            action_chain,
         }
     }
 }

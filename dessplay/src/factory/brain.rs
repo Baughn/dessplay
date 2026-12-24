@@ -18,8 +18,8 @@ use crate::factory::layout::{
 };
 use crate::factory::persist::DepotBridge;
 use crate::factory::world::{
-    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, SurfaceTile, WorkerId, World,
-    compute_zones,
+    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, Rect, SurfaceTile, WorkerId,
+    World, compute_zones,
 };
 
 /// Current high-level strategic mode of the Dual-Track `Director`.
@@ -225,6 +225,10 @@ pub struct Brain {
     pub celebrated_first_belt: bool,
     /// Accumulated ticks waiting for next Depot export batch.
     pub depot_export_accum: u16,
+    /// Ephemeral dependency breadcrumb recorded during `push_resolve_need`
+    /// (for concise `Action: Windmill › Wood Plank › Chop Tree` HUD readout).
+    #[serde(skip)]
+    pub active_dep_chain: Vec<ItemId>,
 }
 
 impl Brain {
@@ -277,6 +281,7 @@ impl Brain {
             locked_automation: None,
             celebrated_first_belt: false,
             depot_export_accum: 0,
+            active_dep_chain: Vec::new(),
         }
     }
 
@@ -608,8 +613,10 @@ impl Brain {
             }
             MilestoneKind::RoomCarveOut(rt) => {
                 world.room_tier = world.room_tier.max(rt);
-                world.zones = compute_zones(catalog, world.width, world.height, world.room_tier);
+                let (eff_w, eff_h) = world.active_bounds();
+                world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
                 world.relocate_workbench_into_living(catalog);
+                world.prune_invalid_ghosts(catalog);
                 world.record_build(format!("Room Tier {rt}"), false);
             }
             MilestoneKind::PropGrant(prop_id) => {
@@ -1053,6 +1060,7 @@ impl Brain {
 
     /// Assign the next concrete reactive task stack for Isako (`workers[0]`).
     fn assign_isako_task(&mut self, catalog: &Catalog, world: &mut World) {
+        self.active_dep_chain.clear();
         // 0. Timber Grove upkeep: plant seeds early until grove has >= 3 trees, and
         //    harvest mature trees when lumber is needed!
         let has_press = catalog
@@ -1062,7 +1070,7 @@ impl Brain {
             .ghosts
             .values()
             .chain(world.kinetic_ghosts.values())
-            .any(|g| g.build_priority(catalog) <= 3);
+            .any(|g| g.build_priority(catalog) <= 4);
         let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
         let isako_pos = self.workers[0].pos;
         if world.tree_count() < 3
@@ -1241,17 +1249,25 @@ impl Brain {
         }
 
         // 2. Execute highest-priority unreserved ghost across both surface & kinetic planes
-        //    (Deconstruct=0 -> Generator=1 -> Shaft=2 -> Machine=3 -> Belt/Tunnel/Splitter=4),
-        //    walking smoothly tile-by-tile via nearest-neighbor tie-breaking.
-        let next_ghost: Option<(Pos, GhostOp)> = world
+        //    (Deconstruct=0 -> DepotPort=1 -> Generator=2 -> Shaft=3 -> Machine=4 -> Belt=5),
+        //    iterating in priority order so an unresolvable/deferred ghost NEVER freezes Isako!
+        let mut candidate_ghosts: Vec<(u8, u16, Pos, GhostOp)> = world
             .ghosts
             .iter()
             .chain(world.kinetic_ghosts.iter())
             .filter(|&(pos, _)| !world.reserved.contains_key(pos))
-            .min_by_key(|&(pos, g)| (g.build_priority(catalog), pos.manhattan(isako_pos), *pos))
-            .map(|(&p, g)| (p, g.clone()));
+            .map(|(&p, g)| {
+                (
+                    g.build_priority(catalog),
+                    p.manhattan(isako_pos),
+                    p,
+                    g.clone(),
+                )
+            })
+            .collect();
+        candidate_ghosts.sort_by_key(|(prio, dist, pos, _)| (*prio, *dist, *pos));
 
-        if let Some((gpos, ghost)) = next_ghost {
+        for (_, _, gpos, ghost) in candidate_ghosts {
             let build_ticks = ghost_build_ticks(&ghost);
             match ghost {
                 GhostOp::DeconstructSurface => {
@@ -1276,8 +1292,11 @@ impl Brain {
                             w.stack.push(Task::MoveTo(gpos));
                             return;
                         }
+                        self.active_dep_chain.clear();
                         let mut visited = BTreeSet::new();
-                        if self.push_resolve_need(catalog, world, req_item, 1, &mut visited) {
+                        if self.push_resolve_need(catalog, world, req_item, 1, &mut visited)
+                            && !self.workers[0].stack.is_empty()
+                        {
                             return;
                         }
                     }
@@ -1366,6 +1385,9 @@ impl Brain {
         }
         if !visited.insert(item) {
             return false;
+        }
+        if self.active_dep_chain.len() < 5 && self.active_dep_chain.last() != Some(&item) {
+            self.active_dep_chain.push(item);
         }
         let missing = qty - have;
 
@@ -1501,35 +1523,7 @@ impl Brain {
         //     `marginal_value / export_value` surplus item at the Trade Post!
         if item == catalog.credit_item {
             let Some((post_uid, post_pos)) = find_trade_post(catalog, world) else {
-                if let Some(tp_id) = catalog.machine_id("trade_post")
-                    && world.unlocked_machines.contains(&tp_id)
-                {
-                    let mut nodes = vec![PlannedNode {
-                        kind: tp_id,
-                        recipe: None,
-                        target_ore: None,
-                        layer: 2,
-                    }];
-                    for m in world.machines.values() {
-                        if m.kind != catalog.starter_kit.workbench_machine {
-                            nodes.push(PlannedNode {
-                                kind: m.kind,
-                                recipe: m.recipe,
-                                target_ore: m.target_ore,
-                                layer: 0,
-                            });
-                        }
-                    }
-                    plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
-                    return self.push_resolve_need(
-                        catalog,
-                        world,
-                        catalog.machine(tp_id).item,
-                        1,
-                        visited,
-                    );
-                }
-                return false;
+                return self.ensure_trade_post_queued_or_place(catalog, world, visited);
             };
             if let Some((sell_id, sell_qty)) =
                 pick_item_to_sell_for_credits(catalog, world, &self.workers, missing)
@@ -1557,35 +1551,7 @@ impl Brain {
             && trade_r.slug != "buy_wood_emergency"
         {
             let Some((post_uid, post_pos)) = find_trade_post(catalog, world) else {
-                if let Some(tp_id) = catalog.machine_id("trade_post")
-                    && world.unlocked_machines.contains(&tp_id)
-                {
-                    let mut nodes = vec![PlannedNode {
-                        kind: tp_id,
-                        recipe: None,
-                        target_ore: None,
-                        layer: 2,
-                    }];
-                    for m in world.machines.values() {
-                        if m.kind != catalog.starter_kit.workbench_machine {
-                            nodes.push(PlannedNode {
-                                kind: m.kind,
-                                recipe: m.recipe,
-                                target_ore: m.target_ore,
-                                layer: 0,
-                            });
-                        }
-                    }
-                    plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
-                    return self.push_resolve_need(
-                        catalog,
-                        world,
-                        catalog.machine(tp_id).item,
-                        1,
-                        visited,
-                    );
-                }
-                return false;
+                return self.ensure_trade_post_queued_or_place(catalog, world, visited);
             };
             for &(in_id, in_qty) in &trade_r.inputs {
                 if self.workers[0].count(in_id) < in_qty {
@@ -2172,28 +2138,16 @@ impl Brain {
                     }
                 }
                 let cur = self.workers[wid].pos;
-                if cur == target {
-                    self.workers[wid].stack.pop();
-                    return;
+                let max_x = world.width.saturating_sub(1);
+                let max_y = world.height.saturating_sub(1);
+                match step_avoiding_rect(cur, target, world.zones.build_log, max_x, max_y) {
+                    Some(next) => {
+                        self.workers[wid].pos = next;
+                    }
+                    None => {
+                        self.workers[wid].stack.pop();
+                    }
                 }
-                let nx = if cur.x < target.x {
-                    cur.x + 1
-                } else if cur.x > target.x {
-                    cur.x - 1
-                } else {
-                    cur.x
-                };
-                let ny = if cur.y < target.y {
-                    cur.y + 1
-                } else if cur.y > target.y {
-                    cur.y - 1
-                } else {
-                    cur.y
-                };
-                self.workers[wid].pos = Pos::new(
-                    nx.min(world.width.saturating_sub(1)),
-                    ny.min(world.height.saturating_sub(1)),
-                );
             }
 
             Task::MineChat {
@@ -2638,6 +2592,13 @@ impl Brain {
             }
 
             Task::RemoveEntity { pos, ticks_left } => {
+                // Guard: if a resize/evacuation already removed this DeconstructSurface ghost,
+                // pop cleanly instead of freezing or walking to an empty tile!
+                if !matches!(world.ghosts.get(&pos), Some(GhostOp::DeconstructSurface)) {
+                    world.reserved.remove(&pos);
+                    self.workers[wid].stack.pop();
+                    return;
+                }
                 if self.workers[wid].pos.manhattan(pos) > 1 {
                     self.workers[wid].stack.push(Task::MoveTo(pos));
                     return;
@@ -3005,6 +2966,151 @@ impl Brain {
             }
         }
         None
+    }
+
+    /// Ensure a `trade_post` ghost exists (WITHOUT duplicating existing ghosts!) and
+    /// either directly place it (if Isako already holds `1× trade_post`) or resolve
+    /// its BOM. Prevents priority deadlocks when a Generator ghost wants `sail_cloth`.
+    fn ensure_trade_post_queued_or_place(
+        &mut self,
+        catalog: &Catalog,
+        world: &mut World,
+        visited: &mut BTreeSet<ItemId>,
+    ) -> bool {
+        let Some(tp_id) = catalog.machine_id("trade_post") else {
+            return false;
+        };
+        if !world.unlocked_machines.contains(&tp_id) {
+            return false;
+        }
+        let find_tp_ghost = |w: &World| {
+            w.ghosts.iter().find_map(|(&pos, g)| match g {
+                GhostOp::BuildMachine { kind, .. }
+                    if *kind == tp_id
+                        || matches!(
+                            catalog.machine(*kind).behavior,
+                            MachineBehavior::DepotPort { .. }
+                        ) =>
+                {
+                    Some((pos, g.clone()))
+                }
+                _ => None,
+            })
+        };
+        let ghost_entry = if let Some(existing) = find_tp_ghost(world) {
+            Some(existing)
+        } else {
+            let mut nodes = vec![PlannedNode {
+                kind: tp_id,
+                recipe: None,
+                target_ore: None,
+                layer: 2,
+            }];
+            for m in world.machines.values() {
+                if m.kind != catalog.starter_kit.workbench_machine {
+                    nodes.push(PlannedNode {
+                        kind: m.kind,
+                        recipe: m.recipe,
+                        target_ore: m.target_ore,
+                        layer: 0,
+                    });
+                }
+            }
+            plan_blueprint(catalog, world, nodes, &[], catalog.belt_t1_item);
+            find_tp_ghost(world)
+        };
+        let Some((tp_pos, tp_ghost)) = ghost_entry else {
+            return false;
+        };
+        let tp_item = catalog.machine(tp_id).item;
+        if self.workers[0].count(tp_item) >= 1 {
+            world.reserved.insert(tp_pos, 0);
+            let ticks = ghost_build_ticks(&tp_ghost);
+            let w = &mut self.workers[0];
+            w.stack.push(Task::PlaceGhost {
+                pos: tp_pos,
+                ticks_left: ticks,
+            });
+            w.stack.push(Task::MoveTo(tp_pos));
+            return true;
+        }
+        self.push_resolve_need(catalog, world, tp_item, 1, visited)
+    }
+
+    /// Build a concise current-action / dependency-chain readout for Isako
+    /// (e.g. `"Windmill › Wood Plank › Chop Tree"` or `"Smelter › Mine Chat (Iron Ore)"`).
+    pub fn action_chain(&self, catalog: &Catalog, world: &World) -> String {
+        let Some(isako) = self.workers.first() else {
+            return self.active_goal_label.clone();
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let push_dedup = |parts: &mut Vec<String>, label: String| {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(last) = parts.last_mut()
+                && (last.eq_ignore_ascii_case(trimmed)
+                    || trimmed
+                        .to_ascii_lowercase()
+                        .contains(&last.to_ascii_lowercase()))
+            {
+                *last = trimmed.to_string();
+                return;
+            }
+            parts.push(trimmed.to_string());
+        };
+
+        // 1. Dependency breadcrumbs captured while backward-chaining BOM needs.
+        for &dep_item in &self.active_dep_chain {
+            push_dedup(&mut parts, catalog.item(dep_item).name.clone());
+        }
+
+        // 2. Concrete non-MoveTo tasks on Isako's LIFO stack (bottom -> top = outer -> leaf).
+        let stack_tasks: Vec<&Task> = isako
+            .stack
+            .iter()
+            .filter(|t| !matches!(t, Task::MoveTo(_)))
+            .collect();
+
+        if stack_tasks.is_empty() {
+            if matches!(isako.stack.last(), Some(Task::MoveTo(target)) if world.zones.living.contains(*target))
+            {
+                push_dedup(&mut parts, "Walk to Alcove".to_string());
+            } else if matches!(isako.stack.last(), Some(Task::MoveTo(_))) {
+                push_dedup(&mut parts, "Walk".to_string());
+            }
+        } else {
+            for task in stack_tasks {
+                let step = describe_task(task, catalog, world);
+                push_dedup(&mut parts, step);
+            }
+        }
+
+        if parts.is_empty() {
+            return self.active_goal_label.clone();
+        }
+        // Prefix high-level goal when only a single leaf step is present and the goal
+        // adds useful context (not generic `"Tend Workshop"` or redundant).
+        if parts.len() == 1
+            && self.active_dep_chain.is_empty()
+            && !self.active_goal_label.is_empty()
+            && self.active_goal_label != "Tend Workshop"
+            && !parts[0]
+                .to_ascii_lowercase()
+                .contains(&self.active_goal_label.to_ascii_lowercase())
+        {
+            return format!("{} › {}", self.active_goal_label, parts[0]);
+        }
+        // Keep the chain crisp (<= 4 segments: root goal + intermediates + active leaf).
+        if parts.len() > 4 {
+            let root = parts[0].clone();
+            let tail = parts[parts.len() - 3..].to_vec();
+            parts.clear();
+            parts.push(root);
+            parts.extend(tail);
+        }
+        parts.join(" › ")
     }
 }
 
@@ -3481,4 +3587,241 @@ fn living_interior_pos(world: &World, offset_x: u16, offset_y: u16) -> Pos {
         l.x.saturating_add(offset_x).clamp(min_x, inner_max_x),
         l.y.saturating_add(offset_y).clamp(min_y, inner_max_y),
     )
+}
+
+/// Concise human-readable description of a single reactive [`Task`] for the
+/// bottom `Action:` dependency-chain HUD line.
+fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
+    match task {
+        Task::MoveTo(_) => "Walk".to_string(),
+        Task::MineChat { target_ore, .. } => match target_ore {
+            Some(id) => format!("Mine Chat ({})", catalog.item(*id).name),
+            None => "Mine Chat".to_string(),
+        },
+        Task::HandCraft { recipe } => {
+            let r = catalog.recipe(*recipe);
+            if let Some(&(oid, _)) = r.outputs.first() {
+                format!("Craft {}", catalog.item(oid).name)
+            } else {
+                format!("Craft {}", r.slug)
+            }
+        }
+        Task::PlaceGhost { pos, .. } => {
+            let ghost = world
+                .kinetic_ghosts
+                .get(pos)
+                .or_else(|| world.ghosts.get(pos));
+            match ghost {
+                Some(GhostOp::BuildMachine { kind, .. }) => {
+                    format!("Build {}", catalog.item(catalog.machine(*kind).item).name)
+                }
+                Some(GhostOp::UpgradeMachine { kind }) => {
+                    format!("Upgrade {}", catalog.item(catalog.machine(*kind).item).name)
+                }
+                Some(GhostOp::BuildShaft { .. }) => "Build Shaft".to_string(),
+                Some(GhostOp::BuildBelt { tier, .. } | GhostOp::UpgradeBelt { tier, .. }) => {
+                    if *tier >= 3 {
+                        "Build Express Belt".to_string()
+                    } else {
+                        "Build Belt".to_string()
+                    }
+                }
+                Some(GhostOp::BuildTunnel { .. }) => "Build Tunnel".to_string(),
+                Some(GhostOp::BuildSplitter { .. }) => "Build Splitter".to_string(),
+                _ => "Build".to_string(),
+            }
+        }
+        Task::RemoveEntity { .. } => "Dismantle".to_string(),
+        Task::Transfer {
+            machine_uid,
+            item,
+            delta,
+            as_fuel,
+        } => {
+            let item_name = &catalog.item(*item).name;
+            if *delta > 0 {
+                if let Some(uid) = machine_uid
+                    && let Some(m) = world.machines.get(uid)
+                {
+                    let mname = &catalog.item(catalog.machine(m.kind).item).name;
+                    if *as_fuel {
+                        return format!("Fuel {mname}");
+                    }
+                    return format!("Feed {mname} ({item_name})");
+                }
+                format!("Stash {item_name}")
+            } else if let Some(uid) = machine_uid
+                && let Some(m) = world.machines.get(uid)
+            {
+                let mname = &catalog.item(catalog.machine(m.kind).item).name;
+                format!("Take {item_name} ({mname})")
+            } else {
+                format!("Scoop {item_name}")
+            }
+        }
+        Task::SetRecipe { recipe, .. } => {
+            let r = catalog.recipe(*recipe);
+            if let Some(&(oid, _)) = r.outputs.first() {
+                format!("Set Recipe ({})", catalog.item(oid).name)
+            } else {
+                "Set Recipe".to_string()
+            }
+        }
+        Task::TendTree { plant: true, .. } => "Plant Tree".to_string(),
+        Task::TendTree { plant: false, .. } => "Chop Tree".to_string(),
+        Task::Trade {
+            sell_item,
+            buy_recipe,
+            ..
+        } => {
+            if let Some(rid) = buy_recipe {
+                let r = catalog.recipe(*rid);
+                if let Some(&(oid, _)) = r.outputs.first() {
+                    return format!("Buy {}", catalog.item(oid).name);
+                }
+            }
+            if let Some((sid, _)) = sell_item {
+                return format!("Sell {}", catalog.item(*sid).name);
+            }
+            "Trade".to_string()
+        }
+        Task::Rest { pos, .. } => {
+            if world.zones.living.contains(*pos) {
+                "Rest in Alcove".to_string()
+            } else {
+                "Wait".to_string()
+            }
+        }
+    }
+}
+
+/// Advance one Chebyshev tile from `cur` toward `target` while routing cleanly
+/// around the reserved `avoid` rectangle (`zones.build_log`) with zero oscillation.
+/// Returns `None` once arrived at the clamped/projected goal.
+pub(crate) fn step_avoiding_rect(
+    cur: Pos,
+    target: Pos,
+    avoid: Option<Rect>,
+    max_x: u16,
+    max_y: u16,
+) -> Option<Pos> {
+    let clamped = Pos::new(target.x.min(max_x), target.y.min(max_y));
+    let Some(bl) = avoid else {
+        if cur == clamped {
+            return None;
+        }
+        return Some(step_toward(cur, clamped, max_x, max_y));
+    };
+
+    // Project a goal lying inside `bl` to the nearest legal tile just outside `bl`.
+    let goal = if bl.contains(clamped) {
+        project_outside_rect(clamped, bl, max_x, max_y)
+    } else {
+        clamped
+    };
+    if cur == goal {
+        return None;
+    }
+
+    // If a viewport shrink left the worker inside `bl`, step straight toward the nearest exit.
+    if bl.contains(cur) {
+        let exit = project_outside_rect(cur, bl, max_x, max_y);
+        if cur == exit {
+            return None;
+        }
+        return Some(step_toward(cur, exit, max_x, max_y));
+    }
+
+    // Direct greedy step if clear of `bl`.
+    let direct = step_toward(cur, goal, max_x, max_y);
+    if !bl.contains(direct) {
+        return Some(direct);
+    }
+
+    // Route deterministically around the optimal outside corner of `bl` (guarantees
+    // strictly decreasing distance around the rectangle with zero oscillation!).
+    let mut corners: Vec<Pos> = Vec::with_capacity(4);
+    if bl.x > 0 && bl.y > 0 {
+        corners.push(Pos::new(bl.x - 1, bl.y - 1));
+    }
+    if bl.right() <= max_x && bl.y > 0 {
+        corners.push(Pos::new(bl.right(), bl.y - 1));
+    }
+    if bl.x > 0 && bl.bottom() <= max_y {
+        corners.push(Pos::new(bl.x - 1, bl.bottom()));
+    }
+    if bl.right() <= max_x && bl.bottom() <= max_y {
+        corners.push(Pos::new(bl.right(), bl.bottom()));
+    }
+    if let Some(best_corner) = corners
+        .into_iter()
+        .filter(|&c| c != cur && !bl.contains(c) && !bl.contains(step_toward(cur, c, max_x, max_y)))
+        .min_by_key(|&c| {
+            (
+                u32::from(cur.manhattan(c)) + u32::from(c.manhattan(goal)),
+                cur.manhattan(c),
+                c.x,
+                c.y,
+            )
+        })
+    {
+        return Some(step_toward(cur, best_corner, max_x, max_y));
+    }
+
+    // Fallback: any legal cardinal sidestep outside `bl` minimizing distance to `goal`.
+    let mut best_step: Option<(u16, Pos)> = None;
+    for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+        let nx = i32::from(cur.x) + dx;
+        let ny = i32::from(cur.y) + dy;
+        if nx < 0 || ny < 0 || nx > i32::from(max_x) || ny > i32::from(max_y) {
+            continue;
+        }
+        let cand = Pos::new(nx as u16, ny as u16);
+        if !bl.contains(cand) {
+            let d = cand.manhattan(goal);
+            if best_step.is_none_or(|(bd, _)| d < bd) {
+                best_step = Some((d, cand));
+            }
+        }
+    }
+    best_step.map(|(_, p)| p)
+}
+
+fn step_toward(cur: Pos, goal: Pos, max_x: u16, max_y: u16) -> Pos {
+    let nx = if cur.x < goal.x {
+        cur.x.saturating_add(1)
+    } else if cur.x > goal.x {
+        cur.x.saturating_sub(1)
+    } else {
+        cur.x
+    };
+    let ny = if cur.y < goal.y {
+        cur.y.saturating_add(1)
+    } else if cur.y > goal.y {
+        cur.y.saturating_sub(1)
+    } else {
+        cur.y
+    };
+    Pos::new(nx.min(max_x), ny.min(max_y))
+}
+
+fn project_outside_rect(p: Pos, bl: Rect, max_x: u16, max_y: u16) -> Pos {
+    let mut cands: Vec<Pos> = Vec::with_capacity(4);
+    if bl.x > 0 {
+        cands.push(Pos::new(bl.x - 1, p.y.min(max_y)));
+    }
+    if bl.y > 0 {
+        cands.push(Pos::new(p.x.min(max_x), bl.y - 1));
+    }
+    if bl.right() <= max_x {
+        cands.push(Pos::new(bl.right(), p.y.min(max_y)));
+    }
+    if bl.bottom() <= max_y {
+        cands.push(Pos::new(p.x.min(max_x), bl.bottom()));
+    }
+    cands
+        .into_iter()
+        .filter(|c| !bl.contains(*c))
+        .min_by_key(|c| (c.manhattan(p), c.x, c.y))
+        .unwrap_or(Pos::new(0, 1.min(max_y)))
 }

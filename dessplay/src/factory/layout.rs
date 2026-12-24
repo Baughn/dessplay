@@ -87,9 +87,11 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         world.width = target_w;
         world.height = target_h;
         world.cells = next_cells;
-        world.zones = compute_zones(catalog, target_w, target_h, world.room_tier);
-        world.try_switch_scale_if_empty(catalog, GridScale::for_size(target_w, target_h));
+        let (eff_w, eff_h) = world.active_bounds();
+        world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+        world.try_switch_scale_if_empty(catalog, GridScale::for_size(eff_w, eff_h));
         world.relocate_workbench_into_living(catalog);
+        world.prune_invalid_ghosts(catalog);
         world.shrink_ticks = 0;
         return;
     }
@@ -98,11 +100,12 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
     // immediately match the real viewport scale (e.g. initial small terminal < 56x24).
     world.try_switch_scale_if_empty(catalog, GridScale::for_size(vw, vh));
 
-    // Keep Living Space + alcove_workbench cleanly on-screen when the viewport shrinks
-    // (e.g. user widens the chat pane) instead of leaving them half off-screen!
+    // Reconcile `world.zones` strictly against the live viewport `(eff_w, eff_h)` so
+    // any steady viewport reaches an exact fixed point in <= 1 transition and NEVER bounces!
     let wb = catalog.starter_kit.workbench_machine;
-    if world.zones.living.right() > vw || world.zones.living.bottom() > vh {
-        let next_zones = compute_zones(catalog, vw, vh, world.room_tier);
+    let (eff_w, eff_h) = world.active_bounds();
+    let next_zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+    if world.zones != next_zones {
         let living_hits_machine = world.machines.values().any(|m| {
             if m.kind == wb {
                 return false;
@@ -114,6 +117,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         if !living_hits_machine {
             world.zones = next_zones;
             world.relocate_workbench_into_living(catalog);
+            world.prune_invalid_ghosts(catalog);
         } else {
             world.shrink_ticks = world.shrink_ticks.saturating_add(1);
             if world.shrink_ticks >= 8 {
@@ -137,10 +141,14 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
                 }
                 world.zones = next_zones;
                 world.relocate_workbench_into_living(catalog);
+                world.prune_invalid_ghosts(catalog);
                 world.shrink_ticks = 0;
                 return;
             }
         }
+    } else {
+        // Ensure workbench stays strictly inside `zones.living` even after a scale flip.
+        world.relocate_workbench_into_living(catalog);
     }
 
     // Check if any placed non-workbench entity falls outside the shrunk viewport.
@@ -186,7 +194,14 @@ pub fn plan_blueprint(
     nets: &[PlannedNet],
     belt_item: ItemId,
 ) -> LayoutReport {
-    world.zones = compute_zones(catalog, world.width, world.height, world.room_tier);
+    // NEVER overwrite `world.zones` with stale `(world.width, world.height)`!
+    // Always respect the live viewport-synced `world.zones` (only initializing if unset).
+    if world.zones.living.w == 0 {
+        let (eff_w, eff_h) = world.active_bounds();
+        world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+        world.relocate_workbench_into_living(catalog);
+    }
+    world.prune_invalid_ghosts(catalog);
 
     // Stage 1: Static SU pre-check + <=55% buildable area budget.
     enforce_su_and_area_budget(catalog, world, &mut nodes);
@@ -197,9 +212,17 @@ pub fn plan_blueprint(
     // Build occupancy grid for Stage 3 routing.
     let w = world.width;
     let h = world.height;
+    let (eff_w, eff_h) = world.active_bounds();
     let mut blocked = vec![false; usize::from(w) * usize::from(h)];
-    // Mark HUD header row 0, LivingZone, Timber Grove, BuildLog HUD, and existing machines blocked for surface belts.
+    // Mark HUD header row 0, LivingZone, Timber Grove, BuildLog HUD, out-of-viewport
+    // strips, and existing machines blocked for surface belts.
     mark_rect(&mut blocked, w, h, Rect::new(0, 0, w, 1));
+    if eff_w < w {
+        mark_rect(&mut blocked, w, h, Rect::new(eff_w, 0, w - eff_w, h));
+    }
+    if eff_h < h {
+        mark_rect(&mut blocked, w, h, Rect::new(0, eff_h, w, h - eff_h));
+    }
     mark_rect(&mut blocked, w, h, world.zones.living);
     mark_rect(&mut blocked, w, h, world.zones.grove);
     if let Some(bl) = world.zones.build_log {
@@ -261,8 +284,14 @@ pub fn plan_blueprint(
         let already_there = world
             .machines
             .values()
-            .any(|m| m.pos == pos && m.kind == node.kind);
-        if !already_there && world.can_place_machine(catalog, node.kind, pos) {
+            .any(|m| m.pos == pos && m.kind == node.kind)
+            || world.ghosts.get(&pos).is_some_and(
+                |g| matches!(g, GhostOp::BuildMachine { kind, .. } if *kind == node.kind),
+            );
+        if !already_there
+            && world.can_place_machine(catalog, node.kind, pos)
+            && !machine_footprint_hits_ghosts_or_zones(catalog, world, node.kind, pos)
+        {
             world.ghosts.insert(
                 pos,
                 GhostOp::BuildMachine {
@@ -292,8 +321,14 @@ pub fn plan_blueprint(
         let already_there = world
             .machines
             .values()
-            .any(|m| m.pos == pos && m.kind == node.kind);
-        if !already_there && world.can_place_machine(catalog, node.kind, pos) {
+            .any(|m| m.pos == pos && m.kind == node.kind)
+            || world.ghosts.get(&pos).is_some_and(
+                |g| matches!(g, GhostOp::BuildMachine { kind, .. } if *kind == node.kind),
+            );
+        if !already_there
+            && world.can_place_machine(catalog, node.kind, pos)
+            && !machine_footprint_hits_ghosts_or_zones(catalog, world, node.kind, pos)
+        {
             world.ghosts.insert(
                 pos,
                 GhostOp::BuildMachine {
@@ -370,7 +405,8 @@ fn enforce_su_and_area_budget(catalog: &Catalog, world: &World, nodes: &mut Vec<
     }
 
     // Enforce <= 55% buildable area budget (counting 1-cell port clearance halo).
-    let total_area = u32::from(world.width) * u32::from(world.height);
+    let (eff_w, eff_h) = world.active_bounds();
+    let total_area = u32::from(eff_w) * u32::from(eff_h);
     let living_area = u32::from(world.zones.living.w) * u32::from(world.zones.living.h);
     let build_log_area = world
         .zones
@@ -417,17 +453,20 @@ fn best_generator(catalog: &Catalog, world: &World, prefer_passive: bool) -> Opt
         .map(|m| m.id)
 }
 
-/// Stage 2: Reuse existing anchored machines, then place remaining nodes inside
-/// their proportional zone/layer bands minimizing distance & alignment cost.
+/// Stage 2: Reuse existing anchored machines & pending machine ghosts, then place
+/// remaining nodes inside their proportional zone/layer bands within `active_bounds()`.
 fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<Option<Pos>> {
+    let (eff_w, eff_h) = world.active_bounds();
     let mut result: Vec<Option<Pos>> = vec![None; nodes.len()];
     let mut claimed_existing: Vec<u32> = Vec::new();
+    let mut claimed_ghosts: Vec<Pos> = Vec::new();
     let mut occupied_rects: Vec<Rect> = vec![world.zones.living, world.zones.grove];
     if let Some(bl) = world.zones.build_log {
         occupied_rects.push(bl);
     }
 
-    // Anchor existing workbench and existing machines first.
+    // Anchor existing workbench, placed machines, AND pending BuildMachine ghosts first
+    // so we NEVER emit duplicate or overlapping machine ghosts!
     for m in world.machines.values() {
         let sz = catalog.machine(m.kind).effective_size(world.scale);
         occupied_rects.push(Rect::new(
@@ -437,8 +476,14 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
             u16::from(sz.1),
         ));
     }
+    for (&gpos, g) in &world.ghosts {
+        if let GhostOp::BuildMachine { kind, .. } = g {
+            let sz = catalog.machine(*kind).effective_size(world.scale);
+            occupied_rects.push(Rect::new(gpos.x, gpos.y, u16::from(sz.0), u16::from(sz.1)));
+        }
+    }
 
-    // Pass 1: Huge existing_machine_reuse_bonus — match existing built machines 1:1.
+    // Pass 1: Huge existing_machine_reuse_bonus — match existing built machines & ghosts 1:1.
     for (idx, node) in nodes.iter().enumerate() {
         if let Some(m) = world.machines.values().find(|m| {
             m.kind == node.kind
@@ -447,6 +492,18 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         }) {
             claimed_existing.push(m.uid);
             result[idx] = Some(m.pos);
+        } else if let Some(&gpos) = world.ghosts.iter().find_map(|(pos, g)| match g {
+            GhostOp::BuildMachine { kind, recipe, .. }
+                if *kind == node.kind
+                    && !claimed_ghosts.contains(pos)
+                    && (node.recipe.is_none() || *recipe == node.recipe || recipe.is_none()) =>
+            {
+                Some(pos)
+            }
+            _ => None,
+        }) {
+            claimed_ghosts.push(gpos);
+            result[idx] = Some(gpos);
         }
     }
 
@@ -497,10 +554,10 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         let pref_y = zone.y + 1;
 
         let mut best: Option<(u32, Pos)> = None;
-        let x_start = zone.x.min(world.width.saturating_sub(fw));
-        let x_end = zone.right().min(world.width).saturating_sub(fw);
-        let y_start = zone.y.max(1).min(world.height.saturating_sub(fh));
-        let y_end = zone.bottom().min(world.height).saturating_sub(fh);
+        let x_start = zone.x.min(eff_w.saturating_sub(fw));
+        let x_end = zone.right().min(eff_w).saturating_sub(fw);
+        let y_start = zone.y.max(1).min(eff_h.saturating_sub(fh));
+        let y_end = zone.bottom().min(eff_h).saturating_sub(fh);
         let lane_mod = fh.saturating_add(2);
 
         for y in y_start..=y_end {
@@ -536,10 +593,10 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
             }
         }
 
-        // Fallback anywhere on floor if zone was tight (e.g. 45x24).
+        // Fallback anywhere on active floor if zone was tight (e.g. 44x24).
         if best.is_none() {
-            'outer: for y in 1..world.height.saturating_sub(fh) {
-                for x in 1..world.width.saturating_sub(fw) {
+            'outer: for y in 1..=eff_h.saturating_sub(fh) {
+                for x in 1..=eff_w.saturating_sub(fw) {
                     let cand = Rect::new(x, y, fw, fh);
                     let cand_pos = Pos::new(x, y);
                     if !occupied_rects.iter().any(|r| rects_overlap(*r, cand))
@@ -952,7 +1009,7 @@ fn emit_kinetic_shaft_ghosts(
 ) -> usize {
     let mut emitted = 0usize;
     for (pos, (horiz, vert)) in shaft_ghosts {
-        if pos.y == 0 || drive_cells.contains(&pos) {
+        if shaft_cell_forbidden(world, pos) || drive_cells.contains(&pos) {
             continue;
         }
         match world.cell_mut(pos).map(|c| &mut c.kinetic) {
@@ -985,6 +1042,48 @@ fn emit_kinetic_shaft_ghosts(
         }
     }
     emitted
+}
+
+fn shaft_cell_forbidden(world: &World, p: Pos) -> bool {
+    let (eff_w, eff_h) = world.active_bounds();
+    p.y == 0
+        || p.x >= eff_w
+        || p.y >= eff_h
+        || world.zones.living.contains(p)
+        || world.zones.build_log.is_some_and(|bl| bl.contains(p))
+}
+
+fn machine_footprint_hits_ghosts_or_zones(
+    catalog: &Catalog,
+    world: &World,
+    kind: MachineId,
+    pos: Pos,
+) -> bool {
+    let sz = catalog.machine(kind).effective_size(world.scale);
+    let cand = Rect::new(pos.x, pos.y, u16::from(sz.0), u16::from(sz.1));
+    let (eff_w, eff_h) = world.active_bounds();
+    if cand.right() > eff_w || cand.bottom() > eff_h {
+        return true;
+    }
+    if rects_overlap(cand, world.zones.living)
+        || rects_overlap(cand, world.zones.grove)
+        || world
+            .zones
+            .build_log
+            .is_some_and(|bl| rects_overlap(cand, bl))
+    {
+        return true;
+    }
+    world.ghosts.iter().any(|(&gp, g)| match g {
+        GhostOp::BuildMachine { kind: gk, .. } => {
+            let gsz = catalog.machine(*gk).effective_size(world.scale);
+            rects_overlap(
+                cand,
+                Rect::new(gp.x, gp.y, u16::from(gsz.0), u16::from(gsz.1)),
+            )
+        }
+        _ => false,
+    })
 }
 
 type ShaftPlan = (Vec<(Pos, (bool, bool))>, std::collections::BTreeSet<Pos>);
@@ -1046,7 +1145,7 @@ fn route_kinetic_shafts(
     // plus any already-built shaft cells on the floor.
     let mut targets: Vec<Pos> = Vec::new();
     for &(gext, gdir) in &gen_ports {
-        if !world.zones.living.contains(gext) {
+        if !shaft_cell_forbidden(world, gext) {
             let (h, v) = match gdir {
                 Dir::North | Dir::South => (false, true),
                 Dir::East | Dir::West => (true, false),
@@ -1058,17 +1157,19 @@ fn route_kinetic_shafts(
     for y in 0..world.height {
         for x in 0..world.width {
             let p = Pos::new(x, y);
-            if matches!(
-                world.cell(p).map(|c| c.kinetic),
-                Some(KineticTile::Shaft { .. })
-            ) {
+            if !shaft_cell_forbidden(world, p)
+                && matches!(
+                    world.cell(p).map(|c| c.kinetic),
+                    Some(KineticTile::Shaft { .. })
+                )
+            {
                 targets.push(p);
             }
         }
     }
 
     for (cext, cdir) in cons_ports {
-        if world.zones.living.contains(cext) {
+        if shaft_cell_forbidden(world, cext) {
             continue;
         }
         // Stamp the consumer's exact entry tile with the axis connecting into its kinetic port!
@@ -1082,52 +1183,112 @@ fn route_kinetic_shafts(
             .copied()
             .min_by_key(|&t| t.manhattan(cext))
             .unwrap_or(cext);
-        let mut cur = cext;
-        let will_move_x = cur.x != nearest.x;
-        let will_move_y = cur.y != nearest.y;
+        let will_move_x = cext.x != nearest.x;
+        let will_move_y = cext.y != nearest.y;
 
-        if will_move_x {
-            push_shaft(&mut shafts, cur, true, false);
-        }
-        // Walk horizontally first (crossing freely under belts!).
-        while cur.x != nearest.x {
-            let next_x = if cur.x < nearest.x {
-                cur.x + 1
-            } else {
-                cur.x - 1
-            };
-            cur = Pos::new(next_x, cur.y);
-            if !world.zones.living.contains(cur) {
+        // Prefer horizontal-first L-bend unless it would pass through living / build_log,
+        // in which case route vertical-first around the obstacle.
+        let horiz_first_hits_forbidden = {
+            let mut hit = false;
+            let mut p = cext;
+            while p.x != nearest.x {
+                p.x = if p.x < nearest.x { p.x + 1 } else { p.x - 1 };
+                if shaft_cell_forbidden(world, p) {
+                    hit = true;
+                    break;
+                }
+            }
+            while !hit && p.y != nearest.y {
+                p.y = if p.y < nearest.y { p.y + 1 } else { p.y - 1 };
+                if shaft_cell_forbidden(world, p) {
+                    hit = true;
+                    break;
+                }
+            }
+            hit
+        };
+
+        let mut cur = cext;
+        if !horiz_first_hits_forbidden {
+            if will_move_x {
                 push_shaft(&mut shafts, cur, true, false);
-                targets.push(cur);
             }
-        }
-        // Mark the L-bend corner with BOTH horiz and vert so it renders cleanly as a junction!
-        if will_move_x && will_move_y && !world.zones.living.contains(cur) {
-            push_shaft(&mut shafts, cur, true, true);
-        }
-        if will_move_y {
-            push_shaft(&mut shafts, cur, false, true);
-        }
-        // Walk vertically to target.
-        while cur.y != nearest.y {
-            let next_y = if cur.y < nearest.y {
-                cur.y + 1
-            } else {
-                cur.y - 1
-            };
-            cur = Pos::new(cur.x, next_y);
-            if !world.zones.living.contains(cur) {
+            while cur.x != nearest.x {
+                let next_x = if cur.x < nearest.x {
+                    cur.x + 1
+                } else {
+                    cur.x - 1
+                };
+                cur = Pos::new(next_x, cur.y);
+                if !shaft_cell_forbidden(world, cur) {
+                    push_shaft(&mut shafts, cur, true, false);
+                    targets.push(cur);
+                }
+            }
+            if will_move_x && will_move_y && !shaft_cell_forbidden(world, cur) {
+                push_shaft(&mut shafts, cur, true, true);
+            }
+            if will_move_y {
                 push_shaft(&mut shafts, cur, false, true);
-                targets.push(cur);
             }
-        }
-        // Merge incoming axis at `nearest` junction tile cleanly.
-        if !drive_cells.contains(&nearest)
-            && !world.zones.living.contains(nearest)
-            && (will_move_x || will_move_y)
-        {
-            push_shaft(&mut shafts, nearest, !will_move_y, will_move_y);
+            while cur.y != nearest.y {
+                let next_y = if cur.y < nearest.y {
+                    cur.y + 1
+                } else {
+                    cur.y - 1
+                };
+                cur = Pos::new(cur.x, next_y);
+                if !shaft_cell_forbidden(world, cur) {
+                    push_shaft(&mut shafts, cur, false, true);
+                    targets.push(cur);
+                }
+            }
+            if !drive_cells.contains(&nearest)
+                && !shaft_cell_forbidden(world, nearest)
+                && (will_move_x || will_move_y)
+            {
+                push_shaft(&mut shafts, nearest, !will_move_y, will_move_y);
+            }
+        } else {
+            if will_move_y {
+                push_shaft(&mut shafts, cur, false, true);
+            }
+            while cur.y != nearest.y {
+                let next_y = if cur.y < nearest.y {
+                    cur.y + 1
+                } else {
+                    cur.y - 1
+                };
+                cur = Pos::new(cur.x, next_y);
+                if !shaft_cell_forbidden(world, cur) {
+                    push_shaft(&mut shafts, cur, false, true);
+                    targets.push(cur);
+                }
+            }
+            if will_move_x && will_move_y && !shaft_cell_forbidden(world, cur) {
+                push_shaft(&mut shafts, cur, true, true);
+            }
+            if will_move_x {
+                push_shaft(&mut shafts, cur, true, false);
+            }
+            while cur.x != nearest.x {
+                let next_x = if cur.x < nearest.x {
+                    cur.x + 1
+                } else {
+                    cur.x - 1
+                };
+                cur = Pos::new(next_x, cur.y);
+                if !shaft_cell_forbidden(world, cur) {
+                    push_shaft(&mut shafts, cur, true, false);
+                    targets.push(cur);
+                }
+            }
+            if !drive_cells.contains(&nearest)
+                && !shaft_cell_forbidden(world, nearest)
+                && (will_move_x || will_move_y)
+            {
+                push_shaft(&mut shafts, nearest, will_move_x, !will_move_x);
+            }
         }
         targets.push(cext);
     }

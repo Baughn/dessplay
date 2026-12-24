@@ -39,6 +39,7 @@ struct Palette {
     fault: Color,
     text: Color,
     dim: Color,
+    action_dim: Color,
 }
 
 impl Palette {
@@ -69,6 +70,7 @@ impl Palette {
                 fault: Color::Rgb(248, 81, 73),
                 text: Color::Rgb(201, 209, 217),
                 dim: Color::Rgb(110, 118, 129),
+                action_dim: Color::Rgb(139, 148, 158),
             }
         } else {
             Self {
@@ -96,6 +98,7 @@ impl Palette {
                 fault: Color::LightRed,
                 text: Color::White,
                 dim: Color::DarkGray,
+                action_dim: Color::DarkGray,
             }
         }
     }
@@ -298,7 +301,8 @@ pub(crate) fn paint_workshop(
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
     // 9. Compact top header, bottom-right `Recent` constructions pane,
-    // consistent bottom grumble bar (` > isako: ... `), and `[ Slipstream Comms ]` footer.
+    // consistent bottom grumble bar (` > isako: ... `), quiet grey
+    // `Action: <chain>` readout below it, and `[ Slipstream Comms ]` footer.
     paint_header(buf, sim, out, canvas, focus_punch, &pal);
     let comms = sim.slipstream_comms();
     let comms_h: u16 = if !comms.is_empty() && canvas.height >= 10 {
@@ -307,18 +311,30 @@ pub(crate) fn paint_workshop(
     } else {
         0
     };
+    let show_action = !out.action_chain.is_empty() && canvas.height >= 5;
     let show_bark = out.telemetry.latest_bark.is_some() && canvas.height >= 4;
-    let footer_h: u16 = comms_h + u16::from(show_bark);
+    let footer_h: u16 = comms_h + u16::from(show_bark) + u16::from(show_action);
     paint_build_log(buf, sim, footer_h, canvas, focus_punch, &pal);
     if comms_h > 0 {
         paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
+    }
+    if show_action {
+        let action_y = canvas
+            .bottom()
+            .saturating_sub(comms_h.saturating_add(1))
+            .max(canvas.top().saturating_add(1));
+        paint_action_chain_at(buf, &out.action_chain, action_y, canvas, focus_punch, &pal);
     }
     if let Some(bark) = &out.telemetry.latest_bark
         && show_bark
     {
         let bark_y = canvas
             .bottom()
-            .saturating_sub(comms_h.saturating_add(1))
+            .saturating_sub(
+                comms_h
+                    .saturating_add(u16::from(show_action))
+                    .saturating_add(1),
+            )
             .max(canvas.top().saturating_add(1));
         paint_bark_at(buf, bark, bark_y, canvas, focus_punch, &pal);
     }
@@ -1513,6 +1529,51 @@ fn paint_bark_at(
     );
 }
 
+fn paint_action_chain_at(
+    buf: &mut Buffer,
+    action_chain: &str,
+    y: u16,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    if canvas.height < 5 || y <= canvas.top() || y >= canvas.bottom() || action_chain.is_empty() {
+        return;
+    }
+    let raw = format!("  Action: {action_chain} ");
+    let max_chars = usize::from(canvas.width);
+    let line = if raw.chars().count() > max_chars && max_chars >= 2 {
+        let mut clipped: String = raw.chars().take(max_chars - 1).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        raw
+    };
+    for x in canvas.left()..canvas.right() {
+        paint_cell(
+            buf,
+            x,
+            y,
+            ' ',
+            pal.action_dim,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+    }
+    paint_str(
+        buf,
+        canvas.left(),
+        y,
+        canvas.right(),
+        &line,
+        pal.action_dim,
+        pal.header_bg,
+        Modifier::empty(),
+        focus_punch,
+    );
+}
+
 fn paint_slipstream_comms(
     buf: &mut Buffer,
     comms: &[CommsEntry],
@@ -1618,25 +1679,16 @@ fn paint_build_log(
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
-    // Always anchor directly to the LIVE `canvas` viewport's bottom-right so
-    // shrinking the right column never pushes `Recent` off-screen.
-    let (bw, bh) = if canvas.width >= 56 && canvas.height >= 20 {
-        (22u16, 7u16)
-    } else if canvas.width >= 36 && canvas.height >= 16 {
-        (18u16, 5u16)
-    } else {
+    // Share the exact same viewport-clamped geometry helper as `world::compute_zones`
+    // (`zones.build_log`), keeping at least `DEFAULT_BUILD_LOG_FOOTER_H` so `Recent`
+    // stays pinned to the exact rectangle Isako & Mojos avoid (and lifts further only
+    // when `[ Slipstream Comms ]` adds extra footer rows).
+    let log_footer_h = footer_h.max(crate::factory::world::DEFAULT_BUILD_LOG_FOOTER_H);
+    let Some(zone) =
+        crate::factory::world::compute_build_log_rect(canvas.width, canvas.height, log_footer_h)
+    else {
         return;
     };
-    let avail_bottom = canvas.height.saturating_sub(footer_h);
-    if avail_bottom <= bh.saturating_add(1) || bw > canvas.width {
-        return;
-    }
-    let zone = crate::factory::world::Rect::new(
-        canvas.width.saturating_sub(bw),
-        avail_bottom.saturating_sub(bh),
-        bw,
-        bh,
-    );
 
     let rx = zone.right().saturating_sub(1);
     let by = zone.bottom().saturating_sub(1);

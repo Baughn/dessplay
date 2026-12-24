@@ -2565,3 +2565,279 @@ fn isako_enters_living_space_and_triggers_threshold_crossing() -> Result<(), Str
     sim.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn thinning_viewport_never_bounces_alcove_corrupts_machines_or_freezes_isako() -> Result<(), String>
+{
+    let mut sim = FactorySim::new(77, 78, 34).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    let mut now_ms = 0u64;
+
+    // Warm up on wide 78×34 canvas so Smelter & Trade Post / Windmill planning kicks in.
+    for _ in 0..450 {
+        now_ms += SIM_TICK_MS;
+        sim.step(&SimInput {
+            viewport: (78, 34),
+            now_ms,
+            chat_rows: chat.clone(),
+            active: true,
+        });
+    }
+
+    // Thin sequentially to 55×34, 50×34, and 44×34 for 120 ticks each.
+    for &(vw, vh) in &[(55u16, 34u16), (50, 34), (44, 34)] {
+        let mut settled_living = None;
+        let mut living_bounces = 0u32;
+        let mut prev_isako_pos = sim.brain.workers[0].pos;
+        let mut stuck_idle_ticks = 0u32;
+        let mut prev_mined: u64 = sim.world.ledger.mined.values().sum();
+        let mut prev_crafted: u64 = sim.world.ledger.recipe_out.values().sum();
+
+        for step in 0..120u32 {
+            now_ms += SIM_TICK_MS;
+            let out = sim.step(&SimInput {
+                viewport: (vw, vh),
+                now_ms,
+                chat_rows: chat.clone(),
+                active: true,
+            });
+
+            // After <= 10 ticks of settling on a steady viewport, `zones.living` MUST NOT bounce!
+            if step >= 10 {
+                if let Some(prev) = settled_living
+                    && out.zones.living != prev
+                {
+                    living_bounces += 1;
+                }
+                settled_living = Some(out.zones.living);
+            }
+
+            // `alcove_workbench`'s ENTIRE footprint must lie strictly inside `zones.living`!
+            let wb_kind = sim.catalog.starter_kit.workbench_machine;
+            let wb = sim
+                .world
+                .machines
+                .values()
+                .find(|m| m.kind == wb_kind)
+                .ok_or("missing alcove_workbench")?;
+            let (fw, fh) = sim.catalog.machine(wb_kind).effective_size(sim.world.scale);
+            for dy in 0..u16::from(fh) {
+                for dx in 0..u16::from(fw) {
+                    let p = Pos::new(wb.pos.x + dx, wb.pos.y + dy);
+                    assert!(
+                        out.zones.living.contains(p),
+                        "viewport {vw}×{vh} step {step}: workbench cell {p:?} stuck outside living {:?}",
+                        out.zones.living
+                    );
+                }
+            }
+
+            // Every MachinePart cell & BuildMachine ghost must pass full structural integrity.
+            sim.world.assert_footprint_integrity(&sim.catalog)?;
+
+            // Isako must NEVER freeze (stuck at same tile with no mining/crafting progress).
+            let cur_pos = sim.brain.workers[0].pos;
+            let cur_mined: u64 = sim.world.ledger.mined.values().sum();
+            let cur_crafted: u64 = sim.world.ledger.recipe_out.values().sum();
+            let active_now = cur_pos != prev_isako_pos
+                || cur_mined != prev_mined
+                || cur_crafted != prev_crafted
+                || sim.brain.workers[0].active_craft.is_some()
+                || sim.brain.workers[0].active_chat_pos.is_some()
+                || !sim.brain.workers[0].stack.is_empty();
+            if active_now {
+                stuck_idle_ticks = 0;
+            } else {
+                stuck_idle_ticks += 1;
+            }
+            assert!(
+                stuck_idle_ticks < 20,
+                "viewport {vw}×{vh} step {step}: Isako froze for {stuck_idle_ticks} ticks at {cur_pos:?} (ghosts={})",
+                sim.world.ghosts.len()
+            );
+            prev_isako_pos = cur_pos;
+            prev_mined = cur_mined;
+            prev_crafted = cur_crafted;
+        }
+
+        assert_eq!(
+            living_bounces, 0,
+            "viewport {vw}×{vh}: zones.living oscillated {living_bounces} times on steady viewport!"
+        );
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+    }
+
+    // Explicitly verify the Windmill-before-Trade-Post priority deadlock can NEVER freeze Isako
+    // or spawn duplicate overlapping `trade_post` ghosts on a thin viewport!
+    let mut sim2 = FactorySim::new(91, 78, 34).map_err(|e| e.0)?;
+    let wm_id = sim2
+        .catalog
+        .machine_id("windmill")
+        .ok_or("missing windmill")?;
+    let tp_id = sim2
+        .catalog
+        .machine_id("trade_post")
+        .ok_or("missing trade_post")?;
+    let tp_item = sim2.catalog.machine(tp_id).item;
+    let wm_pos = Pos::new(8, 2);
+    sim2.world.ghosts.insert(
+        wm_pos,
+        crate::factory::world::GhostOp::BuildMachine {
+            kind: wm_id,
+            recipe: None,
+            target_ore: None,
+        },
+    );
+    sim2.world.record_ghost_pos(wm_pos);
+    // Give Isako `4× wood_plank` + `1× trade_post` so `windmill`'s BOM resolution
+    // immediately hits `sail_cloth` -> `trade_post` (the exact priority-deadlock trigger!).
+    let plank_item = sim2.catalog.wood_plank_item;
+    sim2.brain.workers[0].add_item(plank_item, 4);
+    *sim2.world.ledger.recipe_out.entry(plank_item).or_insert(0) += 4;
+    sim2.brain.workers[0].add_item(tp_item, 1);
+    *sim2.world.ledger.recipe_out.entry(tp_item).or_insert(0) += 1;
+
+    let mut ms2 = 0u64;
+    for _ in 0..80 {
+        ms2 += SIM_TICK_MS;
+        sim2.step(&SimInput {
+            viewport: (48, 34),
+            now_ms: ms2,
+            chat_rows: chat.clone(),
+            active: true,
+        });
+        sim2.world.assert_footprint_integrity(&sim2.catalog)?;
+    }
+    assert!(
+        sim2.world.machine_count(tp_id) >= 1,
+        "expected Isako to build Trade Post instead of freezing behind Windmill ghost"
+    );
+    sim2.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn workers_and_placements_avoid_recent_build_log_box() -> Result<(), String> {
+    use crate::factory::brain::Task;
+    use crate::factory::world::{DEFAULT_BUILD_LOG_FOOTER_H, compute_build_log_rect};
+
+    let mut sim = FactorySim::new(55, 64, 28).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    let expected_bl = compute_build_log_rect(64, 28, DEFAULT_BUILD_LOG_FOOTER_H);
+    assert_eq!(sim.world.zones.build_log, expected_bl);
+    let bl = expected_bl.ok_or("expected build_log on 64×28")?;
+
+    // Reject machine, floor pile, and tree placements inside `zones.build_log`.
+    let inside = Pos::new(bl.x + 1, bl.y + 1);
+    let crate_id = sim
+        .catalog
+        .machine_id("storage_crate")
+        .ok_or("missing storage_crate")?;
+    assert!(
+        !sim.world.can_place_machine(&sim.catalog, crate_id, inside),
+        "must reject machine placement inside zones.build_log"
+    );
+    assert_eq!(
+        sim.world.drop_floor_pile(inside, sim.catalog.coal_item, 4),
+        0,
+        "must reject FloorPile inside zones.build_log"
+    );
+    assert!(
+        !sim.world.plant_tree(inside),
+        "must reject tree planting inside zones.build_log"
+    );
+
+    // Walk Isako around `zones.build_log` from multiple opposite sides: NEVER enter `bl`!
+    let routes = [
+        (
+            Pos::new(bl.x.saturating_sub(2), bl.y + 2),
+            Pos::new(bl.x + 4, bl.y.saturating_sub(2)),
+        ),
+        (
+            Pos::new(bl.x + 4, bl.y.saturating_sub(2)),
+            Pos::new(bl.x.saturating_sub(2), bl.y + 2),
+        ),
+        (
+            Pos::new(bl.x + 3, bl.y.saturating_sub(1)),
+            Pos::new(bl.x + 3, bl.bottom()),
+        ),
+    ];
+    for (start, goal) in routes {
+        assert!(!bl.contains(start) && !bl.contains(goal));
+        sim.brain.workers[0].pos = start;
+        sim.brain.workers[0].stack.clear();
+        sim.brain.workers[0].stack.push(Task::MoveTo(goal));
+        let mut arrived = false;
+        for _ in 0..80 {
+            sim.step_one_tick(&chat);
+            let p = sim.brain.workers[0].pos;
+            assert!(
+                !bl.contains(p),
+                "worker stepped inside Recent build_log {bl:?} at {p:?} while routing {start:?} -> {goal:?}"
+            );
+            if p == goal {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(
+            arrived,
+            "worker failed to route around build_log {start:?} -> {goal:?}"
+        );
+    }
+
+    // Thin viewport to 48×24 and confirm `zones.build_log` updates to the 18×5 live-viewport box!
+    let out = sim.step(&SimInput {
+        viewport: (48, 24),
+        now_ms: SIM_TICK_MS,
+        chat_rows: chat,
+        active: true,
+    });
+    assert_eq!(
+        out.zones.build_log,
+        compute_build_log_rect(48, 24, DEFAULT_BUILD_LOG_FOOTER_H)
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn action_chain_reports_multistep_dependencies() -> Result<(), String> {
+    use crate::factory::brain::Task;
+
+    let mut sim = FactorySim::new(66, 64, 28).map_err(|e| e.0)?;
+    let wm_item = sim.catalog.item_id("windmill").ok_or("missing windmill")?;
+    let plank_item = sim.catalog.wood_plank_item;
+
+    // Multi-step chain: Windmill -> Wood Plank -> Chop Tree.
+    sim.brain.active_dep_chain = vec![wm_item, plank_item];
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::TendTree {
+        pos: Pos::new(8, 20),
+        plant: false,
+        ticks_left: 4,
+    });
+    sim.brain.workers[0]
+        .stack
+        .push(Task::MoveTo(Pos::new(8, 20)));
+    let chain = sim.action_chain();
+    assert_eq!(chain, "Windmill Sail › Wood Plank › Chop Tree");
+    assert_eq!(sim.snapshot_view().action_chain, chain);
+
+    // Mining chain deduplicates trailing raw ore cleanly.
+    let smelter_item = sim
+        .catalog
+        .item_id("burner_smelter")
+        .ok_or("missing burner_smelter")?;
+    let iron_ore = sim.catalog.item_id("iron_ore").ok_or("missing iron_ore")?;
+    sim.brain.active_dep_chain = vec![smelter_item, iron_ore];
+    sim.brain.workers[0].stack.clear();
+    sim.brain.workers[0].stack.push(Task::MineChat {
+        target_ore: Some(iron_ore),
+        ores_needed: 6,
+        ticks_budget: 80,
+        cooldown: 0,
+    });
+    assert_eq!(sim.action_chain(), "Burner Smelter › Mine Chat (Iron Ore)");
+    Ok(())
+}
