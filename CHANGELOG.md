@@ -61,6 +61,16 @@ Add new days at the top. Add new entries at the bottom of existing days.
   "Hand Auger (0%)". Workshops where she already has will pick up again.
 - Fixed: Osaka's shelf no longer stays hidden after a window resize because of
   text she had moved earlier; the text goes back where it came from.
+- Changed: Isako now does what she feels like, within reason. She weighs what
+  the workshop needs against how much she likes the work and how bored of it she
+  is, so new machines excite her, she switches between parts, and sooner or later
+  a swim wins. She is a little less productive for it.
+- Changed: Isako digs coal and leaves it in a pile by the chat; carrying it to the
+  furnaces is the Mojos' job. If they leave one cold for too long she does it
+  herself, grudgingly.
+- Changed: The Mojos are much more useful. They keep the furnaces lit, bring
+  Isako parts for what she is making, clear finished goods out of machines, and
+  no longer both run for the same thing.
 
 ## 2026-12-23
 

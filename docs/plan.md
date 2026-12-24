@@ -4233,6 +4233,13 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   **Open:** with no chat at all she stalls at the Gantry (69%), waiting for
   copper ore the west seam doesn't have. The design's answer, sifting stone in
   the Crusher (`sift_copper`), exists as a recipe but nothing makes her use it.
+  The user is fine with that: there's always some chat.
+- **Isako's chores and useful Mojos (2026-12-24, 0 protocol bump,
+  `TRACE_FORMAT_VERSION` 8):** weighed choice of task with boredom
+  (`factory/chores.rs`), the coal heap by the chat, Mojos that share out fuelling
+  and hauling. In 12-hour simulations of five workshops, furnaces with ore were
+  lit about 100% of the time, time off was 7–16% from the second hour on, and the
+  Gantry project was at 22–59% after 12 hours, against 44–77% before.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

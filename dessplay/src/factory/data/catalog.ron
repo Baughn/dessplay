@@ -791,6 +791,11 @@
             "Pockets full. Leaving a neat pile on the floor.",
             "Storage overflow. Floor stash it is.",
         ]),
+        (event: CoalHeap, lines: [
+            "Coal's here. Carrying it is a Mojo job.",
+            "One pile of coal. My part's done.",
+            "Mojos! Furnace duty. I dig, you carry.",
+        ]),
         (event: SlowHandCraft, lines: [
             "Hand-crafting at the bench... slow and tedious.",
             "Bench work again. My wrists aren't hydraulic.",

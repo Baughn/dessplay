@@ -6842,3 +6842,27 @@ only re-checked against protected panes. A resize could then bring the shelf
 the text went back. The per-frame check now uses the same kept-out runs as the
 pull. The things she makes already did, and a resize clears them anyway.
 Found by `long_visits_with_a_shelf_and_the_chat_over_a_nook_never_touch_what_is_protected`.
+
+## Isako does what she feels like, and Mojos carry the coal (2026-12-24)
+
+Rule: the v2 proposal, §4.
+
+- **Weighed, not scripted** (user's design). Her tasks were a fixed list, so a
+  swim only happened with nothing left to do, which with a project open was never.
+  "She's twelve; she's not going to do everything perfectly": slower progress is
+  accepted.
+- **Diminishing returns three times over**: in stock, in liking, in freshness.
+  Each project part is its own chore, so she varies them instead of making one
+  part for hours.
+- **Why the Mojos never carried coal before:** they only took what was above the
+  reserve of 16, which was never reached, and only within 12 tiles of Isako. Fuel
+  is what that reserve is *for*, so they now take any coal, and the leash is gone.
+- **The heap is a marked place**, not "any coal on the floor", so tidying can tell
+  it from litter.
+- **Claims are read off the other workers' tasks**, not stored. A stored claim can
+  outlive the job it was for.
+- **Mojos leave goods nobody is short of in the machine.** When they cleared every
+  press at once, all ingots became sheets, Isako never got a plain ingot, and the
+  workshop stood still.
+- **Isako still lights a furnace in the end**, or two distracted Mojos could stop
+  the workshop.

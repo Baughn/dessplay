@@ -438,11 +438,13 @@ fn port_alignment_invariants_for_shafts_and_belts() -> Result<(), String> {
                 continue;
             };
             let ext_kinetic = sim.world.cell(ext).map(|c| c.kinetic);
+            // Either built there, or still chalked out for Isako to get to.
             assert!(
-                matches!(
-                    ext_kinetic,
-                    Some(crate::factory::world::KineticTile::Shaft { .. })
-                ),
+                sim.world.kinetic_ghosts.contains_key(&ext)
+                    || matches!(
+                        ext_kinetic,
+                        Some(crate::factory::world::KineticTile::Shaft { .. })
+                    ),
                 "({w}x{h}) machine '{}' at {:?} must attach kinetic shaft at declared kinetic_port {:?} -> {:?}, got {:?}",
                 def.slug,
                 m.pos,
@@ -1668,8 +1670,9 @@ fn backed_up_smelter_is_not_fed_while_downstream_press_is_blocked() -> Result<()
     // Prevent director from spawning new blueprints so we test pure gofer/relief behavior.
     sim.world.unlocked_machines.clear();
 
+    // Whoever gets round to it: that needn't be Isako, nor right away.
     let mut press_drained = false;
-    for _ in 0..45 {
+    for _ in 0..600 {
         sim.step_one_tick(&[]);
         sim.assert_conservation().map_err(|e| e.to_string())?;
         let press_out = sim
@@ -1689,7 +1692,7 @@ fn backed_up_smelter_is_not_fed_while_downstream_press_is_blocked() -> Result<()
             .ok_or("smelter vanished")?;
         assert!(
             smelter.fuel_qty == 0 && smelter.inputs.is_empty(),
-            "Isako fed backed-up Smelter (fuel={}, inputs={:?}) while downstream Press was blocked with {press_out} sheets!",
+            "somebody fed the backed-up Smelter (fuel={}, inputs={:?}) while downstream Press was blocked with {press_out} sheets!",
             smelter.fuel_qty,
             smelter.inputs
         );
@@ -1697,7 +1700,7 @@ fn backed_up_smelter_is_not_fed_while_downstream_press_is_blocked() -> Result<()
 
     assert!(
         press_drained,
-        "expected Isako to relieve/drain blocked downstream Press outputs"
+        "nobody relieved the blocked downstream Press"
     );
     Ok(())
 }
@@ -4122,5 +4125,201 @@ fn overflowing_dock_machines_stay_near_the_dock() -> Result<(), String> {
         spots.iter().all(|p| p.x > 78 / 2),
         "crates strayed from the dock: {spots:?}"
     );
+    Ok(())
+}
+
+/// A workshop with a smelter full of ore and no fuel, `coal` in a pile out by the
+/// chat, and Isako having a long rest at home.
+fn cold_smelter(coal: u32) -> Result<(FactorySim, u32), String> {
+    let mut sim = FactorySim::new(9, 78, 34).map_err(|e| e.0)?;
+    let smelter = sim.catalog.machine_id("burner_smelter").ok_or("smelter")?;
+    let smelter_item = sim.catalog.machine(smelter).item;
+    let iron = sim.catalog.item_id("iron_ore").ok_or("iron")?;
+    let recipe = sim
+        .catalog
+        .recipes
+        .iter()
+        .find(|r| r.slug == "smelt_iron_raw")
+        .map(|r| r.id);
+    let uid = sim
+        .world
+        .place_machine_raw(&sim.catalog, smelter, Pos::new(30, 12), recipe, None)
+        .ok_or("no space for the smelter")?;
+    let coal_item = sim.catalog.coal_item;
+    let dropped = sim.world.drop_floor_pile(Pos::new(3, 8), coal_item, coal);
+    assert_eq!(dropped, coal);
+    if let Some(m) = sim.world.machines.get_mut(&uid) {
+        m.inputs.insert(iron, 16);
+    }
+    *sim.world.ledger.recipe_out.entry(smelter_item).or_insert(0) += 1;
+    *sim.world.ledger.mined.entry(coal_item).or_insert(0) += u64::from(coal);
+    *sim.world.ledger.mined.entry(iron).or_insert(0) += 16;
+    let home = sim.world.workbench_pos(&sim.catalog);
+    sim.brain.workers[0].pos = home;
+    sim.brain.workers[0].stack = vec![crate::factory::brain::Task::Rest {
+        pos: home,
+        bark: None,
+        ticks_left: 5_000,
+    }];
+    Ok((sim, uid))
+}
+
+/// Keeping the furnaces lit is the Mojos' job, wherever Isako is and however little
+/// coal there is.
+#[test]
+fn mojos_carry_coal_from_the_chat_to_a_cold_smelter() -> Result<(), String> {
+    let (mut sim, uid) = cold_smelter(4)?;
+    for _ in 0..1_500 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.machines[&uid].outputs.values().sum::<u32>() > 0 {
+            return Ok(());
+        }
+    }
+    Err("the smelter was never lit".to_string())
+}
+
+/// If the Mojos can't be bothered either, Isako does get up and light it herself.
+#[test]
+fn isako_lights_a_cold_smelter_once_her_patience_runs_out() -> Result<(), String> {
+    let (mut sim, uid) = cold_smelter(8)?;
+    sim.brain.workers[0].stack.clear();
+    for mojo in &mut sim.brain.workers[1..] {
+        mojo.stack = vec![crate::factory::brain::Task::Rest {
+            pos: mojo.pos,
+            bark: None,
+            ticks_left: 60_000,
+        }];
+    }
+    for tick in 0..14_400 {
+        sim.step_one_tick(&[]);
+        let m = &sim.world.machines[&uid];
+        if m.fuel_qty > 0 || m.fuel_ticks_left > 0 {
+            assert!(tick > 400, "that's the Mojos' job: gave in at tick {tick}");
+            return Ok(());
+        }
+    }
+    Err("an hour in the cold".to_string())
+}
+
+/// Two Mojos never set out for the same single thing on the floor.
+#[test]
+fn mojos_split_the_work_between_them() -> Result<(), String> {
+    use crate::factory::brain::Task;
+    let (mut sim, _) = cold_smelter(1)?;
+    let leather = sim.catalog.leather_item;
+    for pos in [Pos::new(20, 14), Pos::new(24, 20)] {
+        assert_eq!(sim.world.drop_floor_pile(pos, leather, 1), 1);
+        *sim.world.ledger.depot_imported.entry(leather).or_insert(0) += 1;
+    }
+    let mut hauls = 0;
+    for _ in 0..2_000 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let from: Vec<Pos> = sim.brain.workers[1..]
+            .iter()
+            .filter_map(|w| match w.stack.as_slice() {
+                [
+                    _,
+                    _,
+                    Task::Transfer {
+                        machine_uid: None, ..
+                    },
+                    Task::MoveTo(pile),
+                ] => Some(*pile),
+                _ => None,
+            })
+            .collect();
+        hauls = hauls.max(from.len());
+        assert!(
+            from.len() < 2 || from[0] != from[1],
+            "both are off to {:?}",
+            from[0]
+        );
+    }
+    assert_eq!(hauls, 2, "the Mojos never worked at the same time");
+    assert_eq!(sim.world.floor_pile_count(), 0, "something was left lying");
+    Ok(())
+}
+
+/// Isako leaves coal by the chat, where it stays until a furnace needs it.
+#[test]
+fn isako_piles_up_coal_by_the_chat_and_nobody_tidies_it_away() -> Result<(), String> {
+    use crate::factory::chores::Chore;
+    let (mut sim, uid) = cold_smelter(1)?;
+    let coal = sim.catalog.coal_item;
+    // Nothing to burn it on: the furnace is full.
+    if let Some(m) = sim.world.machines.get_mut(&uid) {
+        m.fuel_item = Some(coal);
+        m.fuel_qty = 100;
+        m.inputs.clear();
+    }
+    sim.world.take_floor_pile(Pos::new(3, 8), coal, 1);
+    sim.brain.workers[0].stack.clear();
+    let mut heaped_at = None;
+    for tick in 0..2_400u32 {
+        sim.step_one_tick(&[]);
+        let heap = sim.world.coal_heap.and_then(|p| {
+            sim.world
+                .floor_piles()
+                .find(|&(at, item, _)| at == p && item == coal)
+        });
+        match (heap, heaped_at) {
+            (Some((pos, _, qty)), None) => {
+                assert!(pos.x <= 13, "that's not by the chat: {pos:?}");
+                assert!(qty >= 4, "only {qty}");
+                heaped_at = Some(tick);
+            }
+            (None, Some(since)) => {
+                return Err(format!("the heap from tick {since} was gone by {tick}"));
+            }
+            _ => {}
+        }
+        if heaped_at.is_none() {
+            assert!(
+                !matches!(sim.brain.whims.doing, Some(Chore::Tidy)),
+                "tidying before there's any coal"
+            );
+        }
+    }
+    heaped_at.map(|_| ()).ok_or("no coal heap".to_string())
+}
+
+/// She's twelve. With a project waiting for parts, she still goes for a swim now and
+/// then, and still gets most of the evening's work done.
+#[test]
+fn isako_takes_time_off_with_work_left_to_do() -> Result<(), String> {
+    use crate::factory::chores::Chore;
+    for (seed, w, h) in [(42, 78, 34), (1234, 48, 24)] {
+        let mut sim = FactorySim::new(seed, w, h).map_err(|e| e.0)?;
+        let (mut swims, mut off, mut last) = (0u32, 0u32, None);
+        let ticks = 3 * 14_400u32;
+        let mut chat = Vec::new();
+        for tick in 0..ticks {
+            if tick % 180 == 0 {
+                chat = evening_chat(u64::from(tick));
+                sim.quarry.sync_rows(&chat);
+            }
+            sim.step_one_tick(&chat);
+            let doing = sim.brain.whims.doing;
+            if doing != last && doing == Some(Chore::Swim) && sim.world.macro_project.is_some() {
+                swims += 1;
+            }
+            last = doing;
+            off += u32::from(doing.is_some_and(Chore::is_leisure));
+        }
+        let saved = sim.save_base64().map_err(|e| e.to_string())?;
+        let restored =
+            FactorySim::restore_base64(&saved, sim.catalog.clone()).map_err(|e| e.to_string())?;
+        assert_eq!(restored.brain.whims.bored, sim.brain.whims.bored);
+        assert_eq!(restored.brain.whims.doing, sim.brain.whims.doing);
+        assert_eq!(restored.world.coal_heap, sim.world.coal_heap);
+        assert!(swims >= 3, "({w}x{h}) only {swims} swims in 3 hours");
+        assert!(
+            off < ticks * 3 / 10,
+            "({w}x{h}) took {}% of the time off",
+            off * 100 / ticks
+        );
+    }
     Ok(())
 }

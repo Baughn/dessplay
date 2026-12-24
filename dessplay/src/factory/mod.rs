@@ -8,6 +8,7 @@
 pub mod brain;
 pub mod catalog;
 pub mod chat_mine;
+pub mod chores;
 pub mod depot;
 pub mod layout;
 pub mod persist;

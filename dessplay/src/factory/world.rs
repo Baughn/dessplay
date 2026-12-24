@@ -713,6 +713,9 @@ pub struct World {
     pub mojo_tier: MojoTier,
     /// Active multi-night background project escrow.
     pub macro_project: Option<ProjectEscrow>,
+    /// Where Isako leaves coal for the Mojos, next to the chat.
+    #[serde(default)]
+    pub coal_heap: Option<Pos>,
     /// Current Isako focus speed multiplier in Q8 (`256 = 1.0×` baseline, never `< 256`).
     pub focus_q8: u16,
     /// Remaining ticks on active provision focus buff.
@@ -760,6 +763,7 @@ impl World {
             completed_milestones: BTreeSet::new(),
             mojo_tier: MojoTier::Dumb,
             macro_project: None,
+            coal_heap: None,
             focus_q8: 256,
             focus_buff_ticks: 0,
             active_provision_name: None,
@@ -1507,7 +1511,8 @@ impl World {
         if self.zones.hud.is_some_and(|bl| bl.contains(pos)) {
             return 0;
         }
-        let current_piles = self.floor_pile_count();
+        let may_start_pile =
+            self.floor_pile_count() < MAX_FLOOR_PILES || self.coal_heap == Some(pos);
         let Some(c) = self.cell_mut(pos) else {
             return 0;
         };
@@ -1520,7 +1525,7 @@ impl World {
                 *count += add;
                 add
             }
-            SurfaceTile::Empty | SurfaceTile::Grass if current_piles < MAX_FLOOR_PILES => {
+            SurfaceTile::Empty | SurfaceTile::Grass if may_start_pile => {
                 let add = qty.min(FLOOR_PILE_CAP);
                 c.surface = SurfaceTile::FloorPile { item, count: add };
                 add
@@ -1572,20 +1577,43 @@ impl World {
         None
     }
 
-    /// Find any existing [`SurfaceTile::FloorPile`], returning `(pos, item, count)`.
-    pub fn find_any_floor_pile(&self) -> Option<(Pos, ItemId, u32)> {
-        for y in 1..self.height {
-            for x in 0..self.width {
-                let p = Pos::new(x, y);
-                if let Some(SurfaceTile::FloorPile { item, count }) =
-                    self.cell(p).map(|c| c.surface)
-                    && count > 0
-                {
-                    return Some((p, item, count));
-                }
-            }
+    /// Every [`SurfaceTile::FloorPile`] as `(pos, item, count)`, top to bottom.
+    pub fn floor_piles(&self) -> impl Iterator<Item = (Pos, ItemId, u32)> + '_ {
+        (1..self.height)
+            .flat_map(move |y| (0..self.width).map(move |x| Pos::new(x, y)))
+            .filter_map(|p| match self.cell(p)?.surface {
+                SurfaceTile::FloorPile { item, count } if count > 0 => Some((p, item, count)),
+                _ => None,
+            })
+    }
+
+    /// Floor piles that should be tidied away: all but the coal heap.
+    pub fn litter(&self) -> impl Iterator<Item = (Pos, ItemId, u32)> + '_ {
+        self.floor_piles()
+            .filter(|&(p, _, _)| self.coal_heap != Some(p))
+    }
+
+    /// Where the coal heap is, or should go: on open floor by the chat, as near the
+    /// rows Isako mines as possible. It only moves if something else takes its place.
+    pub fn coal_heap_spot(&self, coal: ItemId) -> Option<Pos> {
+        let usable = |p: Pos| match self.cell(p).map(|c| c.surface) {
+            Some(SurfaceTile::Empty | SurfaceTile::Grass) => !self.ghosts.contains_key(&p),
+            Some(SurfaceTile::FloorPile { item, .. }) => item == coal,
+            _ => false,
+        };
+        if let Some(p) = self.coal_heap.filter(|&p| usable(p)) {
+            return Some(p);
         }
-        None
+        let (w, h) = self.active_bounds();
+        let seam = Pos::new(1, (h / 6).max(1));
+        (1..h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H))
+            .flat_map(|y| (0..(w / 6).max(3)).map(move |x| Pos::new(x, y)))
+            .filter(|&p| {
+                usable(p)
+                    && !self.zones.living.contains(p)
+                    && !self.zones.hud.is_some_and(|hud| hud.contains(p))
+            })
+            .min_by_key(|&p| (p.manhattan(seam), p))
     }
 
     /// Choose a tidy open floor tile (or existing same-item pile with headroom)

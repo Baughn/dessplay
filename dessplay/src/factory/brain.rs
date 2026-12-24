@@ -13,6 +13,7 @@ use crate::factory::catalog::{
     PortIo, PropId, RecipeId,
 };
 use crate::factory::chat_mine::{ChatQuarry, ChatScanRow};
+use crate::factory::chores::{Chore, Whims, diminishing};
 use crate::factory::layout::{
     PlannedNet, PlannedNode, plan_blueprint, repair_disconnected_kinetics,
 };
@@ -173,6 +174,13 @@ pub const POCKET_ITEMS: u32 = 16;
 /// She only drops things on the floor when real storage is further away than this.
 const FAR_FROM_STORAGE: u16 = 20;
 
+/// How long Isako leaves a cold furnace to the Mojos before she sees to it herself.
+const PATIENCE_TICKS: u64 = 480;
+/// The Mojos keep this much coal in every furnace.
+const STOKED: u32 = 4;
+/// Isako stops digging coal when there is this much lying about.
+const PLENTY_OF_COAL: u64 = 24;
+
 /// Where something is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
@@ -271,6 +279,12 @@ pub struct Brain {
     /// recipes take: not to be left on the floor, nor swept into the project.
     #[serde(default)]
     pub wanted: BTreeMap<ItemId, u32>,
+    /// What Isako is doing, and what she is tired of doing.
+    #[serde(default)]
+    pub whims: Whims,
+    /// Furnaces that have gone out, and since when.
+    #[serde(default)]
+    pub cold_since: BTreeMap<u32, u64>,
 }
 
 impl Brain {
@@ -325,6 +339,8 @@ impl Brain {
             depot_export_accum: 0,
             active_dep_chain: Vec::new(),
             wanted: BTreeMap::new(),
+            whims: Whims::default(),
+            cold_since: BTreeMap::new(),
         }
     }
 
@@ -590,6 +606,13 @@ impl Brain {
         {
             self.run_director(catalog, world, depot);
             self.last_director_tick = world.tick;
+        }
+
+        self.whims.tick(world.tick);
+        self.cold_since
+            .retain(|uid, _| world.machines.get(uid).is_some_and(|m| is_cold(catalog, m)));
+        for m in world.machines.values().filter(|m| is_cold(catalog, m)) {
+            self.cold_since.entry(m.uid).or_insert(world.tick);
         }
 
         // Assign tasks to any idle worker in the unified pool (Isako first, then Mojos).
@@ -1293,7 +1316,10 @@ impl Brain {
         base.saturating_add(in_sum).saturating_mul(u64::from(qty))
     }
 
-    /// Assign the next concrete reactive task stack for Isako (`workers[0]`).
+    /// Decide what Isako does next, and queue the first steps of it.
+    ///
+    /// Two things aren't up for debate: emptying overfull pockets, and clearing
+    /// machines out of a workshop that got smaller. Everything else is weighed.
     fn assign_isako_task(&mut self, catalog: &Catalog, world: &mut World) {
         self.active_dep_chain.clear();
         // Pockets fuller than they should be (from a save older than the limit): put it
@@ -1305,23 +1331,139 @@ impl Brain {
                 return;
             }
         }
-        // 0. Timber Grove upkeep: plant seeds early until grove has >= 3 trees, and
-        //    harvest mature trees when lumber is needed!
-        let has_press = catalog
-            .machine_id("mechanical_press")
-            .is_some_and(|p| world.machine_count(p) > 0);
-        let has_urgent_ghost = world
+        let evacuating = world
             .ghosts
             .values()
-            .chain(world.kinetic_ghosts.values())
-            .any(|g| g.build_priority(catalog) <= 4);
-        let has_blocked_machine = world.machines.values().any(|m| m.blocked_ticks > 0);
-        let isako_pos = self.workers[0].pos;
+            .any(|g| matches!(g, GhostOp::DeconstructSurface));
+        if evacuating && self.start_chore(Chore::Build, catalog, world) {
+            self.whims.doing = Some(Chore::Build);
+            return;
+        }
+
+        self.chalk_out_bridge(catalog, world);
+        let mut options: Vec<(u64, Chore)> = self
+            .chores(catalog, world)
+            .into_iter()
+            .map(|(chore, worth)| (self.whims.appeal(chore, worth), chore))
+            .collect();
+        options.sort_by_key(|&(appeal, _)| std::cmp::Reverse(appeal));
+        for (appeal, chore) in options {
+            self.active_dep_chain.clear();
+            self.whims.under_way = true;
+            if self.start_chore(chore, catalog, world) && !self.workers[0].stack.is_empty() {
+                if self.whims.doing != Some(chore) {
+                    tracing::debug!(?chore, appeal, "isako: changed her mind");
+                    self.whims.doing = Some(chore);
+                }
+                return;
+            }
+        }
+        self.whims.under_way = false;
+    }
+
+    /// Everything Isako could do now, and what it is worth to the workshop.
+    fn chores(&self, catalog: &Catalog, world: &World) -> Vec<(Chore, u64)> {
+        let mut chores = Vec::new();
+        let has = |slug: &str| {
+            catalog
+                .machine_id(slug)
+                .is_some_and(|m| world.machine_count(m) > 0)
+        };
+        let ghosts = || world.ghosts.values().chain(world.kinetic_ghosts.values());
+        if let Some(priority) = ghosts().map(|g| g.build_priority(catalog)).min() {
+            let new = ghosts().any(|g| {
+                matches!(g, GhostOp::BuildMachine { kind, .. } if world.machine_count(*kind) == 0)
+            });
+            let worth = if priority <= 4 { 1_000 } else { 600 };
+            chores.push((Chore::Build, if new { worth * 3 / 2 } else { worth }));
+        }
+        if has("mechanical_press") && world.living_props.len() < 3 {
+            chores.push((Chore::Furnish, 700));
+        }
+        let trees = world.tree_count() as u64;
+        let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
+        let mut grove = 0;
+        if trees < 8 && self.at_bench(catalog, world, catalog.tree_seed_item) > 0 {
+            grove = diminishing(900, 4, trees);
+        }
+        if logs < 24 && world.find_mature_tree().is_some() {
+            grove = grove.max(diminishing(700, 8, logs));
+        }
+        chores.push((Chore::Grove, grove));
+        if world.focus_buff_ticks == 0 {
+            chores.push((Chore::Snack, 350));
+        }
+        chores.push((Chore::Trade, 250));
+        if let Some(project) = &world.macro_project {
+            for &item in project.required.keys() {
+                if project.remaining(item) > 0 {
+                    chores.push((Chore::Project(item), 500));
+                }
+            }
+        }
+        let burners = world
+            .machines
+            .values()
+            .any(|m| catalog.machine(m.kind).fuel_tag);
+        let coal = self.coal_lying_about(catalog, world);
+        if burners && coal < PLENTY_OF_COAL {
+            chores.push((Chore::Coal, diminishing(900, 4, coal)));
+        }
+        // A furnace the Mojos leave cold gets on her nerves, more and more.
+        let cold = self
+            .cold_since
+            .values()
+            .map(|&since| world.tick.saturating_sub(since))
+            .max()
+            .unwrap_or(0);
+        let nagging = cold.saturating_sub(PATIENCE_TICKS).min(8_000);
+        chores.push((Chore::Tend, 250 + nagging));
+        chores.push((Chore::Tidy, 100));
+        if world.find_swim_water_tile().is_some() {
+            chores.push((Chore::Swim, 350));
+        }
+        chores.push((Chore::Loaf, 60));
+        chores.retain(|&(_, worth)| worth > 0);
+        chores
+    }
+
+    /// Coal anyone could take to a furnace: not what Isako has in her pockets.
+    fn coal_lying_about(&self, catalog: &Catalog, world: &World) -> u64 {
+        total_available_stock(catalog, world, &self.workers, catalog.coal_item)
+            .saturating_sub(u64::from(self.workers[0].count(catalog.coal_item)))
+    }
+
+    /// Whether Isako can leave lighting this furnace to the Mojos.
+    fn mojos_will_stoke(&self, world: &World, uid: u32) -> bool {
+        let waited = self
+            .cold_since
+            .get(&uid)
+            .map_or(0, |&since| world.tick.saturating_sub(since));
+        self.workers.len() > 1 && waited < PATIENCE_TICKS
+    }
+
+    /// Queue the first steps of `chore`. Returns `false` if there is nothing to do.
+    fn start_chore(&mut self, chore: Chore, catalog: &Catalog, world: &mut World) -> bool {
+        match chore {
+            Chore::Build => self.start_building(catalog, world),
+            Chore::Furnish => self.start_furnishing(catalog, world),
+            Chore::Grove => self.start_grove_work(catalog, world),
+            Chore::Snack => self.start_snack(catalog, world),
+            Chore::Trade => self.start_selling(catalog, world),
+            Chore::Project(item) => self.start_project_part(catalog, world, item),
+            Chore::Coal => self.start_coal(catalog, world),
+            Chore::Tend => self.push_gofer_hungry_machine(catalog, world),
+            Chore::Tidy => self.start_tidying(catalog, world),
+            Chore::Swim => self.start_swim(world),
+            Chore::Loaf => self.start_loafing(catalog, world),
+        }
+    }
+
+    /// Plant seeds, or fell a grown tree when lumber is low.
+    fn start_grove_work(&mut self, catalog: &Catalog, world: &mut World) -> bool {
         let seed = catalog.tree_seed_item;
         if world.tree_count() < 8
             && self.workers[0].count(seed) == 0
-            && !has_urgent_ghost
-            && !has_blocked_machine
             && world.alcove_stock(catalog, seed) > 0
             && world.find_grove_plant_pos().is_some()
         {
@@ -1329,7 +1471,7 @@ impl Brain {
                 .alcove_stock(catalog, seed)
                 .min(8 - world.tree_count() as u32);
             if self.push_fetch_from_alcove(catalog, world, seed, seeds) {
-                return;
+                return true;
             }
         }
         if world.tree_count() < 8
@@ -1343,15 +1485,13 @@ impl Brain {
                 ticks_left: 2,
             });
             w.stack.push(Task::MoveTo(plant_pos));
-            return;
+            return true;
         }
-        if !has_urgent_ghost
-            && !has_blocked_machine
-            && total_available_stock(catalog, world, &self.workers, catalog.wood_log_item) < 24
+        if total_available_stock(catalog, world, &self.workers, catalog.wood_log_item) < 24
             && let Some(mature_pos) = world.find_mature_tree()
         {
             if self.make_room(catalog, world, catalog.wood_log_item, 4) {
-                return;
+                return true;
             }
             let w = &mut self.workers[0];
             w.stack.push(Task::TendTree {
@@ -1360,11 +1500,13 @@ impl Brain {
                 ticks_left: 4,
             });
             w.stack.push(Task::MoveTo(mature_pos));
-            return;
+            return true;
         }
+        false
+    }
 
-        // 0b. Active Provisions consumption: step inside `zones.living` to enjoy held
-        //     provisions, or order affordable coffee/tea/ramen from Trade Post when idle!
+    /// Enjoy a provision in the Living Space, or order one if she can afford it.
+    fn start_snack(&mut self, catalog: &Catalog, world: &mut World) -> bool {
         if world.focus_buff_ticks == 0
             && let Some(prov_item) = catalog
                 .items
@@ -1380,7 +1522,7 @@ impl Brain {
                 && !world.zones.living.contains(self.workers[0].pos)
             {
                 self.workers[0].stack.push(Task::MoveTo(rest_pos));
-                return;
+                return true;
             }
             self.consume_provision(catalog, world, prov_item);
             self.workers[0].stack.push(Task::Rest {
@@ -1388,11 +1530,9 @@ impl Brain {
                 bark: None,
                 ticks_left: 4,
             });
-            return;
+            return true;
         }
-        if !has_urgent_ghost
-            && !has_blocked_machine
-            && world.focus_buff_ticks == 0
+        if world.focus_buff_ticks == 0
             && self.workers[0].count(catalog.credit_item) >= 35
             && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
             && let Some(order_r) = best_affordable_provision_recipe(
@@ -1408,72 +1548,76 @@ impl Brain {
                 buy_recipe: Some(order_r),
             });
             w.stack.push(Task::MoveTo(post_pos));
-            return;
+            return true;
         }
+        false
+    }
 
-        // 0c. Marginal-scarcity surplus selling: once grove is healthy (`>= 3` trees)
-        //     and Trade Post exists, sell overgrown seeds / surplus tradeables whose
-        //     `export_value * credit_mv > marginal_value(item)`!
-        if !has_urgent_ghost
-            && !has_blocked_machine
-            && let Some((post_uid, post_pos)) = find_trade_post(catalog, world)
-            && let Some((sell_id, sell_qty)) = pick_surplus_to_sell(catalog, world, &self.workers)
-        {
-            if self.workers[0].count(sell_id) < sell_qty {
-                self.push_fetch_from_alcove(catalog, world, sell_id, sell_qty);
-                return;
+    /// Sell what the workshop has too much of.
+    fn start_selling(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some((post_uid, post_pos)) = find_trade_post(catalog, world) else {
+            return false;
+        };
+        let Some((sell_id, sell_qty)) = pick_surplus_to_sell(catalog, world, &self.workers) else {
+            return false;
+        };
+        if self.workers[0].count(sell_id) < sell_qty {
+            return self.push_fetch_from_alcove(catalog, world, sell_id, sell_qty);
+        }
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Trade {
+            post_uid,
+            sell_item: Some((sell_id, sell_qty)),
+            buy_recipe: None,
+        });
+        w.stack.push(Task::MoveTo(post_pos));
+        true
+    }
+
+    /// Make and put up something cheap and homely.
+    fn start_furnishing(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some(prop_id) = next_affordable_living_prop(catalog, world) else {
+            return false;
+        };
+        let prop_item = catalog.prop(prop_id).item;
+        if self.at_bench(catalog, world, prop_item) >= 1 {
+            let target =
+                living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
+            self.take_at_bench(catalog, world, prop_item, 1);
+            let slot = catalog.prop(prop_id).slot;
+            if let Some(old) = world.living_props.insert(slot, prop_id) {
+                world.store_in_alcove(catalog, catalog.prop(old).item, 1);
             }
+            world.record_build(catalog.item(prop_item).name.clone(), false);
             let w = &mut self.workers[0];
-            w.stack.push(Task::Trade {
-                post_uid,
-                sell_item: Some((sell_id, sell_qty)),
-                buy_recipe: None,
+            w.stack.push(Task::Rest {
+                pos: target,
+                bark: Some(if catalog.prop(prop_id).slug == "pointless_bookshelf" {
+                    BarkEvent::BookshelfVanity
+                } else {
+                    BarkEvent::SanctumNominal
+                }),
+                ticks_left: 4,
             });
-            w.stack.push(Task::MoveTo(post_pos));
-            return;
+            w.stack.push(Task::MoveTo(target));
+            return true;
         }
+        self.resolve(catalog, world, prop_item, 1, Need::AtBench)
+    }
 
-        // 1. Cheap Night-1 makeshift Living Space props (install right after Press so the
-        //    alcove visibly warms up on Night 1 without blocking emergency/power/machine ghosts!).
+    /// Chalk out a bridge over the river once there are planks to spare, so the far
+    /// bank is walkable.
+    fn chalk_out_bridge(&self, catalog: &Catalog, world: &mut World) {
+        let has_press = catalog
+            .machine_id("mechanical_press")
+            .is_some_and(|p| world.machine_count(p) > 0);
+        let has_urgent_ghost = world
+            .ghosts
+            .values()
+            .chain(world.kinetic_ghosts.values())
+            .any(|g| g.build_priority(catalog) <= 4);
         if has_press
             && !has_urgent_ghost
-            && !has_blocked_machine
-            && world.living_props.len() < 3
-            && let Some(prop_id) = next_affordable_living_prop(catalog, world)
-        {
-            let prop_item = catalog.prop(prop_id).item;
-            if self.at_bench(catalog, world, prop_item) >= 1 {
-                let target =
-                    living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
-                self.take_at_bench(catalog, world, prop_item, 1);
-                let slot = catalog.prop(prop_id).slot;
-                if let Some(old) = world.living_props.insert(slot, prop_id) {
-                    world.store_in_alcove(catalog, catalog.prop(old).item, 1);
-                }
-                world.record_build(catalog.item(prop_item).name.clone(), false);
-                let w = &mut self.workers[0];
-                w.stack.push(Task::Rest {
-                    pos: target,
-                    bark: Some(if catalog.prop(prop_id).slug == "pointless_bookshelf" {
-                        BarkEvent::BookshelfVanity
-                    } else {
-                        BarkEvent::SanctumNominal
-                    }),
-                    ticks_left: 4,
-                });
-                w.stack.push(Task::MoveTo(target));
-                return;
-            }
-            if self.resolve(catalog, world, prop_item, 1, Need::AtBench) {
-                return;
-            }
-        }
-
-        // 1a. Wooden Bridge over the bottom-left curved river: once Press is up and we
-        //     have spare planks (or bridges), span the river so the corner bank is walkable!
-        if has_press
-            && !has_urgent_ghost
-            && !has_blocked_machine
             && !world.has_bridge_or_ghost()
             && (self.at_bench(catalog, world, catalog.bridge_item) >= 2
                 || total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item)
@@ -1490,10 +1634,13 @@ impl Brain {
                 world.record_ghost_pos(p);
             }
         }
+    }
 
-        // 2. Execute highest-priority unreserved ghost across both surface & kinetic planes
-        //    (Deconstruct=0 -> DepotPort=1 -> Generator=2 -> Shaft=3 -> Machine=4 -> Belt=5),
-        //    iterating in priority order so an unresolvable/deferred ghost NEVER freezes Isako!
+    /// Execute the highest-priority unreserved ghost across both surface & kinetic planes
+    /// (Deconstruct=0 -> DepotPort=1 -> Generator=2 -> Shaft=3 -> Machine=4 -> Belt=5),
+    /// iterating in priority order so an unresolvable/deferred ghost NEVER freezes Isako!
+    fn start_building(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let isako_pos = self.workers[0].pos;
         let mut candidate_ghosts: Vec<(u8, u16, Pos, GhostOp)> = world
             .ghosts
             .iter()
@@ -1521,7 +1668,7 @@ impl Brain {
                         ticks_left: build_ticks,
                     });
                     w.stack.push(Task::MoveTo(gpos));
-                    return;
+                    return true;
                 }
                 _ => {
                     if let Some(req_item) = ghost.required_item(catalog) {
@@ -1533,112 +1680,131 @@ impl Brain {
                                 ticks_left: build_ticks,
                             });
                             w.stack.push(Task::MoveTo(gpos));
-                            return;
+                            return true;
                         }
                         self.active_dep_chain.clear();
                         if self.resolve(catalog, world, req_item, 1, Need::InHand)
                             && !self.workers[0].stack.is_empty()
                         {
-                            return;
+                            return true;
                         }
                     }
                 }
             }
         }
+        false
+    }
 
-        // 3. Feed active macro_project's most-needed remaining item!
-        if let Some((need_item, need_rem)) = world.macro_project.as_ref().and_then(|e| {
-            e.required
-                .keys()
-                .filter_map(|&id| {
-                    let rem = e.remaining(id);
-                    (rem > 0).then_some((id, rem))
-                })
-                .next()
-        }) {
-            // Projects are supplied from storage, so bring each batch to the alcove.
-            let batch = need_rem.min(4);
-            let carried = self.workers[0].count(need_item);
-            if carried >= batch {
-                self.push_store_in_alcove(catalog, world, &[(need_item, carried)]);
-                return;
-            }
-            let more = world.alcove_stock(catalog, need_item) + batch;
-            if self.resolve(catalog, world, need_item, more, Need::AtBench)
-                && !self.workers[0].stack.is_empty()
-            {
-                return;
-            }
+    /// Make a batch of `item` for the project, and bring it to the alcove, which is
+    /// where projects are supplied from.
+    fn start_project_part(&mut self, catalog: &Catalog, world: &mut World, item: ItemId) -> bool {
+        let Some(remaining) = world.macro_project.as_ref().map(|p| p.remaining(item)) else {
+            return false;
+        };
+        let batch = remaining.min(4);
+        let carried = self.workers[0].count(item);
+        if carried >= batch {
+            self.push_store_in_alcove(catalog, world, &[(item, carried)]);
+            self.whims.under_way = false;
+            return true;
         }
+        let more = world.alcove_stock(catalog, item) + batch;
+        self.resolve(catalog, world, item, more, Need::AtBench)
+    }
 
-        // 4. Otherwise tend any unbelted (NEEDS_GOFER) hungry machine, sweep FloorPiles
-        //    into StorageCrates once crates exist, or take a short Living break.
-        if self.push_gofer_hungry_machine(catalog, world) {
-            return;
+    /// Mine coal and leave it on the heap by the chat.
+    fn start_coal(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let coal = catalog.coal_item;
+        let load = 8;
+        if self.workers[0].count(coal) < 4 && self.make_room(catalog, world, coal, load) {
+            return true;
         }
-        if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
-            && let Some((crate_uid, crate_pos)) = world.storage_for(catalog, pile_item)
-        {
-            let take = pile_qty.min(POCKET_ITEMS);
-            if self.make_room(catalog, world, pile_item, take) {
-                return;
-            }
-            let take = take as i32;
-            let w = &mut self.workers[0];
-            w.stack.push(Task::Transfer {
-                machine_uid: Some(crate_uid),
-                item: pile_item,
-                delta: take,
-                as_fuel: false,
+        let heap = world.coal_heap_spot(coal);
+        if let Some(pos) = heap {
+            world.coal_heap = Some(pos);
+            self.push_put_down(None, pos, &[(coal, POCKET_ITEMS)]);
+        } else {
+            self.push_store_in_alcove(catalog, world, &[(coal, POCKET_ITEMS)]);
+        }
+        let w = &mut self.workers[0];
+        let held = w.count(coal);
+        if held < 4 {
+            w.stack.push(Task::MineChat {
+                target_ore: Some(coal),
+                ores_needed: (load - held) as u8,
+                ticks_budget: 160,
+                cooldown: 0,
             });
-            w.stack.push(Task::MoveTo(crate_pos));
-            w.stack.push(Task::Transfer {
-                machine_uid: None,
-                item: pile_item,
-                delta: -take,
-                as_fuel: false,
-            });
-            w.stack.push(Task::MoveTo(pile_pos));
-            return;
+            w.stack.push(Task::MoveTo(mining_pos(world)));
         }
+        self.whims.under_way = false;
+        !self.workers[0].stack.is_empty()
+    }
 
-        // Nothing left to do: empty her pockets before taking a break.
-        let held: Vec<(ItemId, u32)> = self.workers[0].pockets(catalog).collect();
-        if !held.is_empty() {
-            self.push_store_in_alcove(catalog, world, &held);
-            if !self.workers[0].stack.is_empty() {
-                return;
-            }
+    /// Put away the nearest thing lying about.
+    fn start_tidying(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let here = self.workers[0].pos;
+        let Some((pile_pos, item, qty)) = world
+            .litter()
+            .min_by_key(|&(p, _, _)| (p.manhattan(here), p))
+        else {
+            return false;
+        };
+        let Some((uid, pos)) = world.storage_for(catalog, item) else {
+            return false;
+        };
+        let take = qty.min(POCKET_ITEMS);
+        if self.make_room(catalog, world, item, take) {
+            return true;
         }
+        push_haul(
+            &mut self.workers[0],
+            (None, pile_pos),
+            (uid, pos),
+            item,
+            take,
+            false,
+        );
+        true
+    }
 
-        // Leisure swimming: when factory is humming smoothly in LifeAndUpkeep and a river
-        // water tile is reachable from a bank/bridge, ~30% chance to take a swim break!
-        if self.mode == DirectorMode::LifeAndUpkeep
-            && !has_urgent_ghost
-            && (world.tick / 12) % 10 < 3
-            && let Some(water_pos) = world.find_swim_water_tile()
-        {
-            self.workers[0].stack.push(Task::Rest {
-                pos: water_pos,
-                bark: Some(BarkEvent::RiverSwim),
-                ticks_left: 16,
-            });
-            if self.workers[0].pos != water_pos {
-                self.workers[0].stack.push(Task::MoveTo(water_pos));
-            }
-            return;
+    /// Go for a swim, if she can get to the water.
+    fn start_swim(&mut self, world: &World) -> bool {
+        let Some(water) = world.find_swim_water_tile() else {
+            return false;
+        };
+        let here = self.workers[0].pos;
+        if here != water && step_avoiding_obstacles(here, water, world).is_none() {
+            return false;
         }
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Rest {
+            pos: water,
+            bark: Some(BarkEvent::RiverSwim),
+            ticks_left: 60,
+        });
+        w.stack.push(Task::MoveTo(water));
+        self.whims.under_way = false;
+        true
+    }
 
+    /// Empty her pockets and laze about at home.
+    fn start_loafing(&mut self, catalog: &Catalog, world: &World) -> bool {
         let rest_pos =
             living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
-        self.workers[0].stack.push(Task::Rest {
+        let held: Vec<(ItemId, u32)> = self.workers[0].pockets(catalog).collect();
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Rest {
             pos: rest_pos,
             bark: Some(BarkEvent::SanctumNominal),
-            ticks_left: 12,
+            ticks_left: 24,
         });
-        if self.workers[0].pos != rest_pos {
-            self.workers[0].stack.push(Task::MoveTo(rest_pos));
+        w.stack.push(Task::MoveTo(rest_pos));
+        if !held.is_empty() {
+            self.push_store_in_alcove(catalog, world, &held);
         }
+        self.whims.under_way = false;
+        true
     }
 
     /// Start a new job: get `qty` of `item` to where it is needed.
@@ -1909,7 +2075,12 @@ impl Brain {
                 self.workers[0].stack.push(Task::MoveTo(need.pos));
                 return true;
             }
-            if need.needs_fuel {
+            // Coal must be there to be had, but carrying it is the Mojos' job.
+            let leave_it = need.needs_fuel && self.mojos_will_stoke(world, need.uid);
+            if leave_it && self.coal_lying_about(catalog, world) == 0 {
+                return self.start_coal(catalog, world);
+            }
+            if need.needs_fuel && !leave_it {
                 let burst = 4u32;
                 if self.workers[0].count(need.fuel_item) >= 1 {
                     let dep = self.workers[0].count(need.fuel_item).min(burst) as i32;
@@ -1953,6 +2124,10 @@ impl Brain {
                     Need::InHand,
                     visited,
                 );
+            }
+            if need.cold {
+                // She'll find something better to do than wait for a Mojo.
+                return false;
             }
             // Machine is already fed & actively crafting: brief wait nearby.
             self.workers[0].stack.push(Task::Rest {
@@ -2020,10 +2195,6 @@ impl Brain {
                 w.stack.push(Task::MoveTo(rock_pos));
                 return true;
             }
-            let mine_pos = Pos::new(
-                1.min(world.width.saturating_sub(1)),
-                (world.height / 6).max(1),
-            );
             let ores_needed = missing.clamp(4, 12);
             if self.make_room(catalog, world, item, ores_needed) {
                 return true;
@@ -2036,7 +2207,7 @@ impl Brain {
                 ticks_budget: 160,
                 cooldown: 0,
             });
-            w.stack.push(Task::MoveTo(mine_pos));
+            w.stack.push(Task::MoveTo(mining_pos(world)));
             return true;
         }
 
@@ -2153,7 +2324,8 @@ impl Brain {
                 continue;
             };
             let def = catalog.machine(kind);
-            if def.fuel_tag && fuel_qty < 2 && fuel_left < 16 {
+            if def.fuel_tag && fuel_qty < 2 && fuel_left < 16 && !self.mojos_will_stoke(world, uid)
+            {
                 let coal = catalog.coal_item;
                 if self.workers[0].count(coal) >= 1 {
                     let dep = self.workers[0].count(coal).min(6) as i32;
@@ -2237,11 +2409,7 @@ impl Brain {
         if let Some((&held_item, &held_qty)) = self.workers[wid].inventory.iter().next() {
             // Try feeding a burner if holding coal.
             if held_item == catalog.coal_item
-                && let Some((uid, pos)) = world
-                    .machines
-                    .values()
-                    .find(|m| catalog.machine(m.kind).fuel_tag && m.fuel_qty < 6)
-                    .map(|m| (m.uid, m.pos))
+                && let Some((uid, pos)) = self.coldest_furnace(wid, catalog, world)
             {
                 self.workers[wid].stack.push(Task::Transfer {
                     machine_uid: Some(uid),
@@ -2354,78 +2522,9 @@ impl Brain {
             return;
         }
 
-        // Coal-Boy / Copycat-Crumb: haul coal from unreserved crate/output to hungry
-        // non-backed-up burner.
-        let leash: u16 = if tier == MojoTier::Dumb { 12 } else { u16::MAX };
-        let coal = catalog.coal_item;
-        if let Some((dst_uid, dst_pos)) = world
-            .machines
-            .values()
-            .find(|m| {
-                catalog.machine(m.kind).fuel_tag
-                    && m.fuel_qty < 2
-                    && m.pos.manhattan(isako_pos) <= leash
-                    && !machine_is_backed_up(catalog, world, m.uid)
-            })
-            .map(|m| (m.uid, m.pos))
-            && let Some((src_uid, src_pos, avail)) = world.machines.values().find_map(|m| {
-                if m.uid == dst_uid {
-                    return None;
-                }
-                let q = m.outputs.get(&coal).copied().unwrap_or(0);
-                if q > 0 {
-                    return Some((m.uid, m.pos, q));
-                }
-                if world.is_storage(catalog, m) {
-                    let sq = m.inputs.get(&coal).copied().unwrap_or(0);
-                    let reserve = operational_reserve(catalog, coal);
-                    if sq > reserve {
-                        return Some((m.uid, m.pos, sq - reserve));
-                    }
-                }
-                None
-            })
+        if let Some((from, to, item, qty, as_fuel)) = self.pick_haul(wid, catalog, world, carry_cap)
         {
-            let take = avail.min(carry_cap) as i32;
-            let w = &mut self.workers[wid];
-            w.stack.push(Task::Transfer {
-                machine_uid: Some(dst_uid),
-                item: coal,
-                delta: take,
-                as_fuel: true,
-            });
-            w.stack.push(Task::MoveTo(dst_pos));
-            w.stack.push(Task::Transfer {
-                machine_uid: Some(src_uid),
-                item: coal,
-                delta: -take,
-                as_fuel: false,
-            });
-            w.stack.push(Task::MoveTo(src_pos));
-            return;
-        }
-
-        // Sweep loose FloorPiles into a StorageCrate, or the alcove.
-        if let Some((pile_pos, pile_item, pile_qty)) = world.find_any_floor_pile()
-            && pile_pos.manhattan(isako_pos) <= leash
-            && let Some((crate_uid, crate_pos)) = world.storage_for(catalog, pile_item)
-        {
-            let take = pile_qty.min(carry_cap) as i32;
-            let w = &mut self.workers[wid];
-            w.stack.push(Task::Transfer {
-                machine_uid: Some(crate_uid),
-                item: pile_item,
-                delta: take,
-                as_fuel: false,
-            });
-            w.stack.push(Task::MoveTo(crate_pos));
-            w.stack.push(Task::Transfer {
-                machine_uid: None,
-                item: pile_item,
-                delta: -take,
-                as_fuel: false,
-            });
-            w.stack.push(Task::MoveTo(pile_pos));
+            push_haul(&mut self.workers[wid], from, to, item, qty, as_fuel);
             return;
         }
 
@@ -2453,6 +2552,183 @@ impl Brain {
         if mojo_pos != rest {
             self.workers[wid].stack.push(Task::MoveTo(rest));
         }
+    }
+
+    /// The furnace lowest on coal, counting what others are already bringing.
+    fn coldest_furnace(&self, wid: usize, catalog: &Catalog, world: &World) -> Option<(u32, Pos)> {
+        world
+            .machines
+            .values()
+            .filter(|m| {
+                catalog.machine(m.kind).fuel_tag && !machine_is_backed_up(catalog, world, m.uid)
+            })
+            .map(|m| {
+                let coming: u32 = self
+                    .tasks_of_others(wid)
+                    .filter_map(|t| match t {
+                        Task::Transfer {
+                            machine_uid: Some(uid),
+                            delta,
+                            as_fuel: true,
+                            ..
+                        } if *uid == m.uid && *delta > 0 => Some(delta.unsigned_abs()),
+                        _ => None,
+                    })
+                    .sum();
+                (m.fuel_qty + coming, m.uid, m.pos)
+            })
+            .filter(|&(fuel, _, _)| fuel < STOKED)
+            .min()
+            .map(|(_, uid, pos)| (uid, pos))
+    }
+
+    /// Everything queued by the workers other than `wid`. Reading claims off their
+    /// tasks means one can never outlive the job it was for.
+    fn tasks_of_others(&self, wid: usize) -> impl Iterator<Item = &Task> {
+        self.workers
+            .iter()
+            .enumerate()
+            .filter(move |&(i, _)| i != wid)
+            .flat_map(|(_, w)| &w.stack)
+    }
+
+    /// The most useful thing for a Mojo to carry, that nobody else is on already:
+    /// `(from, to, item, qty, as_fuel)`.
+    ///
+    /// Coal for the furnaces first, then parts for what Isako is making, then
+    /// finished goods, then whatever is lying about. It all goes to a furnace or to
+    /// storage, never straight into Isako's pockets.
+    fn pick_haul(
+        &self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &World,
+        carry_cap: u32,
+    ) -> Option<Haul> {
+        let here = self.workers[wid].pos;
+        let taken_from = |uid: u32, item: ItemId| -> u32 {
+            self.tasks_of_others(wid)
+                .filter_map(|t| match t {
+                    Task::Transfer {
+                        machine_uid: Some(u),
+                        item: i,
+                        delta,
+                        ..
+                    } if *u == uid && *i == item && *delta < 0 => Some(delta.unsigned_abs()),
+                    _ => None,
+                })
+                .sum()
+        };
+        // Piles are claimed by whoever is walking there.
+        let left_in_pile = |pos: Pos, qty: u32| -> u32 {
+            let claims = self
+                .tasks_of_others(wid)
+                .filter(|t| matches!(t, Task::MoveTo(p) if *p == pos))
+                .count() as u32;
+            qty.saturating_sub(claims * carry_cap)
+        };
+        let piles: Vec<(Pos, ItemId, u32)> = world
+            .floor_piles()
+            .map(|(p, item, qty)| (p, item, left_in_pile(p, qty)))
+            .filter(|&(_, _, qty)| qty > 0)
+            .collect();
+        // What `m` could hand over: finished goods, or anything if it is storage.
+        let on_offer = |m: &crate::factory::world::MachineInstance, item: ItemId| -> u32 {
+            let mut qty = m.outputs.get(&item).copied().unwrap_or(0);
+            if world.is_storage(catalog, m) {
+                qty += m.inputs.get(&item).copied().unwrap_or(0);
+            }
+            qty.saturating_sub(taken_from(m.uid, item))
+        };
+
+        let coal = catalog.coal_item;
+        if let Some((uid, pos)) = self.coldest_furnace(wid, catalog, world) {
+            let from_piles = piles
+                .iter()
+                .filter(|&&(_, item, _)| item == coal)
+                .map(|&(p, _, qty)| (None, p, qty));
+            let from_machines = world
+                .machines
+                .values()
+                .map(|m| (Some(m.uid), m.pos, on_offer(m, coal)))
+                .filter(|&(_, _, qty)| qty > 0);
+            if let Some((source, at, qty)) = from_piles
+                .chain(from_machines)
+                .min_by_key(|&(uid, p, _)| (here.manhattan(p) + p.manhattan(pos), uid, p))
+            {
+                let qty = qty.min(carry_cap);
+                return Some(((source, at), (uid, pos), coal, qty, true));
+            }
+        }
+
+        let alcove = world.alcove_storage(catalog);
+        if let Some((alcove_uid, alcove_pos)) = alcove {
+            for (&item, &wanted) in &self.wanted {
+                if self.at_bench(catalog, world, item) >= wanted {
+                    continue;
+                }
+                if let Some((m, qty)) = world
+                    .machines
+                    .values()
+                    .filter(|m| m.uid != alcove_uid)
+                    .map(|m| (m, on_offer(m, item)))
+                    .filter(|&(_, qty)| qty > 0)
+                    .min_by_key(|(m, _)| (here.manhattan(m.pos), m.uid))
+                {
+                    let qty = qty.min(carry_cap);
+                    let from = (Some(m.uid), m.pos);
+                    return Some((from, (alcove_uid, alcove_pos), item, qty, false));
+                }
+            }
+        }
+
+        // Goods nobody is short of stay in the machine. It then stops using up
+        // ingots that Isako needs for something else.
+        let useful = |item: ItemId| {
+            self.whims.doing == Some(Chore::Project(item))
+                || world
+                    .machines
+                    .values()
+                    .filter(|m| world.is_storage(catalog, m))
+                    .map(|m| m.inputs.get(&item).copied().unwrap_or(0))
+                    .sum::<u32>()
+                    < operational_reserve(catalog, item)
+        };
+        let finished = world
+            .machines
+            .values()
+            .filter(|m| {
+                matches!(
+                    catalog.machine(m.kind).behavior,
+                    MachineBehavior::Processor { .. } | MachineBehavior::ChatMiner { .. }
+                ) && !m
+                    .world_ports(catalog, world.scale, world.width, world.height)
+                    .iter()
+                    .any(|&(cell, _, dir, io)| {
+                        io == PortIo::Out && world.port_is_belted(cell, dir, io)
+                    })
+            })
+            .flat_map(|m| {
+                m.outputs
+                    .keys()
+                    .map(move |&item| (m, item, on_offer(m, item)))
+            })
+            .filter(|&(_, item, qty)| qty > 0 && useful(item))
+            .min_by_key(|&(m, item, _)| (here.manhattan(m.pos), m.uid, item));
+        if let Some((m, item, qty)) = finished
+            && let Some(to) = world.storage_for(catalog, item)
+        {
+            return Some(((Some(m.uid), m.pos), to, item, qty.min(carry_cap), false));
+        }
+
+        piles
+            .into_iter()
+            .filter(|&(p, _, _)| world.coal_heap != Some(p))
+            .min_by_key(|&(p, _, _)| (here.manhattan(p), p))
+            .and_then(|(p, item, qty)| {
+                let to = world.storage_for(catalog, item)?;
+                Some(((None, p), to, item, qty.min(carry_cap), false))
+            })
     }
 
     /// Walk a worker who is inside the chat back to its east margin. Returns `true`
@@ -3083,8 +3359,13 @@ impl Brain {
                         if placed > 0 {
                             self.workers[wid].take_item(item, placed);
                             world.push_fx(pos, FxKind::CompileFlash, 2);
+                            let bark = if world.coal_heap == Some(pos) {
+                                BarkEvent::CoalHeap
+                            } else {
+                                BarkEvent::FloorStash
+                            };
                             if wid == 0 && self.bark_cooldown == 0 {
-                                world.emit_bark(catalog, pos, BarkEvent::FloorStash);
+                                world.emit_bark(catalog, pos, bark);
                                 self.bark_cooldown = GRUMBLE_COOLDOWN_TICKS;
                             }
                         }
@@ -3737,6 +4018,50 @@ pub fn operational_reserve(catalog: &Catalog, item: ItemId) -> u32 {
     }
 }
 
+/// A trip for a Mojo: `(from, to, item, qty, as_fuel)`, where a source without a
+/// machine is a pile on the floor.
+type Haul = ((Option<u32>, Pos), (u32, Pos), ItemId, u32, bool);
+
+/// Queue carrying `qty` of `item` from one place to another.
+fn push_haul(
+    worker: &mut Worker,
+    (source, source_pos): (Option<u32>, Pos),
+    (dest, dest_pos): (u32, Pos),
+    item: ItemId,
+    qty: u32,
+    as_fuel: bool,
+) {
+    worker.stack.extend([
+        Task::Transfer {
+            machine_uid: Some(dest),
+            item,
+            delta: qty as i32,
+            as_fuel,
+        },
+        Task::MoveTo(dest_pos),
+        Task::Transfer {
+            machine_uid: source,
+            item,
+            delta: -(qty as i32),
+            as_fuel: false,
+        },
+        Task::MoveTo(source_pos),
+    ]);
+}
+
+/// Whether `m` is a furnace that has gone out.
+fn is_cold(catalog: &Catalog, m: &crate::factory::world::MachineInstance) -> bool {
+    catalog.machine(m.kind).fuel_tag && m.fuel_qty == 0 && m.fuel_ticks_left == 0
+}
+
+/// Where Isako steps into the chat from.
+fn mining_pos(world: &World) -> Pos {
+    Pos::new(
+        1.min(world.width.saturating_sub(1)),
+        (world.height / 6).max(1),
+    )
+}
+
 /// True iff a machine's own output buffer is backed up (`blocked_ticks > 0` or
 /// `>= 4` queued outputs) OR its outgoing belt chain is backed up (`>= 2` stalled
 /// items starting right at its `Out` port). Used across all gofer/Mojo/resolver
@@ -3899,6 +4224,7 @@ struct ProcessorNeed {
     pos: Pos,
     recipe: RecipeId,
     needs_fuel: bool,
+    cold: bool,
     fuel_item: ItemId,
     missing_input: Option<(ItemId, u32)>,
 }
@@ -3949,6 +4275,7 @@ fn find_processor_for_item(
             pos: m.pos,
             recipe: r.id,
             needs_fuel,
+            cold: is_cold(catalog, m),
             fuel_item: catalog.coal_item,
             missing_input,
         });
@@ -4116,6 +4443,9 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
                         return format!("Fuel {mname}");
                     }
                     return format!("Feed {mname} ({item_name})");
+                }
+                if *item == catalog.coal_item && world.coal_heap.is_some() {
+                    return "Pile Up Coal".to_string();
                 }
                 format!("Stash {item_name}")
             } else if let Some(uid) = machine_uid

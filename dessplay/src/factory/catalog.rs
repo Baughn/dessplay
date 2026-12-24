@@ -225,6 +225,8 @@ pub enum BarkEvent {
     MissingOre,
     /// Pockets full with no storage crate available: dumping excess ore on the floor.
     FloorStash,
+    /// Isako leaves coal by the chat for the Mojos to carry.
+    CoalHeap,
     /// Isako suffers a slow hand-craft (`>= 24` ticks).
     SlowHandCraft,
     /// Isako runs repeated manual gofer trips on an unbelted port.
