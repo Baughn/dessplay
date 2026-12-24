@@ -30,6 +30,19 @@ set bookR=#d95663 bookT=#59a69a bookO=#e0a44a bookB=#6784c4
 set plant=#68b36b plantS=#49874d
 set mug=#e8b86d mugS=#c49145
 set red=#ff4455 grn=#7fe08a
+# Revised Isako palette (matched to Dennou Coil reference sheet, lifted for #1e2127 bg)
+set iskin=#f9e3c6 iskinS=#e3c29e
+set ihair=#736b66 ihairS=#57504c ihairL=#968d87 ihtie=#b5d4c5
+set iiris=#6b8890 iirisD=#263338
+set ivrim=#eef6fa ivrimS=#444d57 ivlens=#96f0ff
+set ijkt=#758478 ijktS=#58665b ijktL=#94a497 ibtn=#e6eae6
+set ishirt=#f4f2ec ishirtS=#d6d3cb
+set iskirt=#6d7b70 iskirtS=#515e54
+set isock=#f4f2ed isockS=#d2d1db
+set ishoe=#7c6882 ishoeS=#5c4b62 ishoeW=#f5f3ef
+# Redesigned Mojo palette (fuzzy spherical blobs of darkness with glowing eyes)
+set mdark=#090a10 mdarkM=#191b27 mfuzz=#484d66 mfuzzL=#666c8c mshade=#12141a
+set meyeG=#ffc93c meye=#ffec7c meyeC=#fffef4 meyeD=#c49c36
 rename-layer name=paint to=fig
 layer name=preview-bg visible=false below=fig
 fill in=canvas color=#1e2127

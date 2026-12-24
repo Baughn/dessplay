@@ -1,29 +1,22 @@
-# Mojo sleep (32x32): cozy curled-up loaf Mojo snoozing peacefully!
+# Mojo sleep (32x32): curled-up fuzzy dark sphere resting on floor with dimmed sleepy glowing eyes!
 layer name=fig
-# Drooped sleepy antenna with gentle dim glow
-stroke path=14.5,14.8;11.0,11.6 width=3.0 color=$ol
-stroke path=14.5,14.8;11.0,11.6 width=1.2 color=$amber
-fill in=circle(9.8,10.8,2.0) color=$cyber alpha=0.85
-stroke path=circle(9.8,10.8,2.0) width=1.3 color=$ol
-# Flattened ears
-fill in=ellipse(9.5,16.2,3.0,2.2) color=$mojo
-fill in=ellipse(22.5,16.2,3.0,2.2) color=$mojo
-stroke path=ellipse(9.5,16.2,3.0,2.2) width=$wm color=$ol
-stroke path=ellipse(22.5,16.2,3.0,2.2) width=$wm color=$ol
-# Low cozy loaf body resting on floor y=28.5
-set body=blob(5.2,23.2;6.8,16.6;16.0,14.4;25.2,16.6;26.8,23.2;25.0,27.8;16.0,28.8;7.0,27.8)
-fill in=$body color=$mojo
-fill in=ellipse(16,25.6,7.6,2.8) color=$mojoB
-stroke path=arc(16,21.5,8.0,220,320) width=2.0 color=$mojoL cap=butt
-stroke path=$body width=$wm color=$ol
-# Tucked little paws
-fill in=ellipse(11.4,27.4,2.6,1.6) color=$mojoS
-fill in=ellipse(20.6,27.4,2.6,1.6) color=$mojoS
-stroke path=ellipse(11.4,27.4,2.6,1.6) width=1.3 color=$ol
-stroke path=ellipse(20.6,27.4,2.6,1.6) width=1.3 color=$ol
-# Peaceful closed sleeping eyes (- -) + tiny snooze bubble
-stroke path=10.4,21.4;14.0,21.8 width=1.4 color=$ol
-stroke path=18.0,21.8;21.6,21.4 width=1.4 color=$ol
-stroke path=15.0,23.8;16.0,24.4;17.0,23.8 width=0.9 color=$ol
-# Floating soft cyan 'z'
-stroke path=22.4,7.4;26.4,7.4;22.6,11.2;26.6,11.2 width=1.3 color=$cyber smooth=false
+# Soft low curled multi-tuft fuzzy dark silhouette resting cleanly at floor y=29
+set fuzz1=poly(16.0,12.0;18.0,13.6;20.4,12.6;21.8,14.4;24.4,14.2;24.8,16.6;27.4,17.4;26.6,19.8;29.0,21.6;27.2,23.6;28.6,25.8;26.2,27.2;25.4,28.8;22.4,28.6;19.6,29.4;16.0,29.2;12.4,29.4;9.6,28.6;6.6,28.8;5.8,27.2;3.4,25.8;4.8,23.6;3.0,21.6;5.4,19.8;4.6,17.4;7.2,16.6;7.6,14.2;10.2,14.4;11.6,12.6;14.0,13.6)
+fill in=$fuzz1 color=$mfuzz
+set topfuzz=poly(16.0,12.0;18.0,13.6;20.4,12.6;21.8,14.4;24.4,14.2;24.8,16.6;27.4,17.4;24.2,17.6;21.6,15.8;18.8,14.8;16.0,14.5;13.2,14.8;10.4,15.8;7.8,17.6;4.6,17.4;7.2,16.6;7.6,14.2;10.2,14.4;11.6,12.6;14.0,13.6)
+fill in=$topfuzz color=$mfuzzL
+# Tighter dark charcoal-void tuft ring
+set fuzz2=poly(16.0,13.4;19.2,14.4;22.6,15.2;25.4,17.4;27.2,20.6;27.2,24.4;25.2,27.4;21.2,28.4;16.0,28.6;10.8,28.4;6.8,27.4;4.8,24.4;4.8,20.6;6.6,17.4;9.4,15.2;12.8,14.4)
+fill in=$fuzz2 color=$mdarkM
+# Deep pitch-black void sleeping fuzzball core
+fill in=ellipse(16.0,21.8,10.2,6.6) color=$mdark
+# Dimmed, half-closed sleepy glowing eyes!
+fill in=ellipse(12.2,21.8,3.0,1.9) color=$meyeG alpha=0.22
+fill in=ellipse(19.8,21.8,3.0,1.9) color=$meyeG alpha=0.22
+fill in=ellipse(12.2,22.0,2.0,0.9) color=$meyeD
+fill in=ellipse(19.8,22.0,2.0,0.9) color=$meyeD
+stroke path=10.4,22.0;14.0,22.0 width=1.0 color=$meye cap=butt
+stroke path=18.0,22.0;21.6,22.0 width=1.0 color=$meye cap=butt
+# Floating soft glowing 'z' + tiny drifting fuzz mote
+fill in=circle(7.0,10.6,0.9) color=$mfuzz
+stroke path=22.4,6.4;26.4,6.4;22.6,10.2;26.6,10.2 width=1.3 color=$meye smooth=false
