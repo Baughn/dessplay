@@ -3219,3 +3219,132 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
     sim.assert_conservation().map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn river_curves_southeast_down_to_action_line_after_resize() -> Result<(), String> {
+    use crate::factory::world::DEFAULT_BUILD_LOG_FOOTER_H;
+
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    let expected_bottom_y = 34u16 - 1 - DEFAULT_BUILD_LOG_FOOTER_H;
+
+    // Case 1: Fresh workshop initialized at 48×24 (like FactoryOverlay::new) then grown
+    // on frame 1 to 78×34 — river must re-anchor at the bottom-left down to `expected_bottom_y`,
+    // NOT stay stranded mid-screen at y=14..22!
+    let mut sim_fresh = FactorySim::new(301, 48, 24).map_err(|e| e.0)?;
+    sim_fresh.step(&SimInput {
+        viewport: (78, 34),
+        now_ms: SIM_TICK_MS,
+        chat_rows: chat.clone(),
+        active: true,
+    });
+    let water_ys_fresh: Vec<(u16, u16)> = (0..sim_fresh.world.height)
+        .flat_map(|y| (0..sim_fresh.world.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            matches!(
+                sim_fresh.world.cell(Pos::new(x, y)).map(|c| c.surface),
+                Some(SurfaceTile::Water)
+            )
+        })
+        .collect();
+    let max_y_fresh = water_ys_fresh.iter().map(|&(_, y)| y).max().unwrap_or(0);
+    let min_y_fresh = water_ys_fresh.iter().map(|&(_, y)| y).min().unwrap_or(99);
+    assert_eq!(
+        max_y_fresh, expected_bottom_y,
+        "fresh-resize river must reach bottom_y={expected_bottom_y}, got max_y={max_y_fresh}"
+    );
+    assert!(
+        min_y_fresh >= expected_bottom_y.saturating_sub(8),
+        "fresh-resize river must re-anchor near bottom, not stay stranded at min_y={min_y_fresh}"
+    );
+    // Verify south-east bend: bottom water columns are east of top water columns, continuous every row!
+    for y in min_y_fresh..=max_y_fresh {
+        assert!(
+            water_ys_fresh.iter().any(|&(_, wy)| wy == y),
+            "fresh-resize river has a vertical gap at row y={y}"
+        );
+    }
+    let top_x_fresh = water_ys_fresh
+        .iter()
+        .filter(|&&(_, y)| y == min_y_fresh)
+        .map(|&(x, _)| x)
+        .min()
+        .unwrap_or(99);
+    let bot_x_fresh = water_ys_fresh
+        .iter()
+        .filter(|&&(_, y)| y == max_y_fresh)
+        .map(|&(x, _)| x)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        bot_x_fresh > top_x_fresh,
+        "river must curve south-east (top_x={top_x_fresh}, bot_x={bot_x_fresh})"
+    );
+    sim_fresh.assert_conservation().map_err(|e| e.to_string())?;
+
+    // Case 2: Workshop with a placed Burner Smelter grown vertically 48×24 -> 78×34 —
+    // existing river must extend continuously south-east down to `expected_bottom_y`!
+    let mut sim_built = FactorySim::new(302, 48, 24).map_err(|e| e.0)?;
+    let smelter_id = sim_built
+        .catalog
+        .machine_id("burner_smelter")
+        .ok_or("missing burner_smelter")?;
+    let smelter_item = sim_built.catalog.machine(smelter_id).item;
+    let smelter_pos = Pos::new(14, 6);
+    assert!(
+        sim_built
+            .world
+            .place_machine_raw(&sim_built.catalog, smelter_id, smelter_pos, None, None)
+            .is_some()
+    );
+    *sim_built
+        .world
+        .ledger
+        .recipe_out
+        .entry(smelter_item)
+        .or_insert(0) += 1;
+    sim_built.step(&SimInput {
+        viewport: (78, 34),
+        now_ms: SIM_TICK_MS,
+        chat_rows: chat,
+        active: true,
+    });
+    let water_ys_built: Vec<(u16, u16)> = (0..sim_built.world.height)
+        .flat_map(|y| (0..sim_built.world.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            matches!(
+                sim_built.world.cell(Pos::new(x, y)).map(|c| c.surface),
+                Some(SurfaceTile::Water)
+            )
+        })
+        .collect();
+    let min_y_built = water_ys_built.iter().map(|&(_, y)| y).min().unwrap_or(99);
+    let max_y_built = water_ys_built.iter().map(|&(_, y)| y).max().unwrap_or(0);
+    assert_eq!(
+        max_y_built, expected_bottom_y,
+        "mid-game-resize river must extend down to bottom_y={expected_bottom_y}, got max_y={max_y_built}"
+    );
+    for y in min_y_built..=max_y_built {
+        assert!(
+            water_ys_built.iter().any(|&(_, wy)| wy == y),
+            "extended river has a vertical gap at row y={y}"
+        );
+    }
+    let bot_x_built = water_ys_built
+        .iter()
+        .filter(|&&(_, y)| y == max_y_built)
+        .map(|&(x, _)| x)
+        .max()
+        .unwrap_or(0);
+    let top_x_built = water_ys_built
+        .iter()
+        .filter(|&&(_, y)| y == min_y_built)
+        .map(|&(x, _)| x)
+        .min()
+        .unwrap_or(99);
+    assert!(
+        bot_x_built > top_x_built,
+        "extended river must bend south-east (top_x={top_x_built}, bot_x={bot_x_built})"
+    );
+    sim_built.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}

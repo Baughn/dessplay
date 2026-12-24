@@ -764,6 +764,143 @@ impl World {
         world
     }
 
+    /// Re-anchor or extend natural terrain after a terminal canvas growth:
+    /// - On a fresh workshop (only starter `alcove_workbench`, e.g. frame-1 grow from
+    ///   `48×24` to the real terminal size), cleanly re-seed terrain at the real bottom-left.
+    /// - On an active workshop with placed entities, extend the river's lowest `Water`
+    ///   tiles smoothly south-east through `Empty`/`Grass` down to `bottom_y` so it never
+    ///   hangs mid-screen (100% mass-conserved, never overwriting built entities!).
+    pub fn update_terrain_after_grow(&mut self, catalog: &Catalog) {
+        let wb = catalog.starter_kit.workbench_machine;
+        let is_fresh = self.machines.values().all(|m| m.kind == wb)
+            && self.ghosts.is_empty()
+            && self.kinetic_ghosts.is_empty()
+            && self.cells.iter().all(|c| {
+                matches!(
+                    c.surface,
+                    SurfaceTile::Empty
+                        | SurfaceTile::MachinePart { .. }
+                        | SurfaceTile::Rock { .. }
+                        | SurfaceTile::Water
+                        | SurfaceTile::Grass
+                ) && matches!(
+                    c.kinetic,
+                    KineticTile::None | KineticTile::MachineDrive { .. }
+                )
+            });
+        if is_fresh {
+            for c in &mut self.cells {
+                if matches!(
+                    c.surface,
+                    SurfaceTile::Rock { .. } | SurfaceTile::Water | SurfaceTile::Grass
+                ) {
+                    c.surface = SurfaceTile::Empty;
+                }
+            }
+            self.seed_natural_terrain();
+        } else {
+            self.extend_river_to_bottom();
+        }
+    }
+
+    /// Extend an existing river's lowest `Water`/`Bridge` row smoothly south-east
+    /// down to `eff_h - 1 - DEFAULT_BUILD_LOG_FOOTER_H`, bordering with `Grass`
+    /// and strictly preserving all placed entities.
+    fn extend_river_to_bottom(&mut self) {
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
+        if eff_w < 20 || bottom < 4 {
+            return;
+        }
+        let bottom_y = bottom.saturating_sub(1);
+
+        let mut max_y: Option<u16> = None;
+        let mut bottom_xs: Vec<u16> = Vec::new();
+        for y in 1..self.height {
+            for x in 0..self.width {
+                if matches!(
+                    self.cell(Pos::new(x, y)).map(|c| c.surface),
+                    Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
+                ) {
+                    if max_y.is_none_or(|my| y > my) {
+                        max_y = Some(y);
+                        bottom_xs.clear();
+                    }
+                    if max_y == Some(y) {
+                        bottom_xs.push(x);
+                    }
+                }
+            }
+        }
+        let Some(start_y) = max_y else {
+            return;
+        };
+        if start_y >= bottom_y || bottom_xs.is_empty() {
+            return;
+        }
+        let mut cur_x = bottom_xs.iter().copied().min().unwrap_or(0);
+        let max_river_x = self
+            .zones
+            .build_log
+            .map_or(eff_w.saturating_sub(3), |bl| bl.x.saturating_sub(3))
+            .min(eff_w.saturating_sub(3));
+        let can_carve = |w: &Self, p: Pos| {
+            !w.zones.living.contains(p)
+                && !w.zones.grove.contains(p)
+                && w.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                && !w.ghosts.contains_key(&p)
+                && matches!(
+                    w.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
+                )
+        };
+
+        for (step, y) in ((start_y + 1)..=bottom_y).enumerate() {
+            // Bend smoothly south-east (+1 column every 2 rows while clear of grove/build_log).
+            let target_x = if step % 2 == 1 {
+                cur_x.saturating_add(1).min(max_river_x)
+            } else {
+                cur_x.min(max_river_x)
+            };
+            let candidates = [
+                target_x,
+                target_x.saturating_add(1).min(max_river_x),
+                target_x.saturating_sub(1),
+                cur_x,
+            ];
+            let chosen_x = candidates
+                .into_iter()
+                .find(|&cx| {
+                    can_carve(self, Pos::new(cx, y))
+                        || can_carve(self, Pos::new(cx.saturating_add(1), y))
+                })
+                .unwrap_or(target_x);
+
+            for dx in 0..=1u16 {
+                let p = Pos::new(chosen_x.saturating_add(dx), y);
+                if can_carve(self, p)
+                    && let Some(c) = self.cell_mut(p)
+                {
+                    c.surface = SurfaceTile::Water;
+                }
+            }
+            // Border freshly extended banks with soft meadow grass on Empty tiles.
+            for bank_x in [chosen_x.saturating_sub(1), chosen_x.saturating_add(2)] {
+                let bp = Pos::new(bank_x, y);
+                if bank_x < eff_w
+                    && !self.zones.living.contains(bp)
+                    && !self.zones.grove.contains(bp)
+                    && self.zones.build_log.is_none_or(|bl| !bl.contains(bp))
+                    && matches!(self.cell(bp).map(|c| c.surface), Some(SurfaceTile::Empty))
+                    && let Some(c) = self.cell_mut(bp)
+                {
+                    c.surface = SurfaceTile::Grass;
+                }
+            }
+            cur_x = chosen_x;
+        }
+    }
+
     /// Deterministically seed natural workshop terrain: a charming 2-tile-wide curved
     /// river across the bottom-left corner bordered by soft meadow grass, plus a few
     /// sparse harvestable stone outcrops and iron-bearing boulders on the open floor.

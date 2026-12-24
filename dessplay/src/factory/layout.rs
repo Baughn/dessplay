@@ -92,6 +92,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         world.try_switch_scale_if_empty(catalog, GridScale::for_size(eff_w, eff_h));
         world.relocate_workbench_into_living(catalog);
         world.prune_invalid_ghosts(catalog);
+        world.update_terrain_after_grow(catalog);
         world.shrink_ticks = 0;
         return;
     }
