@@ -621,11 +621,23 @@ pub struct ZoneRects {
     /// Compact reserved Timber Grove patch for planting & harvesting trees.
     #[serde(default)]
     pub grove: Rect,
-    /// Reserved bottom-right rectangle for the Recent Constructions HUD pane (`None` when tiny).
-    pub build_log: Option<Rect>,
+    /// Floor reserved for the bottom-right HUD column (`None` when tiny): the
+    /// `Recent` box ([`compute_build_log_rect`]) at its foot, and `Inventory` in
+    /// whatever is left above it. Nothing is built there and nobody walks there.
+    #[serde(rename = "build_log")]
+    pub hud: Option<Rect>,
 }
 
 impl ZoneRects {
+    /// Move the top edge of the HUD column; the east dock takes up the slack.
+    fn set_hud_top(&mut self, top: u16) {
+        if let Some(hud) = &mut self.hud {
+            hud.h = hud.bottom().saturating_sub(top);
+            hud.y = top;
+            self.east_dock.h = top.saturating_sub(1).saturating_sub(self.east_dock.y);
+        }
+    }
+
     /// The one opening in the Living Space walls: the bottom-wall cell above
     /// [`Self::threshold`]. `None` when the room is too small to have walls.
     ///
@@ -867,13 +879,13 @@ impl World {
         let mut cur_x = bottom_xs.iter().copied().min().unwrap_or(0);
         let max_river_x = self
             .zones
-            .build_log
+            .hud
             .map_or(eff_w.saturating_sub(3), |bl| bl.x.saturating_sub(3))
             .min(eff_w.saturating_sub(3));
         let can_carve = |w: &Self, p: Pos| {
             !w.zones.living.contains(p)
                 && !w.zones.grove.contains(p)
-                && w.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                && w.zones.hud.is_none_or(|bl| !bl.contains(p))
                 && !w.ghosts.contains_key(&p)
                 && matches!(
                     w.cell(p).map(|c| c.surface),
@@ -916,7 +928,7 @@ impl World {
                 if bank_x < eff_w
                     && !self.zones.living.contains(bp)
                     && !self.zones.grove.contains(bp)
-                    && self.zones.build_log.is_none_or(|bl| !bl.contains(bp))
+                    && self.zones.hud.is_none_or(|bl| !bl.contains(bp))
                     && matches!(self.cell(bp).map(|c| c.surface), Some(SurfaceTile::Empty))
                     && let Some(c) = self.cell_mut(bp)
                 {
@@ -929,7 +941,7 @@ impl World {
 
     /// Deterministically seed natural workshop terrain: a gently meandering river
     /// flowing south-east across the lower-left/lower side down to `bottom_y` (left
-    /// of `zones.build_log`), bordered by generous 2–3 tile grassy banks on both sides,
+    /// of `zones.hud`), bordered by generous 2–3 tile grassy banks on both sides,
     /// plus sparse harvestable stone outcrops and iron-bearing boulders on the open floor.
     pub fn seed_natural_terrain(&mut self) {
         let (eff_w, eff_h) = self.active_bounds();
@@ -943,7 +955,7 @@ impl World {
             let actual_span = bottom_y.saturating_sub(y_start).max(1);
             let max_end_x = self
                 .zones
-                .build_log
+                .hud
                 .map_or(eff_w.saturating_sub(5), |bl| bl.x.saturating_sub(4))
                 .min(eff_w.saturating_sub(3));
             let end_x = ((u32::from(eff_w) * 38) / 100)
@@ -980,7 +992,7 @@ impl World {
                 for x in x0..=x1 {
                     let p = Pos::new(x, y);
                     if self.zones.living.contains(p)
-                        || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                        || self.zones.hud.is_some_and(|bl| bl.contains(p))
                     {
                         continue;
                     }
@@ -1001,7 +1013,7 @@ impl World {
                 for x in 0..grass_x_hi {
                     let p = Pos::new(x, y);
                     if self.zones.living.contains(p)
-                        || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                        || self.zones.hud.is_some_and(|bl| bl.contains(p))
                         || !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
                     {
                         continue;
@@ -1042,7 +1054,7 @@ impl World {
                     || self.zones.grove.contains(p)
                     || self.zones.power_spine.contains(p)
                     || self.zones.west_frontier.contains(p)
-                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    || self.zones.hud.is_some_and(|bl| bl.contains(p))
                     || p.manhattan(self.zones.threshold) <= 2
                 {
                     continue;
@@ -1056,6 +1068,63 @@ impl World {
         }
     }
 
+    /// Whether `p` is a [`SurfaceTile::Rock`] a worker can walk up to. The HUD may
+    /// be laid over rocks, which are then out of reach.
+    pub fn is_harvestable_rock(&self, p: Pos) -> bool {
+        matches!(
+            self.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Rock { .. })
+        ) && self.zones.hud.is_none_or(|hud| !hud.contains(p))
+    }
+
+    /// [`compute_zones`] for the current viewport and room, with `Inventory` cut
+    /// down to floor that is still free: what already stands there stays put.
+    ///
+    /// Nothing gets built inside the HUD, so the result is a fixed point.
+    pub fn fitted_zones(&self, catalog: &Catalog) -> ZoneRects {
+        let (w, h) = self.active_bounds();
+        let mut zones = compute_zones(catalog, w, h, self.room_tier);
+        let (Some(hud), Some(recent)) = (
+            zones.hud,
+            compute_build_log_rect(w, h, DEFAULT_BUILD_LOG_FOOTER_H),
+        ) else {
+            return zones;
+        };
+        let ghost_covers = |p: Pos| {
+            self.kinetic_ghosts.contains_key(&p)
+                || self.ghosts.iter().any(|(&gp, g)| {
+                    let (gw, gh) = match g {
+                        GhostOp::BuildMachine { kind, .. } => {
+                            catalog.machine(*kind).effective_size(self.scale)
+                        }
+                        _ => (1, 1),
+                    };
+                    Rect::new(gp.x, gp.y, u16::from(gw), u16::from(gh)).contains(p)
+                })
+        };
+        let taken = |p: Pos| {
+            self.cell(p).is_some_and(|c| {
+                !matches!(
+                    c.surface,
+                    SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Rock { .. }
+                ) || !matches!(c.kinetic, KineticTile::None)
+            }) || ghost_covers(p)
+        };
+        let lowest_taken = (hud.y..recent.y)
+            .rev()
+            .find(|&y| (hud.x..hud.right()).any(|x| taken(Pos::new(x, y))));
+        if let Some(y) = lowest_taken {
+            let top = y + 1;
+            let top = if recent.y - top >= MIN_INVENTORY_H {
+                top
+            } else {
+                recent.y
+            };
+            zones.set_hud_top(top);
+        }
+        zones
+    }
+
     /// Find the nearest harvestable [`SurfaceTile::Rock`] on the workshop floor.
     pub fn find_nearest_rock(&self, near: Pos) -> Option<Pos> {
         let (eff_w, eff_h) = self.active_bounds();
@@ -1063,10 +1132,7 @@ impl World {
         for y in 1..eff_h {
             for x in 0..eff_w {
                 let p = Pos::new(x, y);
-                if matches!(
-                    self.cell(p).map(|c| c.surface),
-                    Some(SurfaceTile::Rock { .. })
-                ) {
+                if self.is_harvestable_rock(p) {
                     let d = p.manhattan(near);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, p));
@@ -1086,7 +1152,7 @@ impl World {
                 self.cell(p).map(|c| c.surface),
                 Some(SurfaceTile::Empty | SurfaceTile::Grass)
             ) && !self.zones.living.contains(p)
-                && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                && self.zones.hud.is_none_or(|bl| !bl.contains(p))
         };
         let is_open_water = |p: Pos| {
             matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
@@ -1151,7 +1217,7 @@ impl World {
             for x in 0..eff_w {
                 let p = Pos::new(x, y);
                 if !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
-                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    || self.zones.hud.is_some_and(|bl| bl.contains(p))
                 {
                     continue;
                 }
@@ -1164,7 +1230,7 @@ impl World {
                                     | SurfaceTile::Grass
                                     | SurfaceTile::Bridge { .. }
                             )
-                        ) && self.zones.build_log.is_none_or(|bl| !bl.contains(adj))
+                        ) && self.zones.hud.is_none_or(|bl| !bl.contains(adj))
                     })
                 });
                 if has_bank {
@@ -1327,7 +1393,7 @@ impl World {
                 && p.x < max_x
                 && Some(p) != reserved_bank
                 && !self.zones.living.contains(p)
-                && self.zones.build_log.is_none_or(|bl| !bl.contains(p))
+                && self.zones.hud.is_none_or(|bl| !bl.contains(p))
                 && !self.ghosts.contains_key(&p)
                 && spacing_ok(p)
         };
@@ -1375,7 +1441,7 @@ impl World {
     pub fn plant_tree(&mut self, pos: Pos) -> bool {
         if pos.y == 0
             || self.zones.living.contains(pos)
-            || self.zones.build_log.is_some_and(|bl| bl.contains(pos))
+            || self.zones.hud.is_some_and(|bl| bl.contains(pos))
         {
             return false;
         }
@@ -1438,7 +1504,7 @@ impl World {
         if qty == 0 || pos.y == 0 || self.zones.living.contains(pos) {
             return 0;
         }
-        if self.zones.build_log.is_some_and(|bl| bl.contains(pos)) {
+        if self.zones.hud.is_some_and(|bl| bl.contains(pos)) {
             return 0;
         }
         let current_piles = self.floor_pile_count();
@@ -1561,7 +1627,7 @@ impl World {
                 let p = Pos::new(x, y);
                 if self.zones.living.contains(p)
                     || self.zones.grove.contains(p)
-                    || self.zones.build_log.is_some_and(|bl| bl.contains(p))
+                    || self.zones.hud.is_some_and(|bl| bl.contains(p))
                     || self.ghosts.contains_key(&p)
                 {
                     continue;
@@ -1709,7 +1775,7 @@ impl World {
         for dy in 0..fh {
             for dx in 0..fw {
                 let p = Pos::new(pos.x + dx, pos.y + dy);
-                if self.zones.build_log.is_some_and(|bl| bl.contains(p)) {
+                if self.zones.hud.is_some_and(|bl| bl.contains(p)) {
                     return false;
                 }
                 if !matches!(
@@ -2731,11 +2797,11 @@ impl World {
     }
 
     /// Prune unbuilt non-deconstruct ghosts that now overlap `zones.living`,
-    /// `zones.build_log`, or fall outside `active_bounds()` (zero conservation impact).
+    /// `zones.hud`, or fall outside `active_bounds()` (zero conservation impact).
     pub fn prune_invalid_ghosts(&mut self, catalog: &Catalog) {
         let (eff_w, eff_h) = self.active_bounds();
         let living = self.zones.living;
-        let build_log = self.zones.build_log;
+        let hud = self.zones.hud;
 
         let bad_surface: Vec<Pos> = self
             .ghosts
@@ -2755,7 +2821,7 @@ impl World {
                     for dy in 0..fh {
                         for dx in 0..fw {
                             let p = Pos::new(pos.x + dx, pos.y + dy);
-                            if living.contains(p) || build_log.is_some_and(|bl| bl.contains(p)) {
+                            if living.contains(p) || hud.is_some_and(|bl| bl.contains(p)) {
                                 return Some(pos);
                             }
                         }
@@ -2767,7 +2833,7 @@ impl World {
                         || pos.x >= eff_w
                         || pos.y >= eff_h
                         || living.contains(pos)
-                        || build_log.is_some_and(|bl| bl.contains(pos))
+                        || hud.is_some_and(|bl| bl.contains(pos))
                     {
                         Some(pos)
                     } else {
@@ -2791,7 +2857,7 @@ impl World {
                     || p.x >= eff_w
                     || p.y >= eff_h
                     || living.contains(p)
-                    || build_log.is_some_and(|bl| bl.contains(p))
+                    || hud.is_some_and(|bl| bl.contains(p))
             })
             .collect();
         for p in bad_kinetic {
@@ -2997,6 +3063,53 @@ pub fn compute_build_log_rect(w: u16, h: u16, footer_h: u16) -> Option<Rect> {
     ))
 }
 
+/// Shortest `Inventory` box worth showing (borders included).
+pub const MIN_INVENTORY_H: u16 = 5;
+/// Tallest `Inventory` box (borders included).
+const MAX_INVENTORY_H: u16 = 12;
+/// East dock rows left free above `Inventory`: a `5×3` machine and its clearance.
+const MIN_EAST_DOCK_H: u16 = 5;
+
+/// Row 0 is reserved for the workshop HUD header bar so Living Space borders,
+/// 5×3 Spacious generators, and west-edge miners never get clipped at the top.
+const HEADER_Y: u16 = 1;
+
+/// Living Space `(width, height)` for a room tier on a `(w, h)` canvas.
+fn living_size(rt: Option<&crate::factory::catalog::RoomTierDef>, w: u16, h: u16) -> (u16, u16) {
+    let (lw, lh) = match rt {
+        Some(r) if w >= 64 && h >= 28 => r.large_size,
+        Some(r) => r.compact_size,
+        None => (14, 5),
+    };
+    (
+        lw.min(w / 2).max(8),
+        lh.min(h.saturating_sub(HEADER_Y) / 2).max(5),
+    )
+}
+
+/// The bottom-right HUD column: the `Recent` box, extended upwards by `Inventory`
+/// if there is space. Room is left for the Living Space at its *largest*, so that
+/// a room upgrade doesn't take the panel away again.
+fn compute_hud_rect(catalog: &Catalog, w: u16, h: u16) -> Option<Rect> {
+    let recent = compute_build_log_rect(w, h, DEFAULT_BUILD_LOG_FOOTER_H)?;
+    let tallest = catalog
+        .room_tiers
+        .iter()
+        .map(|r| living_size(Some(r), w, h).1)
+        .max()
+        .unwrap_or_else(|| living_size(None, w, h).1);
+    // One row of clearance on either side of the dock.
+    let top = HEADER_Y + tallest + 1 + MIN_EAST_DOCK_H + 1;
+    let inv_h = recent.y.saturating_sub(top).min(MAX_INVENTORY_H);
+    let inv_h = if inv_h >= MIN_INVENTORY_H { inv_h } else { 0 };
+    Some(Rect::new(
+        recent.x,
+        recent.y - inv_h,
+        recent.w,
+        recent.h + inv_h,
+    ))
+}
+
 /// Compute proportional dynamic macro-zones for any `(width, height)` canvas
 /// (`45×24` up to `100×50`+) and `room_tier ∈ 1..=3`.
 pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRects {
@@ -3005,23 +3118,14 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         .iter()
         .find(|r| r.tier == room_tier)
         .or_else(|| catalog.room_tiers.first());
-    let (lw, lh) = match rt {
-        Some(r) if w >= 64 && h >= 28 => r.large_size,
-        Some(r) => r.compact_size,
-        None => (14, 5),
-    };
-    // Row 0 is reserved for the workshop HUD header bar so Living Space borders,
-    // 5×3 Spacious generators, and west-edge miners never get clipped at the top.
-    const HEADER_Y: u16 = 1;
-    let lw = lw.min(w / 2).max(8);
-    let lh = lh.min(h.saturating_sub(HEADER_Y) / 2).max(5);
+    let (lw, lh) = living_size(rt, w, h);
     let living = Rect::new(w.saturating_sub(lw), HEADER_Y, lw, lh);
     let threshold = Pos::new(
         living.x.saturating_add(lw / 2),
         living.bottom().min(h.saturating_sub(1)),
     );
 
-    let build_log = compute_build_log_rect(w, h, DEFAULT_BUILD_LOG_FOOTER_H);
+    let hud = compute_hud_rect(catalog, w, h);
 
     let west_w = 5u16.min(w / 6).max(3);
     let west_frontier = Rect::new(0, HEADER_Y, west_w, h.saturating_sub(HEADER_Y));
@@ -3035,7 +3139,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         power_h,
     );
     let east_w = 5u16.min(w / 6).max(4);
-    let east_bottom = build_log.map_or(h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H), |b| {
+    let east_bottom = hud.map_or(h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H), |b| {
         b.y.saturating_sub(1)
     });
     let east_y = living
@@ -3057,7 +3161,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     let production = Rect::new(prod_x, prod_y, prod_w, prod_h);
 
     // Compact bottom-left Timber Grove patch reserved inside the workshop floor
-    // (strictly right of the curved bottom-left river, left of `build_log`, and above footer,
+    // (strictly right of the curved bottom-left river, left of the HUD, and above footer,
     // sized for 3-5 spacious `3×2` multi-tile trees on wide viewports!).
     let (grove_w, grove_h): (u16, u16) = if w >= 56 && h >= 22 { (11, 5) } else { (7, 4) };
     let grove_x = if w >= 44 {
@@ -3065,7 +3169,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     } else {
         prod_x.max(7)
     };
-    let grove_max_w = build_log.map_or(east_dock.x.saturating_sub(grove_x), |b| {
+    let grove_max_w = hud.map_or(east_dock.x.saturating_sub(grove_x), |b| {
         b.x.saturating_sub(grove_x)
     });
     let grove_y = h
@@ -3090,7 +3194,7 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
         east_dock,
         production,
         grove,
-        build_log,
+        hud,
     }
 }
 

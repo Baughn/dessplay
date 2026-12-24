@@ -152,6 +152,17 @@ pub struct StockSummary {
     pub active_provision: Option<String>,
 }
 
+/// One row of the `Inventory` HUD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryLine {
+    /// What it is.
+    pub item: ItemId,
+    /// Units in the whole workshop: carried, in machines and crates, and on the floor.
+    pub total: u64,
+    /// How many of those Isako is carrying herself.
+    pub carried: u32,
+}
+
 /// Read-only output returned by [`FactorySim::step`] for `ui/factory_view/`.
 #[derive(Clone, Debug)]
 pub struct SimOutput {
@@ -537,6 +548,32 @@ impl FactorySim {
             trees: self.world.tree_count() as u16,
             active_provision: self.world.active_provision_name.clone(),
         }
+    }
+
+    /// Everything in stock, in catalog order (so rows don't trade places as counts
+    /// change). Totals agree with `brain::total_available_stock`.
+    pub fn inventory(&self) -> Vec<InventoryLine> {
+        let mut totals: BTreeMap<ItemId, u64> = BTreeMap::new();
+        let held = self.brain.workers.iter().map(|w| &w.inventory);
+        let machines = self.world.machines.values();
+        let stores = held.chain(machines.flat_map(|m| [&m.outputs, &m.inputs]));
+        for (&id, &qty) in stores.flatten() {
+            *totals.entry(id).or_insert(0) += u64::from(qty);
+        }
+        for c in &self.world.cells {
+            if let crate::factory::world::SurfaceTile::FloorPile { item, count } = c.surface {
+                *totals.entry(item).or_insert(0) += u64::from(count);
+            }
+        }
+        totals
+            .into_iter()
+            .filter(|&(_, total)| total > 0)
+            .map(|(item, total)| InventoryLine {
+                item,
+                total,
+                carried: self.brain.workers.first().map_or(0, |w| w.count(item)),
+            })
+            .collect()
     }
 
     /// Read-only access to active surface world ghosts (for `ui/factory_view/` chalk overlay).

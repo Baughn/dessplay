@@ -19,7 +19,7 @@ use crate::factory::layout::{
 use crate::factory::persist::DepotBridge;
 use crate::factory::world::{
     ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, Rect, SurfaceTile, WorkerId,
-    World, compute_zones,
+    World,
 };
 
 /// Current high-level strategic mode of the Dual-Track `Director`.
@@ -630,8 +630,7 @@ impl Brain {
             }
             MilestoneKind::RoomCarveOut(rt) => {
                 world.room_tier = world.room_tier.max(rt);
-                let (eff_w, eff_h) = world.active_bounds();
-                world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+                world.zones = world.fitted_zones(catalog);
                 world.relocate_workbench_into_living(catalog);
                 world.prune_invalid_ghosts(catalog);
                 world.record_build(format!("Room Tier {rt}"), false);
@@ -2682,10 +2681,7 @@ impl Brain {
                 // Guard: valid iff a `DeconstructSurface` ghost OR a harvestable natural `Rock` exists here.
                 let is_deconstruct =
                     matches!(world.ghosts.get(&pos), Some(GhostOp::DeconstructSurface));
-                let is_rock = matches!(
-                    world.cell(pos).map(|c| c.surface),
-                    Some(SurfaceTile::Rock { .. })
-                );
+                let is_rock = world.is_harvestable_rock(pos);
                 if !is_deconstruct && !is_rock {
                     world.reserved.remove(&pos);
                     self.workers[wid].stack.pop();
@@ -3860,7 +3856,7 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
     }
 }
 
-/// Advance one tile from `cur` toward `target` on foot: around `zones.build_log`,
+/// Advance one tile from `cur` toward `target` on foot: around `zones.hud`,
 /// unbridged `SurfaceTile::Water` (unless `target` itself is a `Water` tile, for a
 /// swim) and the Living Space walls, which open only at [`ZoneRects::hatch`].
 ///
@@ -3875,7 +3871,7 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
     let max_y = world.height.saturating_sub(1);
     let cur = Pos::new(cur.x.min(max_x), cur.y.min(max_y));
     let clamped = Pos::new(target.x.min(max_x), target.y.min(max_y));
-    let bl = world.zones.build_log;
+    let bl = world.zones.hud;
     let goal = match bl {
         Some(r) if r.contains(clamped) => project_outside_rect(clamped, r, max_x, max_y),
         _ => clamped,

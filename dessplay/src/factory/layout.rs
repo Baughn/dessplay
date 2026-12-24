@@ -22,7 +22,7 @@ use crate::factory::catalog::{
     Catalog, Dir, GridScale, ItemId, MachineBehavior, MachineId, PortIo, RecipeId,
 };
 use crate::factory::world::{
-    Cell, GhostOp, KineticTile, Pos, Rect, SurfaceTile, TunnelRole, World, compute_zones,
+    Cell, GhostOp, KineticTile, Pos, Rect, SurfaceTile, TunnelRole, World,
 };
 
 /// One desired machine node fed into the layout planner.
@@ -88,7 +88,7 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
         world.height = target_h;
         world.cells = next_cells;
         let (eff_w, eff_h) = world.active_bounds();
-        world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+        world.zones = world.fitted_zones(catalog);
         world.try_switch_scale_if_empty(catalog, GridScale::for_size(eff_w, eff_h));
         world.relocate_workbench_into_living(catalog);
         world.prune_invalid_ghosts(catalog);
@@ -101,11 +101,10 @@ pub fn handle_resize(catalog: &Catalog, world: &mut World, new_w: u16, new_h: u1
     // immediately match the real viewport scale (e.g. initial small terminal < 56x24).
     world.try_switch_scale_if_empty(catalog, GridScale::for_size(vw, vh));
 
-    // Reconcile `world.zones` strictly against the live viewport `(eff_w, eff_h)` so
+    // Reconcile `world.zones` strictly against the live viewport so
     // any steady viewport reaches an exact fixed point in <= 1 transition and NEVER bounces!
     let wb = catalog.starter_kit.workbench_machine;
-    let (eff_w, eff_h) = world.active_bounds();
-    let next_zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+    let next_zones = world.fitted_zones(catalog);
     if world.zones != next_zones {
         let living_hits_machine = world.machines.values().any(|m| {
             if m.kind == wb {
@@ -198,8 +197,7 @@ pub fn plan_blueprint(
     // NEVER overwrite `world.zones` with stale `(world.width, world.height)`!
     // Always respect the live viewport-synced `world.zones` (only initializing if unset).
     if world.zones.living.w == 0 {
-        let (eff_w, eff_h) = world.active_bounds();
-        world.zones = compute_zones(catalog, eff_w, eff_h, world.room_tier);
+        world.zones = world.fitted_zones(catalog);
         world.relocate_workbench_into_living(catalog);
     }
     world.prune_invalid_ghosts(catalog);
@@ -215,7 +213,7 @@ pub fn plan_blueprint(
     let h = world.height;
     let (eff_w, eff_h) = world.active_bounds();
     let mut blocked = vec![false; usize::from(w) * usize::from(h)];
-    // Mark HUD header row 0, LivingZone, Timber Grove, BuildLog HUD, out-of-viewport
+    // Mark HUD header row 0, LivingZone, Timber Grove, bottom-right HUD, out-of-viewport
     // strips, and existing machines blocked for surface belts.
     mark_rect(&mut blocked, w, h, Rect::new(0, 0, w, 1));
     if eff_w < w {
@@ -226,7 +224,7 @@ pub fn plan_blueprint(
     }
     mark_rect(&mut blocked, w, h, world.zones.living);
     mark_rect(&mut blocked, w, h, world.zones.grove);
-    if let Some(bl) = world.zones.build_log {
+    if let Some(bl) = world.zones.hud {
         mark_rect(&mut blocked, w, h, bl);
     }
     // Natural unbuildable surface obstacles (river water, rocks, bridges) block surface belts.
@@ -423,13 +421,13 @@ fn enforce_su_and_area_budget(catalog: &Catalog, world: &World, nodes: &mut Vec<
     let (eff_w, eff_h) = world.active_bounds();
     let total_area = u32::from(eff_w) * u32::from(eff_h);
     let living_area = u32::from(world.zones.living.w) * u32::from(world.zones.living.h);
-    let build_log_area = world
+    let hud_area = world
         .zones
-        .build_log
+        .hud
         .map_or(0, |r| u32::from(r.w) * u32::from(r.h));
     let max_cells = (total_area
         .saturating_sub(living_area)
-        .saturating_sub(build_log_area)
+        .saturating_sub(hud_area)
         * 55)
         / 100;
     let mut used = 0u32;
@@ -476,7 +474,7 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
     let mut claimed_existing: Vec<u32> = Vec::new();
     let mut claimed_ghosts: Vec<Pos> = Vec::new();
     let mut occupied_rects: Vec<Rect> = vec![world.zones.living, world.zones.grove];
-    if let Some(bl) = world.zones.build_log {
+    if let Some(bl) = world.zones.hud {
         occupied_rects.push(bl);
     }
 
@@ -608,6 +606,23 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                     best = Some((score, cand_pos));
                 }
             }
+        }
+
+        // Dock full (the HUD column takes much of the right edge): stand as close to it
+        // as the production floor allows, not in some far corner.
+        if best.is_none() && zone == world.zones.east_dock {
+            let prod = world.zones.production;
+            let spots = (prod.y..prod.bottom().min(eff_h).saturating_sub(fh))
+                .flat_map(|y| (prod.x..prod.right().min(eff_w)).map(move |x| Pos::new(x, y)));
+            best = spots
+                .filter(|&p| {
+                    let halo =
+                        Rect::new(p.x.saturating_sub(2), p.y.saturating_sub(1), fw + 4, fh + 2);
+                    !occupied_rects.iter().any(|r| rects_overlap(*r, halo))
+                        && world.can_place_machine(catalog, node.kind, p)
+                })
+                .map(|p| (u32::from(p.manhattan(Pos::new(zone.x, zone.y))), p))
+                .min();
         }
 
         // Fallback anywhere on active floor if zone was tight (e.g. 44x24).
@@ -1067,7 +1082,7 @@ fn shaft_cell_forbidden(world: &World, p: Pos) -> bool {
         || p.x >= eff_w
         || p.y >= eff_h
         || world.zones.living.contains(p)
-        || world.zones.build_log.is_some_and(|bl| bl.contains(p))
+        || world.zones.hud.is_some_and(|bl| bl.contains(p))
         || matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
 }
 
@@ -1085,10 +1100,7 @@ fn machine_footprint_hits_ghosts_or_zones(
     }
     if rects_overlap(cand, world.zones.living)
         || rects_overlap(cand, world.zones.grove)
-        || world
-            .zones
-            .build_log
-            .is_some_and(|bl| rects_overlap(cand, bl))
+        || world.zones.hud.is_some_and(|bl| rects_overlap(cand, bl))
     {
         return true;
     }
@@ -1204,7 +1216,7 @@ fn route_kinetic_shafts(
         let will_move_x = cext.x != nearest.x;
         let will_move_y = cext.y != nearest.y;
 
-        // Prefer horizontal-first L-bend unless it would pass through living / build_log,
+        // Prefer horizontal-first L-bend unless it would pass through living / hud,
         // in which case route vertical-first around the obstacle.
         let horiz_first_hits_forbidden = {
             let mut hit = false;

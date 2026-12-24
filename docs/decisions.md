@@ -6788,3 +6788,20 @@ The walls are now obstacles for every worker, and the drawing and the pathing
 share one `ZoneRects::hatch()`, so they can't disagree about the door.
 `TRACE_FORMAT_VERSION` stays: the format is unchanged, and traces only ever
 replay faithfully on the build that recorded them.
+
+## The workshop's Inventory box (2026-12-24)
+
+Rule: same proposal, Bottom-right HUD.
+
+- **Whole workshop, Isako's share in parentheses** (user's choice, over either
+  one alone).
+- **One reserved column, not two boxes.** `ZoneRects::hud` covers `Recent` and
+  `Inventory` together, so every rule about not building or walking there holds
+  for both. It keeps its old name, `build_log`, in saves.
+- **It gives way to what is already built.** Clearing the floor under it would
+  have made her tear down crates in existing workshops, and a machine under the
+  HUD can't be walked up to. So it shrinks, or stays away, until there is space.
+- **Catalog order and slow pages**, rather than sorting by count: rows that
+  trade places draw the eye.
+- **Rocks under the HUD are out of reach.** Laying `Recent` over one when the
+  terminal grew could already leave her walking up to it forever.

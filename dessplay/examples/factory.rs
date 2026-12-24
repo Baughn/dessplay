@@ -8,7 +8,7 @@
 //! - A **Compact** (`48×24` right-column canvas) frame showing the `3×2`
 //!   small-terminal fallback.
 //!
-//! Run: `cargo run -p dessplay --example factory`
+//! Run: `cargo run -p dessplay --example factory [-- --height ROWS]`
 
 use dessplay::config::HouseguestMode;
 use dessplay::factory::SIM_TICK_MS;
@@ -139,9 +139,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 1. Spacious stage: 78×34 workshop canvas (simulating a 156×38 terminal's right half).
+    let height = match args.iter().position(|a| a == "--height") {
+        Some(pos) => args
+            .get(pos + 1)
+            .ok_or("--height requires a row count")?
+            .parse()?,
+        None => 34,
+    };
     let spacious = StageSize {
         total_w: 42 + 78,
-        total_h: 34,
+        total_h: height,
         chat_w: 42,
     };
     let mut terminal = Terminal::new(TestBackend::new(spacious.total_w, spacious.total_h))?;

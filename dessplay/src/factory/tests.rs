@@ -401,8 +401,8 @@ fn port_alignment_invariants_for_shafts_and_belts() -> Result<(), String> {
             );
         }
 
-        // 0b. Every placed machine must stay strictly outside the reserved `zones.build_log` rect!
-        if let Some(bl) = sim.world.zones.build_log {
+        // 0b. Every placed machine must stay strictly outside the reserved `zones.hud` rect!
+        if let Some(bl) = sim.world.zones.hud {
             for m in sim.world.machines.values() {
                 let sz = sim.catalog.machine(m.kind).effective_size(scale);
                 let mr = crate::factory::world::Rect::new(
@@ -2723,11 +2723,12 @@ fn workers_and_placements_avoid_recent_build_log_box() -> Result<(), String> {
 
     let mut sim = FactorySim::new(55, 64, 28).map_err(|e| e.0)?;
     let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    // Too short for an Inventory box: the HUD is just `Recent`.
     let expected_bl = compute_build_log_rect(64, 28, DEFAULT_BUILD_LOG_FOOTER_H);
-    assert_eq!(sim.world.zones.build_log, expected_bl);
+    assert_eq!(sim.world.zones.hud, expected_bl);
     let bl = expected_bl.ok_or("expected build_log on 64×28")?;
 
-    // Reject machine, floor pile, and tree placements inside `zones.build_log`.
+    // Reject machine, floor pile, and tree placements inside `zones.hud`.
     let inside = Pos::new(bl.x + 1, bl.y + 1);
     let crate_id = sim
         .catalog
@@ -2735,19 +2736,19 @@ fn workers_and_placements_avoid_recent_build_log_box() -> Result<(), String> {
         .ok_or("missing storage_crate")?;
     assert!(
         !sim.world.can_place_machine(&sim.catalog, crate_id, inside),
-        "must reject machine placement inside zones.build_log"
+        "must reject machine placement inside zones.hud"
     );
     assert_eq!(
         sim.world.drop_floor_pile(inside, sim.catalog.coal_item, 4),
         0,
-        "must reject FloorPile inside zones.build_log"
+        "must reject FloorPile inside zones.hud"
     );
     assert!(
         !sim.world.plant_tree(inside),
-        "must reject tree planting inside zones.build_log"
+        "must reject tree planting inside zones.hud"
     );
 
-    // Walk Isako around `zones.build_log` from multiple opposite sides: NEVER enter `bl`!
+    // Walk Isako around `zones.hud` from multiple opposite sides: NEVER enter `bl`!
     let routes = [
         (
             Pos::new(bl.x.saturating_sub(2), bl.y + 2),
@@ -2786,7 +2787,7 @@ fn workers_and_placements_avoid_recent_build_log_box() -> Result<(), String> {
         );
     }
 
-    // Thin viewport to 48×24 and confirm `zones.build_log` updates to the 18×5 live-viewport box!
+    // Thin viewport to 48×24 and confirm `zones.hud` updates to the 18×5 live-viewport box!
     let out = sim.step(&SimInput {
         viewport: (48, 24),
         now_ms: SIM_TICK_MS,
@@ -2794,7 +2795,7 @@ fn workers_and_placements_avoid_recent_build_log_box() -> Result<(), String> {
         active: true,
     });
     assert_eq!(
-        out.zones.build_log,
+        out.zones.hud,
         compute_build_log_rect(48, 24, DEFAULT_BUILD_LOG_FOOTER_H)
     );
     sim.assert_conservation().map_err(|e| e.to_string())?;
@@ -3781,7 +3782,7 @@ proptest! {
             .flat_map(|y| (w / 3..w).map(move |x| Pos::new(x, y)))
             .filter(|&p| {
                 !l.contains(p)
-                    && zones.build_log.is_none_or(|b| !b.contains(p))
+                    && zones.hud.is_none_or(|b| !b.contains(p))
                     && !matches!(sim.world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
             })
             .collect();
@@ -3823,4 +3824,162 @@ proptest! {
             prop_assert_eq!(sim.brain.workers[wid].pos, goal, "never arrived");
         }
     }
+
+    /// The HUD column is `Recent` plus, only if there is space, `Inventory` directly
+    /// on top of it, clear of the Living Space at every room size.
+    #[test]
+    fn proptest_hud_column_fits_every_canvas(w in 20u16..=160, h in 12u16..=80, tier in 1u8..=3) {
+        use crate::factory::world::{
+            DEFAULT_BUILD_LOG_FOOTER_H, MIN_INVENTORY_H, compute_build_log_rect, compute_zones,
+        };
+        let cat = Catalog::load_default().map_err(|e| TestCaseError::fail(e.0))?;
+        let zones = compute_zones(&cat, w, h, tier);
+        let recent = compute_build_log_rect(w, h, DEFAULT_BUILD_LOG_FOOTER_H);
+        prop_assert_eq!(zones.hud.is_some(), recent.is_some());
+        if let (Some(hud), Some(recent)) = (zones.hud, recent) {
+            prop_assert_eq!((hud.x, hud.w, hud.bottom()), (recent.x, recent.w, recent.bottom()));
+            let inventory_h = recent.y - hud.y;
+            prop_assert!(inventory_h == 0 || inventory_h >= MIN_INVENTORY_H);
+            if inventory_h > 0 {
+                prop_assert!(zones.east_dock.h >= 5, "no room for a dock: {zones:?}");
+                prop_assert!(zones.east_dock.y > zones.living.bottom());
+                prop_assert!(zones.east_dock.bottom() < hud.y);
+                prop_assert_eq!(zones.hud, compute_zones(&cat, w, h, 1).hud, "moves with the room");
+            }
+        }
+    }
+
+    /// `Inventory` only takes floor nobody has built on, wherever that leaves it.
+    #[test]
+    fn proptest_inventory_never_covers_what_is_already_built(
+        w in 56u16..=100,
+        h in 34u16..=60,
+        spots in prop::collection::vec(
+            (any::<prop::sample::Index>(), any::<prop::sample::Index>(), any::<bool>()), 0..4),
+    ) {
+        use crate::factory::world::{Rect, compute_zones};
+        let cat = Catalog::load_default().map_err(|e| TestCaseError::fail(e.0))?;
+        let mut sim = FactorySim::with_catalog(cat, 7, w, h);
+        let full = compute_zones(&sim.catalog, w, h, 1).hud
+            .ok_or_else(|| TestCaseError::fail("no HUD"))?;
+        let crate_kind = sim.catalog.machine_id("storage_crate")
+            .ok_or_else(|| TestCaseError::fail("no crate"))?;
+        // A workshop from before there was an Inventory box.
+        sim.world.zones.hud = None;
+        for (ix, iy, ghost) in spots {
+            let pos = Pos::new(
+                full.x + ix.index(usize::from(full.w)) as u16,
+                full.y + iy.index(usize::from(full.h - 7 - 3)) as u16,
+            );
+            if !sim.world.can_place_machine(&sim.catalog, crate_kind, pos) {
+                continue;
+            }
+            if ghost {
+                sim.world.ghosts.insert(pos, crate::factory::world::GhostOp::BuildMachine {
+                    kind: crate_kind, recipe: None, target_ore: None,
+                });
+            } else {
+                sim.world.place_machine_raw(&sim.catalog, crate_kind, pos, None, None);
+            }
+        }
+        let ghosts = sim.world.ghosts.clone();
+        crate::factory::layout::handle_resize(&sim.catalog, &mut sim.world, w, h);
+        let zones = sim.world.zones;
+        let hud = zones.hud.ok_or_else(|| TestCaseError::fail("no HUD"))?;
+        let recent_y = full.bottom() - 7;
+        let sz = sim.catalog.machine(crate_kind).effective_size(sim.world.scale);
+        for pos in sim.world.machines.values().map(|m| m.pos).chain(ghosts.keys().copied()) {
+            // (`Recent` itself always shows, as before.)
+            let m = Rect::new(pos.x, pos.y, u16::from(sz.0), u16::from(sz.1));
+            let hit = (hud.y..recent_y)
+                .any(|y| (hud.x..hud.right()).any(|x| m.contains(Pos::new(x, y))));
+            prop_assert!(!hit, "{hud:?} covers {m:?}");
+        }
+        crate::factory::layout::handle_resize(&sim.catalog, &mut sim.world, w, h);
+        prop_assert_eq!(sim.world.zones, zones, "a steady viewport must settle at once");
+    }
+}
+
+#[test]
+fn inventory_counts_the_whole_workshop_and_what_isako_carries() -> Result<(), String> {
+    let mut sim = FactorySim::new(7, 78, 40).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for tick in 0..6_000 {
+        sim.step_one_tick(&chat);
+        if tick % 500 != 0 {
+            continue;
+        }
+        let lines = sim.inventory();
+        assert!(lines.is_sorted_by_key(|l| l.item), "rows must not reorder");
+        for id in sim.catalog.items.iter().map(|d| d.id) {
+            let total = crate::factory::brain::total_available_stock(
+                &sim.catalog,
+                &sim.world,
+                &sim.brain.workers,
+                id,
+            );
+            let line = lines.iter().find(|l| l.item == id);
+            assert_eq!(line.map_or(0, |l| l.total), total);
+            assert_eq!(
+                line.map_or(0, |l| l.carried),
+                sim.brain.workers[0].count(id)
+            );
+        }
+    }
+    assert!(
+        !sim.inventory().is_empty(),
+        "nothing in stock after 25 minutes"
+    );
+    Ok(())
+}
+
+/// The HUD may land on a rock when the terminal grows. She must neither pick it
+/// nor keep walking up to one she had already picked.
+#[test]
+fn rocks_under_the_hud_are_left_alone() -> Result<(), String> {
+    use crate::factory::brain::Task;
+    let mut sim = FactorySim::new(7, 78, 40).map_err(|e| e.0)?;
+    let hud = sim.world.zones.hud.ok_or("no HUD")?;
+    let buried = Pos::new(hud.x + hud.w / 2, hud.y + hud.h / 2);
+    sim.world.cell_mut(buried).ok_or("out of bounds")?.surface =
+        SurfaceTile::Rock { boulder: false };
+    assert_ne!(sim.world.find_nearest_rock(buried), Some(buried));
+
+    let job = Task::RemoveEntity {
+        pos: buried,
+        ticks_left: 4,
+    };
+    sim.brain.workers[0].stack = vec![job.clone(), Task::MoveTo(buried)];
+    for _ in 0..200 {
+        sim.step_one_tick(&[]);
+    }
+    assert!(
+        !sim.brain.workers[0].stack.iter().any(|t| matches!(
+        t, Task::RemoveEntity { pos, .. } if *pos == buried)),
+        "stuck on a buried rock"
+    );
+    Ok(())
+}
+
+/// Less dock is left once the HUD has its `Inventory` box; crates that no longer
+/// fit must stay near the dock, not land in the opposite corner.
+#[test]
+fn overflowing_dock_machines_stay_near_the_dock() -> Result<(), String> {
+    let mut sim = FactorySim::new(7, 78, 34).map_err(|e| e.0)?;
+    let slot = sim.catalog.machine_id("storage_crate").ok_or("no crate")?;
+    let node = crate::factory::layout::PlannedNode {
+        kind: slot,
+        recipe: None,
+        target_ore: None,
+        layer: 0,
+    };
+    let belt = sim.catalog.item_id("belt_segment").ok_or("no belt")?;
+    crate::factory::layout::plan_blueprint(&sim.catalog, &mut sim.world, vec![node; 4], &[], belt);
+    let spots: Vec<Pos> = sim.world.ghosts.keys().copied().collect();
+    assert_eq!(spots.len(), 4);
+    assert!(
+        spots.iter().all(|p| p.x > 78 / 2),
+        "crates strayed from the dock: {spots:?}"
+    );
+    Ok(())
 }

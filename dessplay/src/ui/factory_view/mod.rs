@@ -1383,6 +1383,86 @@ mod tests {
     }
 
     #[test]
+    fn inventory_sits_directly_above_recent_when_there_is_space() {
+        let frame = |h: u16, punch: Option<Rect>, stock: &[(&str, u32, u32)], tick: u64| {
+            let canvas = Rect::new(0, 0, 78, h);
+            let mut buf = Buffer::empty(canvas);
+            let mut sim = FactorySim::new(0x0001_5A40, 78, h).unwrap();
+            for &(slug, carried, by_mojo) in stock {
+                let id = sim.catalog.item_id(slug).unwrap();
+                sim.brain.workers[0].add_item(id, carried);
+                sim.brain.workers[1].add_item(id, by_mojo);
+            }
+            sim.world.tick = tick;
+            render_sim_frame(&mut buf, &sim, canvas, punch, true);
+            (0..h)
+                .map(|y| {
+                    (0..78)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let stock = [
+            ("iron_ore", 2, 12),
+            ("coal", 0, 8),
+            ("crushed_copper", 12, 1234),
+        ];
+        let rows = frame(40, None, &stock, 0);
+        let find = |needle: &str| rows.iter().position(|r| r.contains(needle));
+        let all = rows.join("\n");
+        let title = find("─ Inventory ─").unwrap_or_else(|| panic!("no Inventory:\n{all}"));
+        let recent = find("─ Recent ─").unwrap();
+        assert!(title < recent && rows[recent - 1].contains('└'), "{all}");
+        assert!(all.contains("Iron Ore 14 (2)"), "{all}");
+        assert!(
+            all.contains("Coal 8  "),
+            "no parentheses when she has none:\n{all}"
+        );
+        assert!(
+            all.contains("… 1246 (12)│"),
+            "long names give way to counts:\n{all}"
+        );
+
+        // More kinds than rows: every one of them turns up on some page.
+        let kinds = [
+            "stone",
+            "tree_seed",
+            "wood_log",
+            "iron_ore",
+            "coal",
+            "copper_ore",
+            "zinc_ore",
+            "kira_shard",
+            "wood_plank",
+            "leather",
+            "sail_cloth",
+            "iron_ingot",
+            "cogwheel",
+        ];
+        let many: Vec<_> = kinds.iter().map(|k| (*k, 1, 0)).collect();
+        let pages: String = (0..5)
+            .map(|p| frame(40, None, &many, p * 60).join("\n"))
+            .collect();
+        assert!(pages.contains(" Inventory 1/"), "{pages}");
+        for name in ["Andesite 1", "Kira Shard 1", "Sail Cloth 1", "Cogwheel 1"] {
+            assert!(pages.contains(name), "{name} never shown:\n{pages}");
+        }
+
+        // No space, no panel; and a focused pane shows through it.
+        let short = frame(28, None, &stock, 0).join("\n");
+        assert!(
+            short.contains("Recent") && !short.contains("Inventory"),
+            "{short}"
+        );
+        let punched = frame(40, Some(Rect::new(0, 10, 78, 30)), &stock, 0).join("\n");
+        assert!(
+            !punched.contains("Inventory") && !punched.contains("Recent"),
+            "{punched}"
+        );
+    }
+
+    #[test]
     fn recent_builds_pane_stays_visible_after_shrinking_viewport_width() {
         let total = Rect::new(0, 0, 120, 34);
         let chat_wide = Rect::new(0, 0, 42, 34);
@@ -1905,16 +1985,17 @@ mod tests {
             "TrueColor Action: line must render in #8b949e dim grey"
         );
 
-        // Verify Recent box top border matches `zones.build_log.y`.
-        let expected_bl = overlay
-            .last_output
-            .as_ref()
-            .and_then(|o| o.zones.build_log)
-            .expect("78x34 canvas must have zones.build_log");
+        // Verify Recent box top border matches the shared geometry.
+        let expected_bl = crate::factory::world::compute_build_log_rect(
+            canvas.width,
+            canvas.height,
+            crate::factory::world::DEFAULT_BUILD_LOG_FOOTER_H,
+        )
+        .expect("78x34 canvas must have a Recent box");
         let recent_top_row = row_str(&buf, canvas.top() + expected_bl.y);
         assert!(
             recent_top_row.contains("Recent"),
-            "Recent box top border must match zones.build_log.y ({}), got: {recent_top_row:?}",
+            "Recent box top border must match compute_build_log_rect ({}), got: {recent_top_row:?}",
             expected_bl.y
         );
 

@@ -49,6 +49,10 @@ Add new days at the top. Add new entries at the bottom of existing days.
   mineshafts and short crosscuts to reach buried seeds, copper, zinc, and Kira
   shards instead of clearing whole rows. She also enters the chat level with
   where she stands, rides along when it scrolls, and always walks back out.
+- Added: Isako's Workshop now has an Inventory box directly above Recent when
+  there is space for it. It counts everything in the workshop, with what Isako
+  is carrying herself in parentheses (`Iron Ore 14 (2)`), and turns the page
+  every 15 seconds when the list is too long to fit.
 
 ## 2026-12-23
 

@@ -4223,6 +4223,8 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   `QuarryMap`, with mineshafts (two rows apart) and crosscuts to buried ore. The earlier
   "rightmost letter per row only" rule misread the user's report: the complaint
   was about mining letters she couldn't walk to, not about holes mid-sentence.
+- **Inventory box (2026-12-24, 0 protocol bump):** whole-workshop stock above
+  `Recent`, on floor reserved as one HUD column (`ZoneRects::hud`).
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

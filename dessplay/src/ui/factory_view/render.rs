@@ -321,7 +321,7 @@ pub(crate) fn paint_workshop(
     // 8. Ephemeral FX (compile flashes, west-seam sparks, Mojo bonks, trade parcels).
     paint_fx(buf, out, canvas, focus_punch, &pal);
 
-    // 9. Compact top header, bottom-right `Recent` constructions pane,
+    // 9. Compact top header, bottom-right `Inventory` and `Recent` boxes,
     // consistent bottom grumble bar (` > isako: ... `), quiet grey
     // `Action: <chain>` readout below it, and `[ Slipstream Comms ]` footer.
     paint_header(buf, sim, out, canvas, focus_punch, &pal);
@@ -335,7 +335,7 @@ pub(crate) fn paint_workshop(
     let show_action = !out.action_chain.is_empty() && canvas.height >= 5;
     let show_bark = out.telemetry.latest_bark.is_some() && canvas.height >= 4;
     let footer_h: u16 = comms_h + u16::from(show_bark) + u16::from(show_action);
-    paint_build_log(buf, sim, footer_h, canvas, focus_punch, &pal);
+    paint_hud_column(buf, sim, out, footer_h, canvas, focus_punch, &pal);
     if comms_h > 0 {
         paint_slipstream_comms(buf, comms, canvas, focus_punch, &pal);
     }
@@ -948,7 +948,7 @@ fn can_paint_tree_canopy(sim: &FactorySim, x: u16, y: u16, canvas: Rect) -> bool
     if sim.world.zones.living.contains(pos) {
         return false;
     }
-    if sim.world.zones.build_log.is_some_and(|bl| bl.contains(pos)) {
+    if sim.world.zones.hud.is_some_and(|bl| bl.contains(pos)) {
         return false;
     }
     matches!(
@@ -1974,25 +1974,122 @@ fn paint_slipstream_comms(
     }
 }
 
-fn paint_build_log(
+/// Bottom-right HUD column: `Recent`, with `Inventory` directly above it when the
+/// workshop has reserved space for it.
+fn paint_hud_column(
     buf: &mut Buffer,
     sim: &FactorySim,
+    out: &SimOutput,
     footer_h: u16,
     canvas: Rect,
     focus_punch: Option<Rect>,
     pal: &Palette,
 ) {
-    // Share the exact same viewport-clamped geometry helper as `world::compute_zones`
-    // (`zones.build_log`), keeping at least `DEFAULT_BUILD_LOG_FOOTER_H` so `Recent`
-    // stays pinned to the exact rectangle Isako & Mojos avoid (and lifts further only
-    // when `[ Slipstream Comms ]` adds extra footer rows).
-    let log_footer_h = footer_h.max(crate::factory::world::DEFAULT_BUILD_LOG_FOOTER_H);
-    let Some(zone) =
-        crate::factory::world::compute_build_log_rect(canvas.width, canvas.height, log_footer_h)
-    else {
+    use crate::factory::world::{DEFAULT_BUILD_LOG_FOOTER_H, Rect as Zone, compute_build_log_rect};
+    // `Recent` sits at the foot of `zones.hud`, lifted further only when
+    // `[ Slipstream Comms ]` adds extra footer rows. `Inventory` absorbs that lift:
+    // its top edge stays on the reserved floor's.
+    let Some(recent) = compute_build_log_rect(
+        canvas.width,
+        canvas.height,
+        footer_h.max(DEFAULT_BUILD_LOG_FOOTER_H),
+    ) else {
         return;
     };
+    paint_build_log(buf, sim, recent, canvas, focus_punch, pal);
+    if let Some(hud) = out.zones.hud
+        && hud.x == recent.x
+        && hud.w == recent.w
+        && recent.y >= hud.y.saturating_add(3)
+    {
+        let zone = Zone::new(hud.x, hud.y, hud.w, recent.y - hud.y);
+        paint_inventory(buf, sim, zone, canvas, focus_punch, pal);
+    }
+}
 
+/// How long each page stays up when `Inventory` doesn't fit (15s).
+const INVENTORY_PAGE_TICKS: u64 = 60;
+
+/// Workshop stock, with what Isako carries herself in parentheses: `o Iron Ore 14 (2)`.
+fn paint_inventory(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    zone: crate::factory::world::Rect,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    let rows = usize::from(zone.h.saturating_sub(2)).max(1);
+    let inner_w = usize::from(zone.w.saturating_sub(2));
+    let lines = sim.inventory();
+    let pages = lines.len().div_ceil(rows).max(1);
+    let page = (sim.world.tick / INVENTORY_PAGE_TICKS) as usize % pages;
+    let title = if pages > 1 {
+        format!(" Inventory {}/{pages} ", page + 1)
+    } else {
+        " Inventory ".to_string()
+    };
+    paint_hud_box(buf, zone, &title, canvas, focus_punch, pal);
+
+    let x0 = canvas.left().saturating_add(zone.x + 1);
+    let max_x = canvas.left().saturating_add(zone.right().saturating_sub(1));
+    let top = canvas.top().saturating_add(zone.y + 1);
+    let mut put = |x: u16, y: u16, text: &str, fg: Color| {
+        paint_str(
+            buf,
+            x,
+            y,
+            max_x,
+            text,
+            fg,
+            pal.header_bg,
+            Modifier::empty(),
+            focus_punch,
+        );
+        x.saturating_add(text.chars().count() as u16)
+    };
+    if lines.is_empty() {
+        put(x0, top, " (empty)", pal.dim);
+        return;
+    }
+    for (y, line) in (top..).zip(lines.iter().skip(page * rows).take(rows)) {
+        let def = sim.catalog.item(line.item);
+        let total = format!(" {}", line.total);
+        let carried = if line.carried > 0 {
+            format!(" ({})", line.carried)
+        } else {
+            String::new()
+        };
+        // Counts always show in full; a long name gives way.
+        let name_w = inner_w.saturating_sub(2 + total.len() + carried.len());
+        let name = if def.name.chars().count() > name_w {
+            let mut clipped: String = def.name.chars().take(name_w.saturating_sub(1)).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            def.name.clone()
+        };
+        let x = put(
+            x0,
+            y,
+            &format!("{} ", def.glyph),
+            pal.item_color(&def.color),
+        );
+        let x = put(x, y, &name, pal.dim);
+        let x = put(x, y, &total, pal.text);
+        put(x, y, &carried, pal.dim);
+    }
+}
+
+/// Empty bordered HUD box with `title` set into its top edge.
+fn paint_hud_box(
+    buf: &mut Buffer,
+    zone: crate::factory::world::Rect,
+    title: &str,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
     let rx = zone.right().saturating_sub(1);
     let by = zone.bottom().saturating_sub(1);
     for y in zone.y..zone.bottom() {
@@ -2025,19 +2122,31 @@ fn paint_build_log(
         }
     }
 
-    // Header title embedded in top border: `┌─ Recent ───┐`
+    // Header title embedded in top border: `┌─ Title ───┐`
     paint_str(
         buf,
         canvas.left().saturating_add(zone.x + 2),
         canvas.top().saturating_add(zone.y),
         canvas.left().saturating_add(rx),
-        " Recent ",
+        title,
         pal.chalk,
         pal.header_bg,
         Modifier::BOLD,
         focus_punch,
     );
+}
 
+fn paint_build_log(
+    buf: &mut Buffer,
+    sim: &FactorySim,
+    zone: crate::factory::world::Rect,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+) {
+    paint_hud_box(buf, zone, " Recent ", canvas, focus_punch, pal);
+
+    let rx = zone.right().saturating_sub(1);
     let inner_x = canvas.left().saturating_add(zone.x + 1);
     let inner_max_x = canvas.left().saturating_add(rx);
     let inner_w = usize::from(zone.w.saturating_sub(2));
