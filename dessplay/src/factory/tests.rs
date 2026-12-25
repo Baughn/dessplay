@@ -4052,7 +4052,7 @@ fn evening_chat(tick: u64) -> Vec<crate::factory::chat_mine::ChatScanRow> {
 /// small to be collected.)
 #[test]
 fn isako_keeps_supplying_projects_with_what_she_can_carry() -> Result<(), String> {
-    for (seed, w, h) in [(42, 78, 34), (1234, 48, 24), (5, 100, 50)] {
+    let evening = |seed: u64, w: u16, h: u16| -> Result<(), String> {
         let mut sim = FactorySim::new(seed, w, h).map_err(|e| e.0)?;
         let mut chat = Vec::new();
         for tick in 0..5 * 14_400u64 {
@@ -4062,16 +4062,36 @@ fn isako_keeps_supplying_projects_with_what_she_can_carry() -> Result<(), String
             }
             sim.step_one_tick(&chat);
             assert_pockets_within_limits(&sim)?;
+            let space = sim.world.shelf_space(&sim.catalog);
+            if tick % 20 == 0 && space > 0 {
+                let (catalog, world) = (&sim.catalog, &sim.world);
+                let book = catalog.book_item;
+                let loose = crate::factory::brain::total_available_stock(
+                    catalog,
+                    world,
+                    &sim.brain.workers,
+                    book,
+                );
+                let books = u64::from(world.shelved_books) + loose;
+                assert!(books <= u64::from(space), "{books} books for {space}");
+            }
         }
         sim.assert_conservation().map_err(|e| e.to_string())?;
+        assert!(sim.world.has_bench_or_ghost(), "({w}x{h}) no bench");
         assert!(
             sim.world.completed_milestones.len() >= 2,
             "({w}x{h}) only {} projects done after 5 hours; now: {}",
             sim.world.completed_milestones.len(),
             sim.brain.action_chain(&sim.catalog, &sim.world)
         );
-    }
-    Ok(())
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let runs = [(42, 78, 34), (1234, 48, 24), (3, 48, 34), (5, 100, 50)]
+            .map(|(seed, w, h)| scope.spawn(move || evening(seed, w, h)));
+        runs.into_iter()
+            .try_for_each(|run| run.join().unwrap_or_else(|_| Err("panicked".to_string())))
+    })
 }
 
 /// A sawmill takes 20 parts of four kinds: more than she can carry in one go.
@@ -4819,4 +4839,75 @@ fn a_pile_across_the_river_is_left_alone_until_there_is_a_bridge() -> Result<(),
     assert_eq!(stock(&sim), 0);
     assert_eq!(sim.world.find_floor_pile_for_item(log), None);
     Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: proptest_cases(32),
+        .. ProptestConfig::default()
+    })]
+
+    /// Whatever the size of the window, there's room for the bridge's paths and a bench,
+    /// also after she has planted trees wherever she can.
+    #[test]
+    fn proptest_there_is_room_for_a_bench_across_the_bridge(
+        w in 44u16..=130,
+        h in 22u16..=64,
+    ) {
+        let mut sim = riverside(w, h).map_err(TestCaseError::fail)?;
+        while let Some(p) = sim.world.find_grove_plant_pos() {
+            prop_assert!(sim.world.plant_tree(p));
+        }
+        let ends = sim.world.bridge_ends();
+        prop_assert!(ends.is_some(), "no bridge ends");
+        for end in ends.map_or([None; 2], |(a, b)| [Some(a), Some(b)]).into_iter().flatten() {
+            prop_assert_eq!(sim.world.cell(end).map(|c| c.surface), Some(SurfaceTile::Path));
+        }
+        let spots = sim.world.bench_spots();
+        prop_assert!(!spots.is_empty(), "no room for a bench");
+        for c in &mut sim.world.cells {
+            if matches!(c.surface, SurfaceTile::Bridge { .. }) {
+                c.surface = SurfaceTile::Water;
+            }
+        }
+        let cut_off = sim.world.cut_off();
+        prop_assert!(spots.iter().all(|&p| cut_off.contains(p)), "on the near side");
+    }
+
+    /// The window may change size while she sits across the river. She gets home, and
+    /// nothing is lost.
+    #[test]
+    fn proptest_resizing_while_she_sits_on_the_bench(
+        w in 48u16..=100,
+        h in 24u16..=50,
+        to in (40u16..=130, 20u16..=64),
+        back in any::<bool>(),
+    ) {
+        use crate::factory::brain::{Pastime, Task};
+        let mut sim = riverside(w, h).map_err(TestCaseError::fail)?;
+        let bench = sim.catalog.bench_item;
+        let spot = sim.world.bench_spots()[0];
+        prop_assert!(sim.world.place_bench(spot, bench));
+        *sim.world.ledger.recipe_out.entry(bench).or_insert(0) += 1;
+        let seat = Pos::new(spot.x + 1, spot.y - 1);
+        sim.brain.workers[0].pos = seat;
+        sim.brain.workers[0].stack = vec![Task::Laze {
+            pos: seat,
+            pastime: Pastime::SpaceOut,
+            ticks_left: 200,
+        }];
+        let chat = scan_lines(SAMPLE_WATCH_CHAT);
+        let mut been = std::collections::BTreeSet::new();
+        for (ticks, size) in [(40u32, (w, h)), (400, to), (1200, if back { (w, h) } else { to })] {
+            for _ in 0..ticks {
+                let now_ms = sim.world.tick * SIM_TICK_MS + SIM_TICK_MS;
+                sim.step(&SimInput { viewport: size, now_ms, chat_rows: chat.clone(), active: true });
+                assert_can_get_home(&sim).map_err(TestCaseError::fail)?;
+                been.insert(sim.brain.workers[0].pos);
+            }
+            let c = sim.assert_conservation();
+            prop_assert!(c.is_ok(), "{:?}", c);
+        }
+        prop_assert!(been.len() > 20, "she hardly moved: {:?}", been);
+    }
 }

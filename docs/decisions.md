@@ -6901,6 +6901,9 @@ Rule: the v2 proposal, §3 and §4.
   bank, were counted as stock, and she set off for them for ever. So the world now
   says what is out of reach (a flood fill with the rules of walking), and everything
   that picks a place to go asks it, instead of a check at each site.
+- **A spot is kept free for the bench.** She plants trees on the far bank as soon as
+  the bridge is done, usually before she has planks for a bench, and in a 48×34
+  workshop they took every place for one.
 - **Books on the shelf are a number in the world**, counted in the conservation check,
   not items in the alcove: there they'd be tidied, hauled and count as spares.
 - **`TRACE_FORMAT_VERSION` 9.** Saves needed nothing: the new fields have defaults and

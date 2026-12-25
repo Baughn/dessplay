@@ -1196,11 +1196,17 @@ impl World {
     /// The cells that nobody can walk to from the alcove, for want of a bridge. Pick
     /// nothing there to fetch, cut down, plant or build on.
     pub fn cut_off(&self) -> CutOff {
+        self.out_of_reach(true)
+    }
+
+    /// As [`World::cut_off`], if need be without using the `bridge`.
+    fn out_of_reach(&self, bridge: bool) -> CutOff {
         let (w, h) = (self.width, self.height);
         let index = |p: Pos| usize::from(p.y) * usize::from(w) + usize::from(p.x);
         let surface = |p: Pos| self.cell(p).map(|c| c.surface);
         let barred = |p: Pos| {
             matches!(surface(p), Some(SurfaceTile::Water))
+                || !bridge && matches!(surface(p), Some(SurfaceTile::Bridge { .. }))
                 || self.zones.hud.is_some_and(|hud| hud.contains(p))
         };
         // The river runs on below its last row, so there's no way round its end.
@@ -1492,20 +1498,18 @@ impl World {
 
     /// Places for a bench on the far side of the bridge, nearest to it first.
     pub fn bench_spots(&self) -> Vec<Pos> {
-        let Some((near, far)) = self.bridge_ends() else {
+        let Some((_, far)) = self.bridge_ends() else {
             return Vec::new();
         };
         let (w, h) = (self.width, self.height);
+        let far_bank = self.out_of_reach(false);
         let mut spots: Vec<(u16, Pos)> = (far.y.saturating_sub(4)..(far.y + 5).min(h))
             .flat_map(|y| {
                 (far.x.saturating_sub(8)..(far.x + 5).min(w)).map(move |x| Pos::new(x, y))
             })
             .filter(|p| {
-                let far_side = if near.y == far.y {
-                    p.x + BENCH_WIDTH <= far.x + 1
-                } else {
-                    p.y >= far.y
-                };
+                let far_side =
+                    (p.x..p.x + BENCH_WIDTH).all(|x| far_bank.contains(Pos::new(x, p.y)));
                 // Room for her head above it.
                 far_side
                     && self.bench_fits(*p)
@@ -1725,8 +1729,20 @@ impl World {
         };
 
         let cut_off = self.cut_off();
+        // Leave room for a bench, and for her head above it.
+        let bench = if self.has_bench_or_ghost() {
+            None
+        } else {
+            self.bench_spots().first().copied()
+        };
+        let for_bench = |p: Pos| {
+            bench.is_some_and(|b| {
+                (b.x..b.x + BENCH_WIDTH).contains(&p.x) && (b.y - 1..=b.y).contains(&p.y)
+            })
+        };
         let is_legal_base = |p: Pos| -> bool {
             !cut_off.contains(p)
+                && !for_bench(p)
                 && p.y >= min_y
                 && p.y < bottom
                 && p.x >= min_x

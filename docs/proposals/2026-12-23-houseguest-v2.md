@@ -120,7 +120,7 @@ Taking Osaka's best trick — and making it **100% data-driven via `upgrade_from
 | **Light** | `coal_oil_lamp` *(hand-crafted coal-powered light, warm flickering ember glow)* | `amber_work_lamp` *(T3 brass + kira halo)* | `electric_strip_light` *(factory-built clean overhead/desk lighting, zero coal)* |
 | **Pantry** | `corner_provision_stack` *(cardboard boxes & cans stacked in a corner)* | `brass_kettle_bar` *(unlocks `pour_over_tea` & `cup_ramen`)* | `mini_fridge` *(factory-built copper/brass refrigeration unit + cold drinks)* |
 | **Wall** | `chalk_wallboard` *(functional geometric Role badge)* | — | `relay_globe` *(Daikoku Relay holographic trophy)* |
-| **Books** | `plank_bookshelf` *(planks on stone blocks, first evening; holds 4)* | — | `pointless_bookshelf` *(holds 12; not quite pointless any more, but she still has AR glasses)* |
+| **Books** | `plank_bookshelf` *(planks on stone blocks, first evening; holds 4)* | `pointless_bookshelf` *(from the Studio on; holds 12; not quite pointless any more, but she still has AR glasses)* | — |
 | **Media** | *(empty until Studio)* | `handheld_monitor` *(small T2 diagnostic screen)* | `retro_crt_tv` *(T4 warm flicker synced to `playback_active` — zero `tv_feed` polling)* |
 | **Pet** | `folded_rag` *(Day-1 nap spot for `Mojo-1` & `Mojo-2`)* | `mojo_basket` *(T2 alloy/belt)* | `mojo_cushion` *(spawns `Mojo-3` + `kirabug_treat` dish)* |
 
@@ -145,7 +145,7 @@ Once Isako hits endgame and her automated factory + `Builder` Mojos no longer ne
   - *Swimming:* every few seconds she drifts to a neighbouring water tile, always one she can get home from.
   - *Books:* 20 scrip each, never sold on. A new book is read once and then goes on the shelf. While the shelf has room she buys new ones and doesn't reread; when it's full she stops buying and takes old ones down. Without a shelf she doesn't buy or read.
   - *Where she sits:* under a grown tree or on the bench, to read or to space out. Under a tree she may fall asleep. The tree she's under isn't felled.
-  - *The bridge* gets a short dirt path at both ends when it's finished (once; machines and belts may be built over it). After that she may put a bench beside it, on the far side only.
+  - *The bridge* gets a short dirt path at both ends when it's finished (once; machines and belts may be built over it). After that she may put a bench beside it, on the far side only. She plants no trees where the bench would go.
   - *Across the river:* without a bridge, nothing on the far bank is counted, fetched, felled, planted or built on (`World::cut_off`). The river runs on under the status line, so there's no way round its end.
   - *Not weighed:* overfull pockets, and clearing machines out of a workshop that shrank.
   - *Coal:* having some (`world.coal_heap`, a pile by the chat that nobody tidies away) is worth a lot to her, putting it in a furnace very little. While a furnace is cold and there is coal, she finds something else to do. After 2 minutes cold it starts to nag at her, more and more, until she does it herself.
