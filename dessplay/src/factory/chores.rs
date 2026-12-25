@@ -18,6 +18,10 @@ pub enum Chore {
     Build,
     /// Make something for her Living Space.
     Furnish,
+    /// Lay wooden floorboards over the bare dirt inside her alcove.
+    Flooring,
+    /// Move a piece of furniture to a better spot in her alcove.
+    Rearrange,
     /// Plant and chop trees.
     Grove,
     /// Have, or order, something nice to eat or drink.
@@ -34,6 +38,8 @@ pub enum Chore {
     Tidy,
     /// Go swimming.
     Swim,
+    /// Cast a line at the pond.
+    Fish,
     /// Buy a book.
     BuyBook,
     /// Read outdoors.
@@ -50,9 +56,11 @@ impl Chore {
         match self {
             Self::Snack => 150,
             Self::Furnish => 130,
+            Self::Rearrange => 125,
             Self::Build => 120,
+            Self::Flooring => 115,
             Self::BuyBook => 110,
-            Self::Grove | Self::Swim | Self::Read | Self::Daydream | Self::Loaf => 100,
+            Self::Grove | Self::Swim | Self::Fish | Self::Read | Self::Daydream | Self::Loaf => 100,
             Self::Trade => 90,
             Self::Project(_) => 80,
             // Digging is all right, and leaving it for the Mojos is better still.
@@ -72,7 +80,7 @@ impl Chore {
     pub fn is_leisure(self) -> bool {
         matches!(
             self,
-            Self::Swim | Self::Read | Self::Daydream | Self::Loaf | Self::Snack
+            Self::Swim | Self::Fish | Self::Read | Self::Daydream | Self::Loaf | Self::Snack
         )
     }
 }

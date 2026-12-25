@@ -3903,7 +3903,10 @@ proptest! {
             .filter(|&p| {
                 !l.contains(p)
                     && zones.hud.is_none_or(|b| !b.contains(p))
-                    && !matches!(sim.world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+                    && !matches!(
+                        sim.world.cell(p).map(|c| c.surface),
+                        Some(SurfaceTile::Water | SurfaceTile::Pond { .. })
+                    )
             })
             .collect();
         let room: Vec<Pos> = (l.y + 1..l.bottom() - 1)
@@ -4786,8 +4789,10 @@ fn what_is_cut_off_is_what_she_cannot_walk_to() -> Result<(), String> {
         for y in 1..world.height {
             for x in 0..world.width {
                 let p = Pos::new(x, y);
-                let skip = matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
-                    || world.zones.living.contains(p)
+                let skip = matches!(
+                    world.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Water | SurfaceTile::Pond { .. })
+                ) || world.zones.living.contains(p)
                     || world.zones.hud.is_some_and(|hud| hud.contains(p));
                 if !skip {
                     let walks = can_walk(world.zones.threshold, p, world);
@@ -4910,4 +4915,237 @@ proptest! {
         }
         prop_assert!(been.len() > 20, "she hardly moved: {:?}", been);
     }
+}
+
+/// Edge-to-edge terrain biome, reusable pond stamp with fish, and clearable bushes
+/// that yield cleanly to factory construction.
+#[test]
+fn terrain_covers_outdoor_pane_with_pond_and_clearable_bushes() -> Result<(), String> {
+    use crate::factory::terrain::{FeatureBounds, GroundTile, stamp_pond_at};
+    use crate::factory::world::Rect;
+
+    let sim = FactorySim::new(11, 78, 34).map_err(|e| e.0)?;
+    let mut ground_kinds = std::collections::BTreeSet::new();
+    let mut pond_tiles = 0usize;
+    let mut fish_tiles = 0usize;
+    let mut bush_pos: Option<Pos> = None;
+
+    for y in 1..32 {
+        for x in 0..78 {
+            let p = Pos::new(x, y);
+            if sim.world.zones.living.contains(p)
+                || sim.world.zones.hud.is_some_and(|h| h.contains(p))
+            {
+                continue;
+            }
+            let c = sim.world.cell(p).ok_or("missing cell")?;
+            ground_kinds.insert(c.ground);
+            match c.surface {
+                SurfaceTile::Pond { fish } => {
+                    pond_tiles += 1;
+                    if fish {
+                        fish_tiles += 1;
+                    }
+                }
+                SurfaceTile::Bush => {
+                    bush_pos.get_or_insert(p);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        ground_kinds.contains(&GroundTile::Meadow)
+            && ground_kinds.contains(&GroundTile::Dirt)
+            && ground_kinds.contains(&GroundTile::Pebble)
+            && ground_kinds.contains(&GroundTile::Reed),
+        "expected rich ground cover across pane, got {ground_kinds:?}"
+    );
+    assert!(pond_tiles >= 6, "expected pond tiles, got {pond_tiles}");
+    assert!(fish_tiles >= 1, "expected fish tiles in pond");
+    assert!(
+        sim.world.find_pond_fishing_spot().is_some(),
+        "expected walkable fishing bank next to pond"
+    );
+
+    // Clearable bush: machines/belts can build directly over it.
+    if let Some(bp) = bush_pos {
+        assert!(sim.world.is_open(bp), "bush must be buildable-over");
+    }
+
+    // Reusable Phase-4 destination stamp: `stamp_pond_at` works on an arbitrary canvas.
+    let mut dest = FactorySim::new(99, 48, 24).map_err(|e| e.0)?;
+    for c in &mut dest.world.cells {
+        if !matches!(c.surface, SurfaceTile::MachinePart { .. }) {
+            c.surface = SurfaceTile::Empty;
+            c.ground = GroundTile::Dirt;
+        }
+    }
+    let bounds = FeatureBounds {
+        area: Rect::new(2, 2, 40, 18),
+        keep_out: vec![dest.world.zones.living],
+    };
+    let pond_rect = stamp_pond_at(&mut dest.world, &bounds, Pos::new(8, 8), 5, 3, 42);
+    assert!(pond_rect.is_some(), "reusable pond stamp must succeed");
+    assert!(dest.world.find_pond_fishing_spot().is_some());
+    Ok(())
+}
+
+/// Isako crafts a fishing rod from wood planks, walks to the pond bank, casts her
+/// line (`WorkerView::fishing`), catches & releases, returns the rod to her alcove,
+/// and conserves mass on every tick.
+#[test]
+fn isako_crafts_a_fishing_rod_and_fishes_at_the_pond() -> Result<(), String> {
+    use crate::factory::brain::WorkerKind;
+    let mut sim = riverside(78, 34)?;
+    let plank = sim.catalog.wood_plank_item;
+    hand(&mut sim, plank, 8);
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+
+    let mut saw_fishing = false;
+    let mut saw_rod = false;
+    let rod = sim.catalog.fishing_rod_item;
+    for _ in 0..24_000 {
+        sim.step_one_tick(&chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.total_in_world(rod) > 0 {
+            saw_rod = true;
+        }
+        let view = sim.snapshot_view();
+        if view
+            .workers
+            .iter()
+            .any(|w| w.kind == WorkerKind::Isako && w.fishing.is_some())
+        {
+            saw_fishing = true;
+            break;
+        }
+    }
+    assert!(saw_rod, "expected Isako to craft a fishing rod");
+    assert!(saw_fishing, "expected Isako to fish at the pond");
+    // Let her finish fishing and put the rod away without losing mass.
+    for _ in 0..400 {
+        sim.step_one_tick(&chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Isako starts on bare dirt in her alcove, lays wooden floorboards tile-by-tile
+/// (1:1 conserved `wood_plank`), extends them when her room grows, and refunds any
+/// out-of-bounds planks into alcove storage if the viewport shrinks.
+#[test]
+fn isako_lays_wooden_planks_tile_by_tile_and_refunds_on_shrink() -> Result<(), String> {
+    let mut sim = riverside(78, 34)?;
+    assert!(
+        sim.world.living_planks.is_empty(),
+        "alcove must start with bare dirt"
+    );
+    // Give her a Press + spare planks so Chore::Flooring is eligible.
+    let press = sim.catalog.machine_id("mechanical_press").ok_or("press")?;
+    let press_item = sim.catalog.machine(press).item;
+    let prod = sim.world.zones.production;
+    let mut placed_press = false;
+    'find_press: for y in prod.y..prod.bottom() {
+        for x in prod.x..prod.right() {
+            let p = Pos::new(x, y);
+            if sim
+                .world
+                .place_machine_raw(&sim.catalog, press, p, None, None)
+                .is_some()
+            {
+                *sim.world.ledger.recipe_out.entry(press_item).or_insert(0) += 1;
+                placed_press = true;
+                break 'find_press;
+            }
+        }
+    }
+    assert!(placed_press, "failed to place press");
+    let plank = sim.catalog.wood_plank_item;
+    hand(&mut sim, plank, 48);
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+
+    for _ in 0..16_000 {
+        sim.step_one_tick(&chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.living_planks.len() >= 6 {
+            break;
+        }
+    }
+    let laid = sim.world.living_planks.len();
+    assert!(
+        laid >= 6,
+        "expected Isako to lay >= 6 floor planks, got {laid}"
+    );
+
+    // Shrinking the viewport so the Living Space shifts must refund any out-of-bounds
+    // planks 1:1 back to alcove storage with zero conservation delta.
+    crate::factory::layout::handle_resize(&sim.catalog, &mut sim.world, 48, 24);
+    let inner = sim.world.living_inner_rect();
+    assert!(
+        sim.world.living_planks.keys().all(|&p| inner.contains(p)),
+        "no floor plank may remain outside living_inner_rect after shrink"
+    );
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Furniture lands in preferred non-overlapping alcove spots (never overlapping the
+/// workbench or hatch doorway), and Isako physically rearranges misplaced props
+/// when her room expands.
+#[test]
+fn isako_prefers_alcove_spots_and_rearranges_furniture() -> Result<(), String> {
+    use crate::factory::catalog::LivingSlot;
+
+    let mut sim = riverside(78, 34)?;
+    for slug in [
+        "crate_planning_table",
+        "bedroll_pallet",
+        "coal_oil_lamp",
+        "plank_bookshelf",
+    ] {
+        let pid = sim.catalog.prop_id(slug).ok_or("prop")?;
+        let item = sim.catalog.prop(pid).item;
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += 1;
+        let old = sim.world.install_living_prop(&sim.catalog, pid, None);
+        assert!(old.is_none());
+    }
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+
+    let inner = sim.world.living_inner_rect();
+    let light_pos = sim.world.living_prop_pos[&LivingSlot::Light];
+    let books_pos = sim.world.living_prop_pos[&LivingSlot::Books];
+    let bed_pos = sim.world.living_prop_pos[&LivingSlot::Bed];
+    let desk_pos = sim.world.living_prop_pos[&LivingSlot::Desk];
+    assert_eq!(light_pos.y, inner.y, "Light should hug back wall");
+    assert_eq!(books_pos.y, inner.y, "Bookshelf should hug back wall");
+    assert!(bed_pos.x >= desk_pos.x, "Bed should sit right of Desk");
+
+    // Expand room to Studio (Tier 2): Bed & Bookshelf should want to move into the
+    // newly opened Studio corners, and Isako moves them while conserving mass.
+    sim.world.room_tier = 2;
+    sim.world.zones = sim.world.fitted_zones(&sim.catalog);
+    sim.world.relocate_workbench_into_living(&sim.catalog);
+    let pending = sim.world.find_prop_to_rearrange(&sim.catalog);
+    assert!(
+        pending.is_some(),
+        "expanding to Studio should prompt furniture rearrangement"
+    );
+    let (moved_slot, old_pos, _target_pos) = pending.ok_or("pending move")?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    let mut moved = false;
+    for _ in 0..8_000 {
+        sim.step_one_tick(&chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.living_prop_pos.get(&moved_slot).copied() != Some(old_pos) {
+            moved = true;
+            break;
+        }
+    }
+    assert!(
+        moved,
+        "expected Isako to move {moved_slot:?} out of {old_pos:?}"
+    );
+    Ok(())
 }

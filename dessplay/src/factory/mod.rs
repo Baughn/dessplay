@@ -13,6 +13,7 @@ pub mod depot;
 pub mod ids;
 pub mod layout;
 pub mod persist;
+pub mod terrain;
 pub mod trace;
 pub mod world;
 
@@ -131,6 +132,8 @@ pub struct WorkerView {
     pub threshold_crossing: bool,
     /// True iff this worker is currently taking a leisure swim on a `SurfaceTile::Water` tile.
     pub swimming: bool,
+    /// Adjacent pond cell her fishing line is cast into, if fishing right now.
+    pub fishing: Option<Pos>,
     /// What she is doing on her bench or under a tree, if she is sitting there.
     pub lazing: Option<crate::factory::brain::Pastime>,
     /// True iff actively executing a hand-craft, mining strike, or build task.
@@ -493,7 +496,8 @@ impl FactorySim {
 
     /// Restore full state from a base64 save string produced by [`Self::save_base64`].
     pub fn restore_base64(encoded: &str, catalog: Catalog) -> Result<Self, PersistError> {
-        let env = FactorySaveEnvelope::decode_base64(encoded, &catalog)?;
+        let mut env = FactorySaveEnvelope::decode_base64(encoded, &catalog)?;
+        env.world.ensure_terrain_and_living_layout(&catalog);
         Ok(Self {
             catalog,
             world: env.world,
@@ -705,6 +709,7 @@ impl FactorySim {
                         Some(
                             crate::factory::brain::Task::Rest { .. }
                                 | crate::factory::brain::Task::Laze { .. }
+                                | crate::factory::brain::Task::Fish { .. }
                         )
                     ) {
                         None
@@ -769,6 +774,14 @@ impl FactorySim {
                     living_pose,
                     threshold_crossing,
                     swimming,
+                    fishing: match w.stack.last() {
+                        Some(crate::factory::brain::Task::Fish { bank, water, .. })
+                            if *bank == w.pos =>
+                        {
+                            Some(*water)
+                        }
+                        _ => None,
+                    },
                     lazing: match w.stack.last() {
                         Some(crate::factory::brain::Task::Laze { pos, pastime, .. })
                             if *pos == w.pos =>
@@ -787,6 +800,8 @@ impl FactorySim {
                                     | crate::factory::brain::Task::RemoveEntity { .. }
                                     | crate::factory::brain::Task::TendTree { .. }
                                     | crate::factory::brain::Task::Trade { .. }
+                                    | crate::factory::brain::Task::LayFloor { .. }
+                                    | crate::factory::brain::Task::MoveProp { .. }
                             )
                         ),
                 }

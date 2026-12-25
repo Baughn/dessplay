@@ -9,8 +9,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::factory::catalog::{
-    BarkEvent, Catalog, ItemId, MachineBehavior, MachineId, MilestoneKind, MojoTier, PlaceableKind,
-    PortIo, PropId, RecipeId,
+    BarkEvent, Catalog, ItemId, LivingSlot, MachineBehavior, MachineId, MilestoneKind, MojoTier,
+    PlaceableKind, PortIo, PropId, RecipeId,
 };
 use crate::factory::chat_mine::{ChatQuarry, ChatScanRow};
 use crate::factory::chores::{Chore, Whims, diminishing};
@@ -19,8 +19,8 @@ use crate::factory::layout::{
 };
 use crate::factory::persist::DepotBridge;
 use crate::factory::world::{
-    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, Rect, Seat, SurfaceTile,
-    WorkerId, World,
+    ActiveCraft, FxKind, GhostOp, GroundTile, KineticTile, Pos, ProjectEscrow, Rect, Seat,
+    SurfaceTile, WorkerId, World,
 };
 
 /// Current high-level strategic mode of the Dual-Track `Director`.
@@ -143,6 +143,35 @@ pub enum Task {
         /// Putting it back, rather than taking one.
         put: bool,
     },
+    /// Cast her fishing rod from `bank` into adjacent pond cell `water` (catch & release).
+    Fish {
+        /// Walkable bank tile where Isako sits/stands.
+        bank: Pos,
+        /// Adjacent [`SurfaceTile::Pond`] cell her bobber floats on.
+        water: Pos,
+        /// Remaining leisure fishing ticks.
+        ticks_left: u16,
+    },
+    /// Lay `1× wood_plank` onto bare dirt tile `pos` inside her alcove.
+    LayFloor {
+        /// Interior alcove cell to plank.
+        pos: Pos,
+        /// Remaining work ticks.
+        ticks_left: u8,
+    },
+    /// Pick up an installed Living Space prop at `from` and move it to `to`.
+    MoveProp {
+        /// Slot of the prop being moved.
+        slot: LivingSlot,
+        /// Current prop position (walk here first to pick up).
+        from: Pos,
+        /// Preferred destination position inside the alcove.
+        to: Pos,
+        /// True once Isako has picked up the prop at `from`.
+        picked_up: bool,
+        /// Remaining ticks setting the prop down at `to`.
+        ticks_left: u8,
+    },
 }
 
 /// What Isako does on her bench or under a tree.
@@ -208,6 +237,8 @@ const PLENTY_OF_COAL: u64 = 24;
 
 /// How long she reads at a time: a minute.
 const READ_TICKS: u16 = 240;
+/// How long she fishes at the pond per outing: 35 seconds.
+const FISH_TICKS: u16 = 140;
 /// How long she spaces out for.
 const SPACE_OUT_TICKS: u16 = 96;
 /// How long she sleeps if she drops off.
@@ -879,6 +910,23 @@ impl Brain {
         }
         world.completed_milestones.insert(escrow.milestone);
 
+        let grant_prop = |world: &mut World, slug: &str| {
+            let Some(pid) = catalog.prop_id(slug) else {
+                return;
+            };
+            let prop = catalog.prop(pid);
+            if let Some(&cur_id) = world.living_props.get(&prop.slot)
+                && catalog.prop(cur_id).tier >= prop.tier
+            {
+                return;
+            }
+            if let Some(old_item) = world.install_living_prop(catalog, pid, None) {
+                world.store_in_alcove(catalog, old_item, 1);
+            }
+            *world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
+            world.record_build(catalog.item(prop.item).name.clone(), false);
+        };
+
         match ms.kind {
             MilestoneKind::ToolUnlock(tool_item) => {
                 if let Some(isako) = self.workers.first_mut() {
@@ -891,6 +939,9 @@ impl Brain {
             }
             MilestoneKind::MachineUnlock(mid) => {
                 world.unlocked_machines.insert(mid);
+                if ms.slug == "unlock_steam_boiler" {
+                    grant_prop(world, "electric_strip_light");
+                }
             }
             MilestoneKind::ItemUnlock(_) => {}
             MilestoneKind::MojoUpgrade(tier) => {
@@ -911,6 +962,9 @@ impl Brain {
                         threshold_ticks: 0,
                     });
                 }
+                if tier == MojoTier::Builder {
+                    grant_prop(world, "mojo_cushion");
+                }
                 world.record_build(format!("Mojo {tier:?}"), false);
             }
             MilestoneKind::RoomCarveOut(rt) => {
@@ -922,13 +976,18 @@ impl Brain {
             }
             MilestoneKind::PropGrant(prop_id) => {
                 let prop = catalog.prop(prop_id);
-                if let Some(old_prop) = world.living_props.insert(prop.slot, prop_id) {
-                    world.store_in_alcove(catalog, catalog.prop(old_prop).item, 1);
+                grant_prop(world, &prop.slug);
+                if ms.slug == "forge_studio_comforts" {
+                    grant_prop(world, "brass_kettle_bar");
+                } else if ms.slug == "forge_sanctum_rig" {
+                    grant_prop(world, "mini_fridge");
+                    grant_prop(world, "retro_crt_tv");
                 }
-                *world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
-                world.record_build(catalog.item(prop.item).name.clone(), false);
             }
             MilestoneKind::RelayStage(stage) => {
+                if stage == 4 {
+                    grant_prop(world, "relay_globe");
+                }
                 world.record_build(format!("Relay Stage {stage}"), false);
             }
         }
@@ -1425,6 +1484,19 @@ impl Brain {
         if has("mechanical_press") && next_living_prop(catalog, world, &self.workers).is_some() {
             chores.push((Chore::Furnish, 700));
         }
+        if world.find_prop_to_rearrange(catalog).is_some() {
+            chores.push((Chore::Rearrange, 620));
+        }
+        let unplanked = world.unplanked_living_count();
+        if has("mechanical_press") && unplanked > 0 {
+            let planks =
+                total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item);
+            let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
+            if planks >= 4 || (has("sawmill") && logs >= 4) || logs >= 8 {
+                let laid = world.living_planks.len() as u64;
+                chores.push((Chore::Flooring, diminishing(640, 32, laid).max(240)));
+            }
+        }
         let trees = world.tree_count() as u64;
         let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
         let mut grove = 0;
@@ -1467,6 +1539,15 @@ impl Brain {
         if world.find_swim_water_tile().is_some() {
             chores.push((Chore::Swim, 320));
         }
+        if world.find_pond_fishing_spot().is_some() {
+            let has_rod = self.at_bench(catalog, world, catalog.fishing_rod_item) > 0;
+            let planks =
+                total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item);
+            let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
+            if has_rod || (has("mechanical_press") && (planks >= 2 || logs >= 2)) {
+                chores.push((Chore::Fish, 310));
+            }
+        }
         let space = world.shelf_space(catalog);
         let unread = self.at_bench(catalog, world, catalog.book_item) > 0;
         let full = space > 0 && world.shelved_books >= space;
@@ -1506,6 +1587,8 @@ impl Brain {
         match chore {
             Chore::Build => self.start_building(catalog, world),
             Chore::Furnish => self.start_furnishing(catalog, world),
+            Chore::Flooring => self.start_flooring(catalog, world),
+            Chore::Rearrange => self.start_rearranging(catalog, world),
             Chore::Grove => self.start_grove_work(catalog, world),
             Chore::Snack => self.start_snack(catalog, world),
             Chore::Trade => self.start_selling(catalog, world),
@@ -1514,6 +1597,7 @@ impl Brain {
             Chore::Tend => self.push_gofer_hungry_machine(catalog, world),
             Chore::Tidy => self.start_tidying(catalog, world),
             Chore::Swim => self.start_swim(world),
+            Chore::Fish => self.start_fishing(catalog, world),
             Chore::BuyBook => self.resolve(catalog, world, catalog.book_item, 1, Need::AtBench),
             Chore::Read => self.start_reading(catalog, world),
             Chore::Daydream => self.start_daydreaming(world),
@@ -1636,19 +1720,30 @@ impl Brain {
         true
     }
 
-    /// Make and put up something cheap and homely.
+    /// Make and put up something homely in its preferred alcove spot.
     fn start_furnishing(&mut self, catalog: &Catalog, world: &mut World) -> bool {
         let Some(prop_id) = next_living_prop(catalog, world, &self.workers) else {
             return false;
         };
         let prop_item = catalog.prop(prop_id).item;
         if self.at_bench(catalog, world, prop_item) >= 1 {
-            let target =
-                living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2);
-            self.take_at_bench(catalog, world, prop_item, 1);
             let slot = catalog.prop(prop_id).slot;
-            if let Some(old) = world.living_props.insert(slot, prop_id) {
-                world.store_in_alcove(catalog, catalog.prop(old).item, 1);
+            let preferred = world
+                .living_prop_pos
+                .get(&slot)
+                .copied()
+                .filter(|&p| world.score_prop_pos(catalog, slot, p, Some(slot)).is_some())
+                .or_else(|| {
+                    world
+                        .preferred_prop_pos(catalog, slot, Some(slot))
+                        .map(|(p, _)| p)
+                });
+            let target = preferred.unwrap_or_else(|| {
+                living_interior_pos(world, world.zones.living.w / 2, world.zones.living.h / 2)
+            });
+            self.take_at_bench(catalog, world, prop_item, 1);
+            if let Some(old_item) = world.install_living_prop(catalog, prop_id, preferred) {
+                world.store_in_alcove(catalog, old_item, 1);
             }
             world.record_build(catalog.item(prop_item).name.clone(), false);
             let w = &mut self.workers[0];
@@ -1665,6 +1760,56 @@ impl Brain {
             return true;
         }
         self.resolve(catalog, world, prop_item, 1, Need::AtBench)
+    }
+
+    /// Lay wooden floorboards tile-by-tile over bare dirt inside her alcove.
+    fn start_flooring(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some(tile) = world.next_unplanked_living_tile() else {
+            return false;
+        };
+        let plank = catalog.wood_plank_item;
+        let held = self.workers[0].count(plank);
+        if held >= 1 {
+            let w = &mut self.workers[0];
+            w.stack.push(Task::LayFloor {
+                pos: tile,
+                ticks_left: 2,
+            });
+            w.stack.push(Task::MoveTo(tile));
+            return true;
+        }
+        let batch = (world.unplanked_living_count() as u32).min(6);
+        let alcove = world.alcove_stock(catalog, plank);
+        if alcove >= 1 {
+            return self.push_fetch_from_alcove(catalog, world, plank, alcove.min(batch));
+        }
+        self.resolve(catalog, world, plank, batch.min(4), Need::InHand)
+    }
+
+    /// Walk over to a misplaced piece of alcove furniture and move it to its preferred spot.
+    fn start_rearranging(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some((slot, from, to)) = world.find_prop_to_rearrange(catalog) else {
+            return false;
+        };
+        let walk_from = if world.zones.living.contains(from) && !world.zones.is_living_wall(from) {
+            from
+        } else {
+            world.workbench_pos(catalog)
+        };
+        if !can_walk(self.workers[0].pos, walk_from, world) || !can_walk(walk_from, to, world) {
+            return false;
+        }
+        let w = &mut self.workers[0];
+        w.stack.push(Task::MoveProp {
+            slot,
+            from: walk_from,
+            to,
+            picked_up: false,
+            ticks_left: 3,
+        });
+        w.stack.push(Task::MoveTo(walk_from));
+        self.whims.under_way = false;
+        true
     }
 
     /// Chalk out a bridge over the river once there are planks to spare, so the far
@@ -1873,6 +2018,32 @@ impl Brain {
             ticks_left: 60,
         });
         w.stack.push(Task::MoveTo(water));
+        self.whims.under_way = false;
+        true
+    }
+
+    /// Craft (once) or grab her fishing rod and cast a line at the pond (catch & release).
+    fn start_fishing(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some((bank, water)) = world.find_pond_fishing_spot() else {
+            return false;
+        };
+        if !can_walk(self.workers[0].pos, bank, world) {
+            return false;
+        }
+        let rod = catalog.fishing_rod_item;
+        if self.workers[0].count(rod) == 0 {
+            if world.alcove_stock(catalog, rod) > 0 {
+                return self.push_fetch_from_alcove(catalog, world, rod, 1);
+            }
+            return self.resolve(catalog, world, rod, 1, Need::InHand);
+        }
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Fish {
+            bank,
+            water,
+            ticks_left: FISH_TICKS,
+        });
+        w.stack.push(Task::MoveTo(bank));
         self.whims.under_way = false;
         true
     }
@@ -3264,6 +3435,9 @@ impl Brain {
                                 backing_item,
                                 item: None,
                             };
+                            if matches!(c.ground, GroundTile::Wildflower | GroundTile::Reed) {
+                                c.ground = GroundTile::Dirt;
+                            }
                             true
                         } else {
                             false
@@ -3303,6 +3477,9 @@ impl Brain {
                                 backing_item: catalog.tunnel_item,
                                 item: None,
                             };
+                            if matches!(c.ground, GroundTile::Wildflower | GroundTile::Reed) {
+                                c.ground = GroundTile::Dirt;
+                            }
                             true
                         } else {
                             false
@@ -3319,6 +3496,9 @@ impl Brain {
                                 backing_item: catalog.splitter_item,
                                 item: None,
                             };
+                            if matches!(c.ground, GroundTile::Wildflower | GroundTile::Reed) {
+                                c.ground = GroundTile::Dirt;
+                            }
                             true
                         } else {
                             false
@@ -3722,6 +3902,129 @@ impl Brain {
                 }
                 self.workers[wid].stack.pop();
             }
+
+            Task::Fish {
+                bank,
+                water,
+                ticks_left,
+            } => self.step_fishing(wid, catalog, world, bank, water, ticks_left),
+
+            Task::LayFloor { pos, ticks_left } => {
+                let w = &mut self.workers[wid];
+                if w.pos.manhattan(pos) > 1 {
+                    self.approach(wid, world, pos);
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::LayFloor { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
+                self.workers[wid].stack.pop();
+                let plank = catalog.wood_plank_item;
+                if self.workers[wid].count(plank) >= 1 && world.lay_living_plank(pos, plank) {
+                    self.workers[wid].take_item(plank, 1);
+                    world.push_fx(pos, FxKind::CompileFlash, 2);
+                    world.record_build("Wood Floor", true);
+                    if self.bark_cooldown == 0 {
+                        world.emit_bark(catalog, pos, BarkEvent::Flooring);
+                        self.bark_cooldown = 160;
+                    }
+                }
+            }
+
+            Task::MoveProp {
+                slot,
+                from,
+                to,
+                picked_up,
+                ticks_left,
+            } => {
+                if !world.living_props.contains_key(&slot) {
+                    self.workers[wid].stack.pop();
+                    return;
+                }
+                if !picked_up {
+                    if self.workers[wid].pos.manhattan(from) > 1 {
+                        self.approach(wid, world, from);
+                        return;
+                    }
+                    if let Some(Task::MoveProp { picked_up: p, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *p = true;
+                    }
+                    self.approach(wid, world, to);
+                    return;
+                }
+                if self.workers[wid].pos.manhattan(to) > 1 {
+                    self.approach(wid, world, to);
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::MoveProp { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
+                self.workers[wid].stack.pop();
+                if world
+                    .score_prop_pos(catalog, slot, to, Some(slot))
+                    .is_some()
+                {
+                    world.living_prop_pos.insert(slot, to);
+                    world.push_fx(to, FxKind::CompileFlash, 3);
+                    if self.bark_cooldown == 0 {
+                        world.emit_bark(catalog, to, BarkEvent::Rearrange);
+                        self.bark_cooldown = 120;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One tick fishing at the workshop pond (pure catch-and-release leisure).
+    fn step_fishing(
+        &mut self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &mut World,
+        bank: Pos,
+        water: Pos,
+        ticks_left: u16,
+    ) {
+        let rod = catalog.fishing_rod_item;
+        let w = &mut self.workers[wid];
+        let pond_ok = matches!(
+            world.cell(water).map(|c| c.surface),
+            Some(SurfaceTile::Pond { .. })
+        );
+        if w.pos != bank || !pond_ok || w.count(rod) == 0 {
+            w.stack.pop();
+            return;
+        }
+        if ticks_left == FISH_TICKS / 2 {
+            world.push_fx(water, FxKind::CompileFlash, 3);
+            if self.bark_cooldown == 0 {
+                world.emit_bark(catalog, bank, BarkEvent::Fishing);
+                self.bark_cooldown = 160;
+            }
+        }
+        if ticks_left > 1 {
+            if let Some(Task::Fish { ticks_left: t, .. }) = w.stack.last_mut() {
+                *t -= 1;
+            }
+            return;
+        }
+        w.stack.pop();
+        // Put the fishing rod neatly back in the alcove when done.
+        if wid == 0 && self.workers[0].count(rod) > 0 {
+            self.push_store_in_alcove(catalog, world, &[(rod, 1)]);
         }
     }
 
@@ -4539,8 +4842,10 @@ fn find_processor_for_item(
     None
 }
 
-/// The next piece of furniture for Isako to make: three cheap basics, then a shelf
-/// for her books, and a bigger shelf when the workshop can make one.
+/// The next piece of furniture (or slot upgrade) for Isako to craft & install:
+/// starts with the cheap Night-1 basics (first 3 non-shelf basics + plank shelf),
+/// then builds any remaining base slot or slot upgrade whose recipe inputs are
+/// already in stock (never hijacking factory production just for decor).
 fn next_living_prop(catalog: &Catalog, world: &World, workers: &[Worker]) -> Option<PropId> {
     let props = || {
         catalog
@@ -4548,36 +4853,80 @@ fn next_living_prop(catalog: &Catalog, world: &World, workers: &[Worker]) -> Opt
             .iter()
             .filter(|p| p.room_tier_req <= world.room_tier)
     };
+    let has_assembler = catalog
+        .machine_id("deployer_assembler")
+        .is_some_and(|m| world.machine_count(m) > 0);
+    let can_craft = |item: ItemId| {
+        catalog
+            .recipes_producing(item)
+            .next()
+            .is_some_and(|r| r.hand_ticks.is_some() || has_assembler)
+    };
+    let all_inputs_in_stock = |item: ItemId| {
+        catalog.recipes_producing(item).next().is_some_and(|r| {
+            (r.hand_ticks.is_some() || has_assembler)
+                && r.inputs.iter().all(|&(part, qty)| {
+                    total_available_stock(catalog, world, workers, part) >= u64::from(qty)
+                })
+        })
+    };
+    let t2_inputs_in_stock = |item: ItemId| {
+        catalog.recipes_producing(item).next().is_some_and(|r| {
+            (r.hand_ticks.is_some() || has_assembler)
+                && r.inputs.iter().all(|&(part, qty)| {
+                    catalog.item(part).tier < 2
+                        || total_available_stock(catalog, world, workers, part) >= u64::from(qty)
+                })
+        })
+    };
+
+    // 1. First three cheap Tier-1 basics, then the plank bookshelf (she'll actively
+    // gather basic wood/stone/alloy for these once she has a Press).
     let basics = world
         .living_props
         .values()
         .filter(|&&p| catalog.prop(p).books == 0)
         .count();
-    let basic = props().find(|p| {
-        p.tier == 1
-            && p.books == 0
+    if basics < 3
+        && let Some(basic) = props().find(|p| {
+            p.tier == 1
+                && p.books == 0
+                && p.upgrade_from.is_none()
+                && !world.living_props.contains_key(&p.slot)
+                && can_craft(p.item)
+        })
+    {
+        return Some(basic.id);
+    }
+    if let Some(shelf) = props().find(|p| {
+        p.books > 0
             && p.upgrade_from.is_none()
             && !world.living_props.contains_key(&p.slot)
-    });
-    if basics < 3 && basic.is_some() {
-        return basic.map(|p| p.id);
+            && can_craft(p.item)
+    }) {
+        return Some(shelf.id);
     }
-    // Parts from beyond the basic workshop have to be there already: a bookshelf is no
-    // reason to go and make brass.
-    let in_stock = |item: ItemId| {
-        catalog.recipes_producing(item).next().is_some_and(|r| {
-            r.inputs.iter().all(|&(part, qty)| {
-                catalog.item(part).tier < 2
-                    || total_available_stock(catalog, world, workers, part) >= u64::from(qty)
-            })
-        })
-    };
+
+    // 2. Any upgrade or additional slot prop whose inputs are ALREADY in stock
+    // (preferring bookshelf upgrades first when her brass is ready, then higher tier
+    // upgrades she can afford right now, then remaining Tier-1 base props).
+    if let Some(shelf_up) = props().find(|p| {
+        p.books > 0
+            && world.living_props.get(&p.slot).copied() == p.upgrade_from
+            && t2_inputs_in_stock(p.item)
+    }) {
+        return Some(shelf_up.id);
+    }
+
     props()
-        .find(|p| {
-            p.books > 0
-                && world.living_props.get(&p.slot).copied() == p.upgrade_from
-                && in_stock(p.item)
+        .filter(|p| {
+            let slot_matches = match p.upgrade_from {
+                None => !world.living_props.contains_key(&p.slot),
+                Some(prev) => world.living_props.get(&p.slot).copied() == Some(prev),
+            };
+            slot_matches && all_inputs_in_stock(p.item)
         })
+        .min_by_key(|p| (p.tier, p.id))
         .map(|p| p.id)
 }
 
@@ -4790,6 +5139,9 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
         }
         Task::Bookshelf { put: true } => "Shelve Book".to_string(),
         Task::Bookshelf { put: false } => "Pick a Book".to_string(),
+        Task::Fish { .. } => "Fish at Pond".to_string(),
+        Task::LayFloor { .. } => "Lay Wood Floor".to_string(),
+        Task::MoveProp { slot, .. } => format!("Move {slot:?}"),
         Task::Rest { pos, .. } => {
             if matches!(
                 world.cell(*pos).map(|c| c.surface),
@@ -4896,12 +5248,22 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
     let mouth = (0..world.height)
         .rev()
         .find(|&y| (0..world.width).any(|x| is_river(Pos::new(x, y))));
-    let is_water = |p: Pos| {
-        matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
-            || mouth.is_some_and(|y| p.y > y && is_river(Pos::new(p.x, y)))
+    let is_pond = |p: Pos| {
+        matches!(
+            world.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Pond { .. })
+        )
     };
-    let can_stand =
-        |p: Pos| p == goal || (bl.is_none_or(|r| !r.contains(p)) && !is_water(p) && !is_wall(p));
+    let is_water = |p: Pos| {
+        matches!(
+            world.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Water | SurfaceTile::Pond { .. })
+        ) || mouth.is_some_and(|y| p.y > y && is_river(Pos::new(p.x, y)))
+    };
+    let can_stand = |p: Pos| {
+        !is_pond(p)
+            && (p == goal || (bl.is_none_or(|r| !r.contains(p)) && !is_water(p) && !is_wall(p)))
+    };
     // No squeezing diagonally between two water tiles, or past a wall's corner or door jamb.
     // Symmetric in `a` and `b`, so the BFS below may run backwards.
     let can_step = |a: Pos, b: Pos| {

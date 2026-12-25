@@ -234,6 +234,7 @@ pub fn plan_blueprint(
                 world.cell(Pos::new(x, y)).map(|c| c.surface),
                 Some(
                     SurfaceTile::Water
+                        | SurfaceTile::Pond { .. }
                         | SurfaceTile::Rock { .. }
                         | SurfaceTile::Bench { .. }
                         | SurfaceTile::Bridge { .. }

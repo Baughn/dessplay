@@ -9,7 +9,7 @@ use crate::factory::brain::{Pastime, WorkerKind};
 use crate::factory::catalog::{Dir, GridScale, LivingSlot, MachineBehavior};
 use crate::factory::depot::CommsEntry;
 use crate::factory::world::{
-    BENCH_WIDTH, FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole,
+    BENCH_WIDTH, FxKind, GhostOp, GroundTile, KineticTile, Pos, SurfaceTile, TunnelRole,
 };
 use crate::factory::{FactorySim, SimOutput};
 use crate::ui::cells::{Ink, put, untouchable};
@@ -20,6 +20,10 @@ struct Palette {
     truecolor: bool,
     floor_bg: Color,
     living_bg: Color,
+    living_dirt_bg: Color,
+    living_dirt_fg: Color,
+    living_plank_bg: Color,
+    living_plank_fg: Color,
     grove_bg: Color,
     belt_bg: Color,
     header_bg: Color,
@@ -38,7 +42,19 @@ struct Palette {
     boulder_fg: Color,
     water_fg: Color,
     water_bg: Color,
+    pond_fg: Color,
+    pond_bg: Color,
+    fish_fg: Color,
     grass_fg: Color,
+    ground_dirt_fg: Color,
+    ground_meadow_bg: Color,
+    ground_meadow_fg: Color,
+    ground_pebble_fg: Color,
+    ground_moss_fg: Color,
+    wildflower_a: Color,
+    wildflower_b: Color,
+    reed_fg: Color,
+    bush_fg: Color,
     bridge_fg: Color,
     path_fg: Color,
     paper: Color,
@@ -60,6 +76,10 @@ impl Palette {
                 truecolor: true,
                 floor_bg: crate::ui::theme::TRUECOLOR_BACKGROUND,
                 living_bg: Color::Rgb(22, 27, 34),
+                living_dirt_bg: Color::Rgb(28, 22, 18),
+                living_dirt_fg: Color::Rgb(92, 74, 56),
+                living_plank_bg: Color::Rgb(42, 31, 21),
+                living_plank_fg: Color::Rgb(132, 98, 64),
                 grove_bg: Color::Rgb(15, 22, 18),
                 belt_bg: Color::Rgb(22, 27, 34),
                 header_bg: Color::Rgb(20, 25, 33),
@@ -78,7 +98,19 @@ impl Palette {
                 boulder_fg: Color::Rgb(177, 186, 196),
                 water_fg: Color::Rgb(56, 139, 253),
                 water_bg: Color::Rgb(15, 32, 54),
+                pond_fg: Color::Rgb(78, 178, 214),
+                pond_bg: Color::Rgb(14, 34, 46),
+                fish_fg: Color::Rgb(236, 180, 96),
                 grass_fg: Color::Rgb(63, 140, 78),
+                ground_dirt_fg: Color::Rgb(58, 52, 46),
+                ground_meadow_bg: Color::Rgb(15, 22, 17),
+                ground_meadow_fg: Color::Rgb(48, 92, 56),
+                ground_pebble_fg: Color::Rgb(84, 88, 94),
+                ground_moss_fg: Color::Rgb(58, 108, 72),
+                wildflower_a: Color::Rgb(196, 168, 88),
+                wildflower_b: Color::Rgb(186, 134, 168),
+                reed_fg: Color::Rgb(88, 146, 82),
+                bush_fg: Color::Rgb(74, 168, 92),
                 bridge_fg: Color::Rgb(198, 144, 38),
                 path_fg: Color::Rgb(150, 112, 72),
                 paper: Color::Rgb(240, 230, 205),
@@ -97,6 +129,10 @@ impl Palette {
                 truecolor: false,
                 floor_bg: Color::Reset,
                 living_bg: Color::Reset,
+                living_dirt_bg: Color::Reset,
+                living_dirt_fg: Color::DarkGray,
+                living_plank_bg: Color::Reset,
+                living_plank_fg: Color::Yellow,
                 grove_bg: Color::Reset,
                 belt_bg: Color::Reset,
                 header_bg: Color::Reset,
@@ -115,7 +151,19 @@ impl Palette {
                 boulder_fg: Color::White,
                 water_fg: Color::Cyan,
                 water_bg: Color::Reset,
+                pond_fg: Color::LightCyan,
+                pond_bg: Color::Reset,
+                fish_fg: Color::LightYellow,
                 grass_fg: Color::Green,
+                ground_dirt_fg: Color::DarkGray,
+                ground_meadow_bg: Color::Reset,
+                ground_meadow_fg: Color::Green,
+                ground_pebble_fg: Color::DarkGray,
+                ground_moss_fg: Color::Green,
+                wildflower_a: Color::Yellow,
+                wildflower_b: Color::Magenta,
+                reed_fg: Color::Green,
+                bush_fg: Color::LightGreen,
                 bridge_fg: Color::Yellow,
                 path_fg: Color::Yellow,
                 paper: Color::White,
@@ -247,8 +295,10 @@ pub(crate) fn paint_workshop(
     let tick_phase = (sim.world.tick & 1) == 1;
     let any_rpm = out.telemetry.total_supply_su > 0 && !out.telemetry.any_overstressed;
 
-    // 1. Opaque backdrop fill (workshop slate vs Living Space vs Timber Grove).
+    // 1. Opaque textured backdrop fill (header, alcove dirt/wood-plank floor,
+    // and edge-to-edge outdoor ground cover so the pane never reads as an empty void).
     let living = out.zones.living;
+    let living_inner = sim.world.living_inner_rect();
     let grove = out.zones.grove;
     let max_rpm_tier = sim
         .world
@@ -263,25 +313,90 @@ pub(crate) fn paint_workshop(
         for col in 0..canvas.width {
             let sx = canvas.left().saturating_add(col);
             let p = Pos::new(col, row);
-            let bg = if row == 0 {
-                pal.header_bg
+            let h = col.wrapping_mul(17) ^ row.wrapping_mul(31);
+            let (ch, fg, bg) = if row == 0 {
+                (' ', pal.dim, pal.header_bg)
             } else if living.contains(p) {
-                pal.living_bg
-            } else if grove.contains(p) {
-                pal.grove_bg
+                if !pixel_living_active && living_inner.contains(p) {
+                    if sim.world.living_planks.contains_key(&p) {
+                        let grain = if (col + row) % 3 == 0 { '╌' } else { '─' };
+                        (grain, pal.living_plank_fg, pal.living_plank_bg)
+                    } else {
+                        let speck = match h % 7 {
+                            0 => '.',
+                            3 => '·',
+                            _ => ' ',
+                        };
+                        (speck, pal.living_dirt_fg, pal.living_dirt_bg)
+                    }
+                } else {
+                    (' ', pal.dim, pal.living_bg)
+                }
             } else {
-                pal.floor_bg
+                let ground = sim.world.cell(p).map_or(GroundTile::Dirt, |c| c.ground);
+                let base_bg = if grove.contains(p) {
+                    pal.grove_bg
+                } else if matches!(
+                    ground,
+                    GroundTile::Meadow
+                        | GroundTile::Wildflower
+                        | GroundTile::Reed
+                        | GroundTile::Moss
+                ) {
+                    pal.ground_meadow_bg
+                } else {
+                    pal.floor_bg
+                };
+                match ground {
+                    GroundTile::Dirt => {
+                        let speck = match h % 11 {
+                            0 => '·',
+                            5 => '.',
+                            _ => ' ',
+                        };
+                        (speck, pal.ground_dirt_fg, base_bg)
+                    }
+                    GroundTile::Meadow => {
+                        let blade = match h % 6 {
+                            0 => ',',
+                            2 => '\'',
+                            4 => '·',
+                            _ => ' ',
+                        };
+                        (blade, pal.ground_meadow_fg, base_bg)
+                    }
+                    GroundTile::Pebble => {
+                        let stone = match h % 5 {
+                            0 => '·',
+                            2 => ':',
+                            _ => '.',
+                        };
+                        (stone, pal.ground_pebble_fg, base_bg)
+                    }
+                    GroundTile::Moss => {
+                        let moss = match h % 4 {
+                            0 => '·',
+                            2 => ',',
+                            _ => ' ',
+                        };
+                        (moss, pal.ground_moss_fg, base_bg)
+                    }
+                    GroundTile::Wildflower => {
+                        let flower_fg = if h % 2 == 0 {
+                            pal.wildflower_a
+                        } else {
+                            pal.wildflower_b
+                        };
+                        let glyph = if h % 3 == 0 { '*' } else { '·' };
+                        (glyph, flower_fg, base_bg)
+                    }
+                    GroundTile::Reed => {
+                        let reed = if h % 2 == 0 { '╎' } else { '│' };
+                        (reed, pal.reed_fg, base_bg)
+                    }
+                }
             };
-            paint_cell(
-                buf,
-                sx,
-                sy,
-                ' ',
-                pal.dim,
-                bg,
-                Modifier::empty(),
-                focus_punch,
-            );
+            paint_cell(buf, sx, sy, ch, fg, bg, Modifier::empty(), focus_punch);
         }
     }
 
@@ -530,13 +645,10 @@ fn paint_living_space(
         return;
     }
 
-    // Draw owned Living Space props in deterministic non-overlapping interior
-    // slots, skipping any cells occupied by a machine (e.g. `alcove_workbench`).
-    let inner_x = l.x.saturating_add(1);
-    let inner_y = l.y.saturating_add(1);
-    let inner_w = l.w.saturating_sub(2);
-    let inner_h = l.h.saturating_sub(2);
-    if inner_w < 3 || inner_h < 2 {
+    // Draw each owned Living Space prop at its actual stored alcove position
+    // (`world.living_prop_pos`, falling back to its preferred spot).
+    let inner = sim.world.living_inner_rect();
+    if inner.w < 3 || inner.h < 2 {
         return;
     }
 
@@ -550,77 +662,54 @@ fn paint_living_space(
         LivingSlot::Pet,
         LivingSlot::Desk,
     ];
-    let mut occupied = vec![false; usize::from(inner_w) * usize::from(inner_h)];
-    for dy in 0..inner_h {
-        for dx in 0..inner_w {
-            let gx = inner_x.saturating_add(dx);
-            let gy = inner_y.saturating_add(dy);
-            if let Some(cell) = sim.world.cell(Pos::new(gx, gy))
-                && matches!(cell.surface, SurfaceTile::MachinePart { .. })
-            {
-                occupied[usize::from(dy) * usize::from(inner_w) + usize::from(dx)] = true;
-            }
-        }
-    }
-
     for slot in slot_order {
         let Some(&prop_id) = out.living_props.get(&slot) else {
             continue;
         };
-        let prop = sim.catalog.prop(prop_id);
-        let prop_w = 3u16;
-        let prop_h = 2u16;
-        let mut chosen: Option<(u16, u16)> = None;
-        'search: for cy in (0..=inner_h.saturating_sub(prop_h)).step_by(2) {
-            for cx in 0..=inner_w.saturating_sub(prop_w) {
-                let mut free = true;
-                for dy in 0..prop_h {
-                    for dx in 0..prop_w {
-                        if occupied
-                            [usize::from(cy + dy) * usize::from(inner_w) + usize::from(cx + dx)]
-                        {
-                            free = false;
-                            break;
-                        }
-                    }
-                    if !free {
-                        break;
-                    }
-                }
-                if free {
-                    chosen = Some((cx, cy));
-                    break 'search;
-                }
-            }
-        }
-        let Some((cx, cy)) = chosen else {
-            break;
+        let Some(pos) = sim
+            .world
+            .living_prop_pos
+            .get(&slot)
+            .copied()
+            .filter(|&p| {
+                p.x >= inner.x
+                    && p.y >= inner.y
+                    && p.x + 3 <= inner.right()
+                    && p.y + 2 <= inner.bottom()
+            })
+            .or_else(|| {
+                sim.world
+                    .preferred_prop_pos(&sim.catalog, slot, Some(slot))
+                    .map(|(p, _)| p)
+            })
+        else {
+            continue;
         };
-        // Mark prop footprint plus a 1-col horizontal spacer as occupied.
-        for dy in 0..prop_h {
-            for dx in 0..(prop_w + 1).min(inner_w - cx) {
-                occupied[usize::from(cy + dy) * usize::from(inner_w) + usize::from(cx + dx)] = true;
-            }
-        }
+        let prop = sim.catalog.prop(prop_id);
         let item_def = sim.catalog.item(prop.item);
         let fg = pal.item_color(&item_def.color);
         for (dy, line) in prop.glyph.iter().enumerate() {
-            let py = inner_y.saturating_add(cy).saturating_add(dy as u16);
+            let py = pos.y.saturating_add(dy as u16);
             if py >= canvas.height {
                 continue;
             }
             for (dx, ch) in line.chars().enumerate() {
-                let px = inner_x.saturating_add(cx).saturating_add(dx as u16);
+                let px = pos.x.saturating_add(dx as u16);
                 if px >= canvas.width {
                     continue;
                 }
+                let cell_bg = if sim.world.living_planks.contains_key(&Pos::new(px, py)) {
+                    pal.living_plank_bg
+                } else {
+                    pal.living_dirt_bg
+                };
                 paint_cell(
                     buf,
                     canvas.left().saturating_add(px),
                     canvas.top().saturating_add(py),
                     ch,
                     fg,
-                    pal.living_bg,
+                    cell_bg,
                     Modifier::empty(),
                     focus_punch,
                 );
@@ -900,6 +989,35 @@ fn paint_logistics(
                         focus_punch,
                     );
                 }
+                SurfaceTile::Pond { fish } => {
+                    let phase = (sim.world.tick / 4).wrapping_add(u64::from(x) * 3 + u64::from(y));
+                    let (ch, fg, mods) = if fish && phase.is_multiple_of(9) {
+                        let dir_ch = if (phase / 9).is_multiple_of(2) {
+                            '»'
+                        } else {
+                            '«'
+                        };
+                        (dir_ch, pal.fish_fg, Modifier::BOLD)
+                    } else if fish && phase % 9 == 1 {
+                        ('◦', pal.pond_fg, Modifier::BOLD)
+                    } else {
+                        let ripple = if phase & 1 == 0 { '~' } else { '·' };
+                        (ripple, pal.pond_fg, Modifier::empty())
+                    };
+                    paint_cell(buf, sx, sy, ch, fg, pal.pond_bg, mods, focus_punch);
+                }
+                SurfaceTile::Bush => {
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        'ψ',
+                        pal.bush_fg,
+                        pal.ground_meadow_bg,
+                        Modifier::BOLD,
+                        focus_punch,
+                    );
+                }
                 SurfaceTile::Grass => {
                     let ch = match (x.wrapping_mul(3) ^ y.wrapping_mul(5)) % 4 {
                         0 => ',',
@@ -1000,7 +1118,7 @@ fn can_paint_tree_canopy(sim: &FactorySim, x: u16, y: u16, canvas: Rect) -> bool
     }
     matches!(
         sim.world.cell(pos).map(|c| c.surface),
-        Some(SurfaceTile::Empty | SurfaceTile::Grass)
+        Some(SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Bush)
     )
 }
 
@@ -1441,7 +1559,11 @@ fn paint_workers(
         }))
     {
         let bg = if w.in_living {
-            pal.living_bg
+            if sim.world.living_planks.contains_key(&w.pos) {
+                pal.living_plank_bg
+            } else {
+                pal.living_dirt_bg
+            }
         } else {
             pal.floor_bg
         };
@@ -1518,6 +1640,92 @@ fn paint_workers(
                                 focus_punch,
                             );
                         }
+                    }
+                    continue;
+                }
+                if let Some(water) = w.fishing {
+                    // Fishing at the pond: Isako faces the water holding her rod,
+                    // with a bobbing float on the adjacent pond tile.
+                    let face_left = water.x < w.pos.x;
+                    let (left_ch, left_fg, right_ch, right_fg) = if face_left {
+                        ('─', pal.visor, '▜', pal.hair)
+                    } else {
+                        ('▛', pal.hair, '─', pal.visor)
+                    };
+                    if y > 0 && y < canvas.height {
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(y),
+                                left_ch,
+                                left_fg,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(y),
+                                right_ch,
+                                right_fg,
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                    }
+                    let foot_y = y.saturating_add(1);
+                    if foot_y > 0 && foot_y < canvas.height {
+                        let (lfoot, rfoot) = if face_left {
+                            ('/', '▐')
+                        } else {
+                            ('▐', '\\')
+                        };
+                        if x < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x),
+                                canvas.top().saturating_add(foot_y),
+                                lfoot,
+                                if face_left { pal.bridge_fg } else { pal.text },
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                        if x + 1 < canvas.width {
+                            paint_cell(
+                                buf,
+                                canvas.left().saturating_add(x + 1),
+                                canvas.top().saturating_add(foot_y),
+                                rfoot,
+                                if face_left { pal.text } else { pal.bridge_fg },
+                                bg,
+                                Modifier::BOLD,
+                                focus_punch,
+                            );
+                        }
+                    }
+                    if water.y > 0 && water.y < canvas.height && water.x < canvas.width {
+                        let bob = match (sim.world.tick / 3) % 4 {
+                            0 => ('◎', pal.fish_fg),
+                            2 => ('o', pal.fault),
+                            _ => ('◦', pal.pond_fg),
+                        };
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(water.x),
+                            canvas.top().saturating_add(water.y),
+                            bob.0,
+                            bob.1,
+                            pal.pond_bg,
+                            Modifier::BOLD,
+                            focus_punch,
+                        );
                     }
                     continue;
                 }

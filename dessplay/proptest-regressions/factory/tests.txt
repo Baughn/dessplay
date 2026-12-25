@@ -7,3 +7,4 @@
 cc 3c48a65c9ede5b6ce86629487851d972a5f290e06f7eaccf78ca339c99b75cff # shrinks to init_claims = [3, 3, 3, 3], bids = [100, 100, 100, 100], running = [false, false, false, false], online_mask = 15, epoch_day = 1
 cc cb54ac12da91b0a407ab03b9e259e173edda141f0ca50edbe0f36132a9f9edbd # shrinks to seed = 0, w = 70, h = 20, room_tier = 1, wid = 0, outside = (Index(15839234385094968415), Index(11092534940316059151)), inside = Index(15723782921740302530)
 cc 060be26d9bacd306bca1b93be366109dadf195974cc44fc0033d073a867a4f92 # shrinks to w = 44, h = 22
+cc 4420f90333d31b68c482c50fcd5f1a3243b9ac75418cceb5d9be9f9df90348fe # shrinks to seed = 0, w = 64, h = 24, room_tier = 3, wid = 0, outside = (Index(782), Index(15717452433190902222)), inside = Index(18171136105148212394)

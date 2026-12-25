@@ -142,6 +142,7 @@
         (slug: "credit_scrip", name: "Slipstream Scrip", glyph: 'c', code: 'e', color: "bright_gold", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         // Kept off the market: she would sell her library.
         (slug: "book", name: "Book", glyph: '=', code: 'B', color: "rust", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "fishing_rod", name: "Fishing Rod", glyph: '/', code: 'r', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         (slug: "canned_coffee", name: "Canned Coffee", glyph: '▄', code: 'k', color: "ember", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 38, duration_ticks: 1200, mojo_boost: false, req_prop: None)), tradeable: false),
         (slug: "pour_over_tea", name: "Pour-Over Tea", glyph: '▄', code: 'y', color: "teal", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 64, duration_ticks: 1920, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
         (slug: "cup_ramen", name: "Cup Ramen", glyph: '▄', code: 'n', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 77, duration_ticks: 2400, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
@@ -652,6 +653,7 @@
         (slug: "craft_express_belt", craft_tag: "assemble", inputs: [("belt_segment", 2), ("brass_ingot", 1), ("cogwheel", 1)], outputs: [("express_belt_segment", 2)], hand_ticks: None, machine_ticks: 4, tier: 3),
         (slug: "craft_wood_bridge", craft_tag: "bench", inputs: [("wood_plank", 4)], outputs: [("wood_bridge", 2)], hand_ticks: Some(16), machine_ticks: 4, tier: 1),
         (slug: "craft_park_bench", craft_tag: "bench", inputs: [("wood_plank", 6)], outputs: [("park_bench", 1)], hand_ticks: Some(20), machine_ticks: 6, tier: 1),
+        (slug: "craft_fishing_rod", craft_tag: "bench", inputs: [("wood_plank", 2)], outputs: [("fishing_rod", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
 
         // --- Affordable Unit Machines (Built repeatedly from Mall reserve) ---
         (slug: "craft_trade_post", craft_tag: "bench", inputs: [("stone", 8)], outputs: [("trade_post", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
@@ -898,6 +900,21 @@
         (event: RiverSwim, lines: [
             "Factory's nominal. Taking a dip.",
             "Water's cold. Refreshing.",
+        ]),
+        (event: Fishing, lines: [
+            "Got one. ...Back you go.",
+            "Quiet pond. Nice change from belts.",
+            "Nibbling... nope, just a ripple.",
+        ]),
+        (event: Flooring, lines: [
+            "Planks beat bare dirt. Much better.",
+            "No more dust on my socks.",
+            "Warm wood floor coming together.",
+        ]),
+        (event: Rearrange, lines: [
+            "Better in the corner.",
+            "More room now. Moving this over here.",
+            "That fits the alcove much better.",
         ]),
     ],
 )

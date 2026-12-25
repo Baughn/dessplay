@@ -21,6 +21,16 @@ Add new days at the top. Add new entries at the bottom of existing days.
 - Changed: Isako drifts along the river when she swims, instead of staying put.
 - Fixed: Isako no longer walks around the end of the river to get to the other
   side. She needs the bridge.
+- Added: Isako's workshop now has terrain across the whole ground—meadow grass,
+  wildflowers, reeds, pebbles, clearable bushes, and a quiet fishing pond where
+  she crafts a rod and casts a line on breaks.
+- Added: Isako's alcove starts with a bare dirt floor that she gradually replaces
+  with wooden planks as lumber comes in, extending the floor whenever her room
+  grows.
+- Changed: Isako now places her alcove furniture in preferred spots (wall
+  fixtures along the back, desk near the workbench, bed tucked away from the
+  hatch), rearranges pieces as her room expands, and builds her mid- and
+  late-game furniture upgrades once materials are on hand.
 
 ## 2026-12-24
 

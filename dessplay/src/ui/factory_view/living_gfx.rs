@@ -173,9 +173,14 @@ impl SpriteAtlas {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LivingCanvasKey {
     pub room_tier: u8,
-    pub props: Vec<(LivingSlot, String)>,
+    /// `(slot, slug, x_pct, y_pct)` normalized inside `living_inner_rect`.
+    pub props: Vec<(LivingSlot, String, u8, u8)>,
     /// Books to be seen on a plank shelf.
     pub books: u8,
+    /// Interior alcove floor grid (`floor_cols × floor_rows`, `true` = wooden plank, `false` = dirt).
+    pub floor_cols: u8,
+    pub floor_rows: u8,
+    pub floor_planks: Vec<bool>,
     pub has_workbench: bool,
     pub isako: Option<(LivingPose, u8, u8)>,
     pub isako_facing_left: bool,
@@ -186,6 +191,19 @@ pub(crate) struct LivingCanvasKey {
     pub rows: u16,
     pub cell_w: u16,
     pub cell_h: u16,
+}
+
+fn default_slot_pct(slot: LivingSlot) -> (u8, u8) {
+    match slot {
+        LivingSlot::Light => (50, 0),
+        LivingSlot::Wall => (28, 0),
+        LivingSlot::Books => (63, 0),
+        LivingSlot::Media => (80, 0),
+        LivingSlot::Desk => (36, 55),
+        LivingSlot::Bed => (65, 72),
+        LivingSlot::Pantry => (90, 62),
+        LivingSlot::Pet => (20, 92),
+    }
 }
 
 impl LivingCanvasKey {
@@ -200,12 +218,41 @@ impl LivingCanvasKey {
         cell_size: (u16, u16),
     ) -> Self {
         let l = out.zones.living;
-        let props: Vec<(LivingSlot, String)> = out
+        let inner = sim.world.living_inner_rect();
+        let props: Vec<(LivingSlot, String, u8, u8)> = out
             .living_props
             .iter()
-            .map(|(&slot, &pid)| (slot, sim.catalog.prop(pid).slug.clone()))
+            .map(|(&slot, &pid)| {
+                let slug = sim.catalog.prop(pid).slug.clone();
+                let (xp, yp) = if let Some(&pos) = sim.world.living_prop_pos.get(&slot)
+                    && inner.w > 0
+                    && inner.h > 0
+                {
+                    let rx = pos.x.saturating_sub(inner.x);
+                    let ry = pos.y.saturating_sub(inner.y);
+                    // Center of 3×2 prop footprint normalized in `0..=100`.
+                    let cx2 = u32::from(rx) * 2 + 3;
+                    let cy2 = u32::from(ry) * 2 + 2;
+                    let xp = ((cx2 * 50) / u32::from(inner.w)).min(100) as u8;
+                    let yp = ((cy2 * 50) / u32::from(inner.h)).min(100) as u8;
+                    (xp, yp)
+                } else {
+                    default_slot_pct(slot)
+                };
+                (slot, slug, xp, yp)
+            })
             .collect();
-        let has_tv = props.iter().any(|(_, slug)| slug == "retro_crt_tv");
+        let floor_cols = inner.w.min(64) as u8;
+        let floor_rows = inner.h.min(32) as u8;
+        let mut floor_planks =
+            Vec::with_capacity(usize::from(floor_cols) * usize::from(floor_rows));
+        for dy in 0..u16::from(floor_rows) {
+            for dx in 0..u16::from(floor_cols) {
+                let p = crate::factory::world::Pos::new(inner.x + dx, inner.y + dy);
+                floor_planks.push(sim.world.living_planks.contains_key(&p));
+            }
+        }
+        let has_tv = props.iter().any(|(_, slug, _, _)| slug == "retro_crt_tv");
         let tv_frame = if playing && has_tv {
             ((sim.world.tick / 4) & 1) as u8
         } else {
@@ -250,12 +297,18 @@ impl LivingCanvasKey {
 
         Self {
             room_tier: out.telemetry.room_tier,
-            books: if props.iter().any(|(_, slug)| slug == "plank_bookshelf") {
+            books: if props
+                .iter()
+                .any(|(_, slug, _, _)| slug == "plank_bookshelf")
+            {
                 sim.world.shelved_books.min(PLANK_SPINES.len() as u32) as u8
             } else {
                 0
             },
             props,
+            floor_cols,
+            floor_rows,
+            floor_planks,
             has_workbench,
             isako_facing_left: isako.is_some() && isako_facing_left,
             isako,
@@ -398,15 +451,21 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
     // Uniform scale anchored to a canonical `320×160` studio reference box.
     let scale = ((w as f32 / 320.0).min(h as f32 / 160.0)).clamp(0.45, 1.5);
 
-    let prop_slug = |slot: LivingSlot| -> Option<&str> {
+    let prop_entry = |slot: LivingSlot| -> Option<(&str, f32, f32)> {
         key.props
             .iter()
-            .find(|(s, _)| *s == slot)
-            .map(|(_, slug)| slug.as_str())
+            .find(|(s, _, _, _)| *s == slot)
+            .map(|(_, slug, xp, yp)| {
+                (
+                    slug.as_str(),
+                    f32::from(*xp) / 100.0,
+                    f32::from(*yp) / 100.0,
+                )
+            })
     };
 
-    // Layer 1: Wall & ceiling fixtures (Light, Wall, Media).
-    if let Some(slug) = prop_slug(LivingSlot::Light)
+    // Layer 1: Wall & ceiling fixtures (Light, Wall, Books, Media), honoring stored X.
+    if let Some((slug, fx, _)) = prop_entry(LivingSlot::Light)
         && let Some(img) = sprites.prop(slug, key.tv_frame)
     {
         let anchor_y = if slug == "electric_strip_light" {
@@ -414,50 +473,50 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
         } else {
             0.34
         };
-        blit_scaled(&mut canvas, img, 0.50, anchor_y, scale);
+        blit_scaled(&mut canvas, img, fx.clamp(0.16, 0.84), anchor_y, scale);
     }
-    if let Some(slug) = prop_slug(LivingSlot::Wall)
+    if let Some((slug, fx, _)) = prop_entry(LivingSlot::Wall)
         && let Some(img) = sprites.prop(slug, key.tv_frame)
     {
-        blit_scaled(&mut canvas, img, 0.28, 0.58, scale);
+        blit_scaled(&mut canvas, img, fx.clamp(0.14, 0.86), 0.58, scale);
     }
-    if let Some(slug) = prop_slug(LivingSlot::Books)
+    if let Some((slug, fx, _)) = prop_entry(LivingSlot::Books)
         && let Some(img) = sprites.prop(slug, key.tv_frame)
     {
         let img = with_books(img, key.books);
-        blit_scaled(&mut canvas, &img, 0.63, 0.60, scale);
+        blit_scaled(&mut canvas, &img, fx.clamp(0.16, 0.86), 0.60, scale);
     }
-    if let Some(slug) = prop_slug(LivingSlot::Media)
+    if let Some((slug, fx, _)) = prop_entry(LivingSlot::Media)
         && let Some(img) = sprites.prop(slug, key.tv_frame)
     {
-        blit_scaled(&mut canvas, img, 0.80, 0.62, scale);
+        blit_scaled(&mut canvas, img, fx.clamp(0.18, 0.88), 0.62, scale);
     }
 
-    // Layer 2: Standing floor furniture (Workbench, Desk, Pantry, Bed, Pet).
+    // Layer 2: Standing floor furniture (Workbench, Desk, Pantry, Bed, Pet),
+    // positioned from their actual alcove coordinates and sorted back-to-front by Y.
     if key.has_workbench
         && let Some(img) = sprites.prop("alcove_workbench", key.tv_frame)
     {
         blit_scaled(&mut canvas, img, 0.13, 0.80, scale);
     }
-    if let Some(slug) = prop_slug(LivingSlot::Desk)
-        && let Some(img) = sprites.prop(slug, key.tv_frame)
-    {
-        blit_scaled(&mut canvas, img, 0.36, 0.86, scale);
+    let mut floor_items: Vec<(f32, f32, &RgbaImage)> = Vec::new();
+    for slot in [
+        LivingSlot::Desk,
+        LivingSlot::Pantry,
+        LivingSlot::Bed,
+        LivingSlot::Pet,
+    ] {
+        if let Some((slug, fx, fy)) = prop_entry(slot)
+            && let Some(img) = sprites.prop(slug, key.tv_frame)
+        {
+            let ax = fx.clamp(0.14, 0.90);
+            let ay = (0.78 + fy * 0.18).clamp(0.78, 0.96);
+            floor_items.push((ay, ax, img));
+        }
     }
-    if let Some(slug) = prop_slug(LivingSlot::Pantry)
-        && let Some(img) = sprites.prop(slug, key.tv_frame)
-    {
-        blit_scaled(&mut canvas, img, 0.90, 0.88, scale);
-    }
-    if let Some(slug) = prop_slug(LivingSlot::Bed)
-        && let Some(img) = sprites.prop(slug, key.tv_frame)
-    {
-        blit_scaled(&mut canvas, img, 0.65, 0.90, scale);
-    }
-    if let Some(slug) = prop_slug(LivingSlot::Pet)
-        && let Some(img) = sprites.prop(slug, key.tv_frame)
-    {
-        blit_scaled(&mut canvas, img, 0.20, 0.96, scale);
+    floor_items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (ay, ax, img) in floor_items {
+        blit_scaled(&mut canvas, img, ax, ay, scale);
     }
 
     // Layer 3: In-living Mojos (balloon squash-and-stretch bounce in place).
@@ -508,13 +567,19 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
             };
         let (ax, ay) = match pose {
             LivingPose::Desk => {
-                if prop_slug(LivingSlot::Desk).is_some() {
-                    (0.36, 0.91)
+                if let Some((_, fx, fy)) = prop_entry(LivingSlot::Desk) {
+                    (fx.clamp(0.14, 0.90), (0.82 + fy * 0.14).clamp(0.82, 0.96))
                 } else {
                     (0.16, 0.88)
                 }
             }
-            LivingPose::Sofa => (0.65, 0.92),
+            LivingPose::Sofa => {
+                if let Some((_, fx, fy)) = prop_entry(LivingSlot::Bed) {
+                    (fx.clamp(0.14, 0.90), (0.82 + fy * 0.14).clamp(0.82, 0.96))
+                } else {
+                    (0.65, 0.92)
+                }
+            }
             LivingPose::Visor => (0.50, 0.97),
             _ => (
                 (f32::from(xp) / 100.0).clamp(0.14, 0.86),
@@ -560,31 +625,77 @@ fn with_books(shelf: &RgbaImage, books: u8) -> RgbaImage {
 fn paint_room_backdrop(canvas: &mut RgbaImage, key: &LivingCanvasKey) {
     let (w, h) = canvas.dimensions();
     let wall_bottom = (h * 58) / 100;
-    let (wall_rgb, floor_rgb, trim_rgb): ([u8; 3], [u8; 3], [u8; 3]) = match key.room_tier {
-        3 => ([0x25, 0x28, 0x35], [0x1c, 0x20, 0x29], [0x58, 0x50, 0x38]),
-        2 => ([0x23, 0x27, 0x30], [0x1c, 0x1f, 0x26], [0x46, 0x43, 0x38]),
-        _ => ([0x21, 0x25, 0x2d], [0x1b, 0x1e, 0x24], [0x34, 0x3b, 0x48]),
+    let floor_h = h.saturating_sub(wall_bottom + 1).max(1);
+    let (wall_rgb, trim_rgb): ([u8; 3], [u8; 3]) = match key.room_tier {
+        3 => ([0x25, 0x28, 0x35], [0x58, 0x50, 0x38]),
+        2 => ([0x23, 0x27, 0x30], [0x46, 0x43, 0x38]),
+        _ => ([0x21, 0x25, 0x2d], [0x34, 0x3b, 0x48]),
     };
 
-    let light_slug = key
+    let light_entry = key
         .props
         .iter()
-        .find(|(s, _)| *s == LivingSlot::Light)
-        .map(|(_, slug)| slug.as_str());
-    let light_cx = (w / 2) as i32;
+        .find(|(s, _, _, _)| *s == LivingSlot::Light);
+    let light_slug = light_entry.map(|(_, slug, _, _)| slug.as_str());
+    let light_cx = light_entry.map_or((w / 2) as i32, |(_, _, xp, _)| {
+        ((u32::from(*xp).clamp(16, 84) * w) / 100) as i32
+    });
     let light_cy = ((h * 22) / 100) as i32;
     let max_dist_sq = ((w as i32 * w as i32) / 3 + (h as i32 * h as i32) / 2).max(1);
+    let plank_h = (floor_h / 6).clamp(4, 10);
 
     for y in 0..h {
-        let base = if y == wall_bottom {
-            trim_rgb
-        } else if y < wall_bottom {
-            wall_rgb
-        } else {
-            floor_rgb
-        };
         for x in 0..w {
-            let mut rgb = base;
+            let mut rgb = if y == wall_bottom {
+                trim_rgb
+            } else if y < wall_bottom {
+                wall_rgb
+            } else {
+                // Map floor pixel `(x, y)` to alcove interior tile `(gx, gy)` so
+                // bare dirt visibly turns into wooden planking tile-by-tile!
+                let fy = y - (wall_bottom + 1);
+                let is_planked = if key.floor_cols > 0 && key.floor_rows > 0 {
+                    let gx = ((x * u32::from(key.floor_cols)) / w.max(1))
+                        .min(u32::from(key.floor_cols - 1)) as usize;
+                    let gy = ((fy * u32::from(key.floor_rows)) / floor_h)
+                        .min(u32::from(key.floor_rows - 1)) as usize;
+                    key.floor_planks
+                        .get(gy * usize::from(key.floor_cols) + gx)
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let grain = (x.wrapping_mul(37) ^ y.wrapping_mul(73) ^ (x >> 2)) % 17;
+                if is_planked {
+                    let board_row = fy / plank_h;
+                    let in_board = fy % plank_h;
+                    let joint_offset = (board_row * 19) % 36;
+                    let is_h_seam = in_board == 0;
+                    let is_v_seam = (x + joint_offset).is_multiple_of(36);
+                    if is_h_seam || is_v_seam {
+                        [0x34, 0x24, 0x17]
+                    } else if board_row.is_multiple_of(2) {
+                        if grain < 3 {
+                            [0x62, 0x48, 0x30]
+                        } else {
+                            [0x58, 0x40, 0x2a]
+                        }
+                    } else if grain < 3 {
+                        [0x4c, 0x36, 0x23]
+                    } else {
+                        [0x51, 0x3b, 0x27]
+                    }
+                } else {
+                    // Bare textured dirt floor.
+                    match grain {
+                        0 | 1 => [0x22, 0x1b, 0x15],
+                        2 => [0x37, 0x2c, 0x22],
+                        3 => [0x31, 0x27, 0x1e],
+                        _ => [0x2a, 0x21, 0x1a],
+                    }
+                }
+            };
             if let Some(slug) = light_slug {
                 let dx = x as i32 - light_cx;
                 let dy = y as i32 - light_cy;
@@ -645,15 +756,18 @@ pub fn export_sanctum_preview_png(path: &Path) -> Result<(), String> {
         room_tier: 3,
         books: 0,
         props: vec![
-            (LivingSlot::Light, "electric_strip_light".to_string()),
-            (LivingSlot::Wall, "relay_globe".to_string()),
-            (LivingSlot::Books, "pointless_bookshelf".to_string()),
-            (LivingSlot::Desk, "triple_crt_rack".to_string()),
-            (LivingSlot::Bed, "sage_sofa_futon".to_string()),
-            (LivingSlot::Pantry, "mini_fridge".to_string()),
-            (LivingSlot::Media, "retro_crt_tv".to_string()),
-            (LivingSlot::Pet, "mojo_cushion".to_string()),
+            (LivingSlot::Light, "electric_strip_light".to_string(), 50, 0),
+            (LivingSlot::Wall, "relay_globe".to_string(), 28, 0),
+            (LivingSlot::Books, "pointless_bookshelf".to_string(), 63, 0),
+            (LivingSlot::Desk, "triple_crt_rack".to_string(), 36, 55),
+            (LivingSlot::Bed, "sage_sofa_futon".to_string(), 65, 72),
+            (LivingSlot::Pantry, "mini_fridge".to_string(), 90, 62),
+            (LivingSlot::Media, "retro_crt_tv".to_string(), 80, 0),
+            (LivingSlot::Pet, "mojo_cushion".to_string(), 20, 92),
         ],
+        floor_cols: 12,
+        floor_rows: 4,
+        floor_planks: vec![true; 48],
         has_workbench: true,
         isako: Some((LivingPose::Sofa, 65, 80)),
         isako_facing_left: false,
@@ -699,9 +813,18 @@ mod shelf_tests {
     #[test]
     fn every_furniture_slot_is_drawn_and_a_plank_shelf_fills_up() -> Result<(), String> {
         let catalog = crate::factory::catalog::Catalog::load_default().map_err(|e| e.0)?;
-        let key = |props, books| LivingCanvasKey {
+        let key = |props: Vec<(LivingSlot, String)>, books| LivingCanvasKey {
             room_tier: 1,
-            props,
+            props: props
+                .into_iter()
+                .map(|(slot, slug)| {
+                    let (xp, yp) = default_slot_pct(slot);
+                    (slot, slug, xp, yp)
+                })
+                .collect(),
+            floor_cols: 12,
+            floor_rows: 4,
+            floor_planks: vec![false; 48],
             books,
             has_workbench: false,
             isako: None,
@@ -730,6 +853,32 @@ mod shelf_tests {
                     != compose_living_rgba(&key(shelf(), books + 1))
             );
         }
+
+        // Bare dirt vs partially planked vs fully planked wood floor must look distinct,
+        // and moving a prop's stored alcove position must visibly move it in pixels.
+        let mut dirt = key(Vec::new(), 0);
+        dirt.floor_planks = vec![false; 48];
+        let mut half = dirt.clone();
+        for p in half.floor_planks.iter_mut().take(24) {
+            *p = true;
+        }
+        let mut full = dirt.clone();
+        full.floor_planks = vec![true; 48];
+        let img_dirt = compose_living_rgba(&dirt);
+        let img_half = compose_living_rgba(&half);
+        let img_full = compose_living_rgba(&full);
+        assert_ne!(img_dirt.as_raw(), img_half.as_raw(), "dirt vs half-planked");
+        assert_ne!(img_half.as_raw(), img_full.as_raw(), "half vs full-planked");
+
+        let mut moved_a = key(vec![(LivingSlot::Bed, "bedroll_pallet".to_string())], 0);
+        moved_a.props[0].2 = 30;
+        let mut moved_b = moved_a.clone();
+        moved_b.props[0].2 = 80;
+        assert_ne!(
+            compose_living_rgba(&moved_a).as_raw(),
+            compose_living_rgba(&moved_b).as_raw(),
+            "moving a prop's alcove coordinate must move it in the pixel Living Space"
+        );
         if let Ok(dir) = std::env::var("SHELF_PREVIEW_DIR") {
             for (name, books, props) in [
                 (

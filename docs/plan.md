@@ -4247,8 +4247,23 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   furnaces 99–100% lit, and the Gantry project at 20–56% after 12 hours (22–59%
   before). On large windows the first project came as soon as with the
   river's end left open (24 runs).
-  **Open:** apart from the bookshelf, nothing makes her build the other furniture
-  upgrades.
+- **Terrain, pond fishing, alcove flooring & furniture layout (2026-12-25, 0
+  protocol bump, `TRACE_FORMAT_VERSION` 10):**
+  - Reusable composable landscape generators (`dessplay/src/factory/terrain.rs`)
+    stamping edge-to-edge outdoor `GroundTile` textures (`Dirt`, `Meadow`,
+    `Pebble`, `Moss`, `Wildflower`, `Reed`), clearable `SurfaceTile::Bush`es,
+    harvestable `Rock`s, meandering river, and a quiet edge fishing pond
+    (`SurfaceTile::Pond { fish }`) reusable by Phase 4 destinations.
+  - Pure leisure pond fishing (`Chore::Fish`, `fishing_rod` crafted from
+    `wood_plank`s, catch-and-release with animated bobber & fish glints).
+  - Bare-dirt alcove floor replaced tile-by-tile with 1:1 conserved
+    `wood_plank`s (`World::living_planks`, `Chore::Flooring`, rendered in both
+    Unicode and `easel` pixel modes; extends on room expansion and refunds
+    out-of-bounds planks into alcove storage on viewport shrinks).
+  - Stored alcove prop coordinates (`World::living_prop_pos`) with per-slot
+    placement preferences, physical rearranging (`Chore::Rearrange` /
+    `Task::MoveProp`) when rooms expand or props are misplaced, and the full
+    Living Space prop upgrade ladder wired up (plus multi-prop milestone grants).
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

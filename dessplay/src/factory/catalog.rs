@@ -257,6 +257,12 @@ pub enum BarkEvent {
     TreeFarm,
     /// Isako taking a refreshing swim break in the workshop river.
     RiverSwim,
+    /// Isako casting her line at the workshop pond.
+    Fishing,
+    /// Isako laying wooden floorboards in her alcove.
+    Flooring,
+    /// Isako rearranging furniture in her alcove.
+    Rearrange,
 }
 
 /// What completing a multi-night `ProjectEscrow` milestone unlocks.
@@ -611,6 +617,8 @@ pub struct Catalog {
     pub bench_item: ItemId,
     /// Interned `"book"` item ID.
     pub book_item: ItemId,
+    /// Interned `"fishing_rod"` item ID.
+    pub fishing_rod_item: ItemId,
     /// Ore rules in priority order.
     pub ores: Vec<OreRule>,
     /// All interned items indexed by `ItemId::0`.
@@ -1096,6 +1104,7 @@ impl Catalog {
             bridge_item: lookup_item("wood_bridge")?,
             bench_item: lookup_item("park_bench")?,
             book_item: lookup_item("book")?,
+            fishing_rod_item: lookup_item("fishing_rod")?,
             ores,
             items,
             machines,

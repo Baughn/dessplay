@@ -12,6 +12,8 @@ use crate::factory::catalog::{
     BarkEvent, Catalog, Dir, GridScale, ItemId, LivingSlot, MachineBehavior, MachineId,
     MilestoneId, MojoTier, PlaceableKind, PortIo, PropId, RecipeId,
 };
+pub use crate::factory::terrain::GroundTile;
+use crate::factory::terrain::{self, FeatureBounds};
 
 /// 2D grid coordinate (`u16` cell space).
 #[derive(
@@ -186,6 +188,15 @@ pub enum SurfaceTile {
     /// Flowing workshop river water (unwalkable & unbuildable except via `Bridge`,
     /// or leisure swimming during `LifeAndUpkeep`).
     Water,
+    /// Calm fishing pond water (unwalkable & unbuildable, stays clear of factory lanes;
+    /// `fish == true` marks tiles where fish glints dart and Isako can cast her line).
+    Pond {
+        /// Whether a fish periodically surfaces on this pond tile.
+        fish: bool,
+    },
+    /// Decorative meadow shrub (walkable-around and auto-cleared when anything is
+    /// built on it — zero conflict with factory expansion).
+    Bush,
     /// Soft meadow grass bordering the river banks (walkable; cleared automatically
     /// when a machine, belt, floor pile, or tree is placed on it).
     Grass,
@@ -208,7 +219,7 @@ pub enum SurfaceTile {
 impl SurfaceTile {
     /// Bare ground: something can be built here.
     pub const fn is_open(self) -> bool {
-        matches!(self, Self::Empty | Self::Grass | Self::Path)
+        matches!(self, Self::Empty | Self::Grass | Self::Path | Self::Bush)
     }
 }
 
@@ -243,9 +254,12 @@ pub enum KineticTile {
     },
 }
 
-/// Combined two-plane cell.
+/// Combined two-plane cell with background outdoor ground texture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
+    /// Background outdoor ground texture (bare dirt, meadow, pebbles, wildflowers, reeds, moss).
+    #[serde(default)]
+    pub ground: GroundTile,
     /// Surface layer (machines, belts, tunnels, splitters).
     pub surface: SurfaceTile,
     /// Underfloor kinetic shaft layer.
@@ -737,6 +751,13 @@ pub struct World {
     pub reserved: FxHashMap<Pos, WorkerId>,
     /// Installed Living Space props by slot (`1:1` conserved).
     pub living_props: BTreeMap<LivingSlot, PropId>,
+    /// Actual interior alcove top-left coordinates for each installed Living Space prop.
+    #[serde(default)]
+    pub living_prop_pos: BTreeMap<LivingSlot, Pos>,
+    /// Interior Living Space floor tiles paved with wooden planks (`1:1` conserved
+    /// `wood_plank` items; unplanked interior tiles show textured bare dirt).
+    #[serde(default)]
+    pub living_planks: BTreeMap<Pos, ItemId>,
     /// Active Living Space carve-out room tier (`1..=3`).
     pub room_tier: u8,
     /// Unlocked machine archetypes beyond Night-1 T1 defaults.
@@ -817,6 +838,8 @@ impl World {
             ghost_order: Vec::new(),
             reserved: FxHashMap::default(),
             living_props: BTreeMap::new(),
+            living_prop_pos: BTreeMap::new(),
+            living_planks: BTreeMap::new(),
             room_tier: 1,
             unlocked_machines: default_t1_machines(catalog),
             completed_milestones: BTreeSet::new(),
@@ -885,6 +908,8 @@ impl World {
                         | SurfaceTile::MachinePart { .. }
                         | SurfaceTile::Rock { .. }
                         | SurfaceTile::Water
+                        | SurfaceTile::Pond { .. }
+                        | SurfaceTile::Bush
                         | SurfaceTile::Grass
                 ) && matches!(
                     c.kinetic,
@@ -895,242 +920,338 @@ impl World {
             for c in &mut self.cells {
                 if matches!(
                     c.surface,
-                    SurfaceTile::Rock { .. } | SurfaceTile::Water | SurfaceTile::Grass
+                    SurfaceTile::Rock { .. }
+                        | SurfaceTile::Water
+                        | SurfaceTile::Pond { .. }
+                        | SurfaceTile::Bush
+                        | SurfaceTile::Grass
                 ) {
                     c.surface = SurfaceTile::Empty;
                 }
+                c.ground = GroundTile::Dirt;
             }
             self.seed_natural_terrain();
         } else {
-            self.extend_river_to_bottom();
+            terrain::extend_river_to_bottom(self);
+            let bounds = FeatureBounds::workshop(self);
+            terrain::stamp_workshop_pond(self, &bounds, 0x15a4_0001);
+            terrain::stamp_ground_biome(self, &bounds, 0x15a4_0001);
         }
     }
 
-    /// Extend an existing river's lowest `Water`/`Bridge` row smoothly south-east
-    /// down to `eff_h - 1 - DEFAULT_BUILD_LOG_FOOTER_H`, bordering with `Grass`
-    /// and strictly preserving all placed entities.
-    fn extend_river_to_bottom(&mut self) {
-        let (eff_w, eff_h) = self.active_bounds();
-        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
-        if eff_w < 20 || bottom < 4 {
-            return;
-        }
-        let bottom_y = bottom.saturating_sub(1);
-
-        let mut max_y: Option<u16> = None;
-        let mut bottom_xs: Vec<u16> = Vec::new();
-        for y in 1..self.height {
-            for x in 0..self.width {
-                if matches!(
-                    self.cell(Pos::new(x, y)).map(|c| c.surface),
-                    Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
-                ) {
-                    if max_y.is_none_or(|my| y > my) {
-                        max_y = Some(y);
-                        bottom_xs.clear();
-                    }
-                    if max_y == Some(y) {
-                        bottom_xs.push(x);
-                    }
-                }
-            }
-        }
-        let Some(start_y) = max_y else {
-            return;
-        };
-        if start_y >= bottom_y || bottom_xs.is_empty() {
-            return;
-        }
-        let mut cur_x = bottom_xs.iter().copied().min().unwrap_or(0);
-        let max_river_x = self
-            .zones
-            .hud
-            .map_or(eff_w.saturating_sub(3), |bl| bl.x.saturating_sub(3))
-            .min(eff_w.saturating_sub(3));
-        let can_carve = |w: &Self, p: Pos| {
-            !w.zones.living.contains(p)
-                && !w.zones.grove.contains(p)
-                && w.zones.hud.is_none_or(|bl| !bl.contains(p))
-                && !w.ghosts.contains_key(&p)
-                && matches!(
-                    w.cell(p).map(|c| c.surface),
-                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
-                )
-        };
-
-        for (step, y) in ((start_y + 1)..=bottom_y).enumerate() {
-            // Bend smoothly south-east (+1 column every 2 rows while clear of grove/build_log).
-            let target_x = if step % 2 == 1 {
-                cur_x.saturating_add(1).min(max_river_x)
-            } else {
-                cur_x.min(max_river_x)
-            };
-            let candidates = [
-                target_x,
-                target_x.saturating_add(1).min(max_river_x),
-                target_x.saturating_sub(1),
-                cur_x,
-            ];
-            let chosen_x = candidates
-                .into_iter()
-                .find(|&cx| {
-                    can_carve(self, Pos::new(cx, y))
-                        || can_carve(self, Pos::new(cx.saturating_add(1), y))
-                })
-                .unwrap_or(target_x);
-
-            for dx in 0..=1u16 {
-                let p = Pos::new(chosen_x.saturating_add(dx), y);
-                if can_carve(self, p)
-                    && let Some(c) = self.cell_mut(p)
-                {
-                    c.surface = SurfaceTile::Water;
-                }
-            }
-            // Border freshly extended banks with soft meadow grass on Empty tiles.
-            for bank_x in [chosen_x.saturating_sub(1), chosen_x.saturating_add(2)] {
-                let bp = Pos::new(bank_x, y);
-                if bank_x < eff_w
-                    && !self.zones.living.contains(bp)
-                    && !self.zones.grove.contains(bp)
-                    && self.zones.hud.is_none_or(|bl| !bl.contains(bp))
-                    && matches!(self.cell(bp).map(|c| c.surface), Some(SurfaceTile::Empty))
-                    && let Some(c) = self.cell_mut(bp)
-                {
-                    c.surface = SurfaceTile::Grass;
-                }
-            }
-            cur_x = chosen_x;
-        }
-    }
-
-    /// Deterministically seed natural workshop terrain: a gently meandering river
-    /// flowing south-east across the lower-left/lower side down to `bottom_y` (left
-    /// of `zones.hud`), bordered by generous 2–3 tile grassy banks on both sides,
-    /// plus sparse harvestable stone outcrops and iron-bearing boulders on the open floor.
+    /// Deterministically seed natural workshop terrain via reusable [`terrain`]
+    /// feature stamps: meandering SE river + banks, quiet edge fishing pond,
+    /// edge-to-edge ground biome texture, decorative bushes, and stone outcrops.
     pub fn seed_natural_terrain(&mut self) {
+        let bounds = FeatureBounds::workshop(self);
+        let seed = 0x15a4_0001u64;
+        terrain::stamp_river(self, &bounds);
+        terrain::stamp_workshop_pond(self, &bounds, seed);
+        terrain::stamp_ground_biome(self, &bounds, seed);
+        terrain::stamp_shrubs_and_outcrops(self, &bounds, seed);
+    }
+
+    /// Backfill ground textures, pond (if space allows), and prop positions when
+    /// restoring an older save, and refund any out-of-bounds floor planks to alcove.
+    pub fn ensure_terrain_and_living_layout(&mut self, catalog: &Catalog) {
+        let has_textured_ground = self.cells.iter().any(|c| c.ground != GroundTile::Dirt);
+        let bounds = FeatureBounds::workshop(self);
+        if !has_textured_ground {
+            terrain::stamp_workshop_pond(self, &bounds, 0x15a4_0001);
+            terrain::stamp_ground_biome(self, &bounds, 0x15a4_0001);
+        }
+        self.reconcile_living_planks(catalog);
+        self.ensure_living_prop_positions(catalog);
+    }
+
+    /// Strict interior rectangle of `zones.living` (excluding its 1-cell border).
+    pub fn living_inner_rect(&self) -> Rect {
+        let l = self.zones.living;
+        if l.w <= 2 || l.h <= 2 {
+            return Rect::default();
+        }
+        Rect::new(
+            l.x.saturating_add(1),
+            l.y.saturating_add(1),
+            l.w.saturating_sub(2),
+            l.h.saturating_sub(2),
+        )
+    }
+
+    /// Refund any wooden floor planks that fell outside `zones.living`'s interior
+    /// (e.g., after a viewport shift/shrink) 1:1 back into the alcove workbench.
+    pub fn reconcile_living_planks(&mut self, catalog: &Catalog) {
+        let inner = self.living_inner_rect();
+        let mut removed: Vec<(Pos, ItemId)> = Vec::new();
+        self.living_planks.retain(|&pos, &mut item| {
+            if inner.contains(pos) {
+                true
+            } else {
+                removed.push((pos, item));
+                false
+            }
+        });
+        for (_, item) in removed {
+            self.store_in_alcove(catalog, item, 1);
+        }
+    }
+
+    /// Next interior Living Space tile that still has a bare dirt floor.
+    pub fn next_unplanked_living_tile(&self) -> Option<Pos> {
+        let inner = self.living_inner_rect();
+        for y in inner.y..inner.bottom() {
+            for x in inner.x..inner.right() {
+                let p = Pos::new(x, y);
+                if !self.living_planks.contains_key(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Count of interior Living Space tiles not yet planked.
+    pub fn unplanked_living_count(&self) -> usize {
+        let inner = self.living_inner_rect();
+        let total = usize::from(inner.w) * usize::from(inner.h);
+        total.saturating_sub(self.living_planks.len())
+    }
+
+    /// Lay `1× backing_item` (`wood_plank`) onto bare interior dirt tile `pos`.
+    pub fn lay_living_plank(&mut self, pos: Pos, backing_item: ItemId) -> bool {
+        if !self.living_inner_rect().contains(pos) || self.living_planks.contains_key(&pos) {
+            return false;
+        }
+        self.living_planks.insert(pos, backing_item);
+        true
+    }
+
+    /// Ensure every installed prop in `living_props` has a stored position inside
+    /// `living_prop_pos` (initializing legacy saves without moving existing props).
+    pub fn ensure_living_prop_positions(&mut self, catalog: &Catalog) {
+        self.living_prop_pos
+            .retain(|slot, _| self.living_props.contains_key(slot));
+        let missing: Vec<LivingSlot> = self
+            .living_props
+            .keys()
+            .copied()
+            .filter(|slot| !self.living_prop_pos.contains_key(slot))
+            .collect();
+        for slot in missing {
+            if let Some((pos, _)) = self.preferred_prop_pos(catalog, slot, Some(slot)) {
+                self.living_prop_pos.insert(slot, pos);
+            } else {
+                let inner = self.living_inner_rect();
+                if inner.w > 0 && inner.h > 0 {
+                    self.living_prop_pos
+                        .insert(slot, Pos::new(inner.x, inner.y));
+                }
+            }
+        }
+    }
+
+    /// Score a candidate top-left interior cell `pos` for a `3×2` prop in `slot`
+    /// (lower is better; `None` if out of bounds, overlapping the workbench, blocking
+    /// the hatch doorway cell, or colliding with another prop other than `exclude`).
+    pub fn score_prop_pos(
+        &self,
+        catalog: &Catalog,
+        slot: LivingSlot,
+        pos: Pos,
+        exclude: Option<LivingSlot>,
+    ) -> Option<i32> {
+        const PROP_W: u16 = 3;
+        const PROP_H: u16 = 2;
+        let inner = self.living_inner_rect();
+        if inner.w < PROP_W || inner.h < PROP_H {
+            return None;
+        }
+        if pos.x < inner.x
+            || pos.y < inner.y
+            || pos.x + PROP_W > inner.right()
+            || pos.y + PROP_H > inner.bottom()
+        {
+            return None;
+        }
+        let rect = Rect::new(pos.x, pos.y, PROP_W, PROP_H);
+        let wb_kind = catalog.starter_kit.workbench_machine;
+        if let Some(wb) = self.machines.values().find(|m| m.kind == wb_kind) {
+            let sz = catalog.machine(wb_kind).effective_size(self.scale);
+            let wb_rect = Rect::new(wb.pos.x, wb.pos.y, u16::from(sz.0), u16::from(sz.1));
+            if rect.x < wb_rect.right()
+                && wb_rect.x < rect.right()
+                && rect.y < wb_rect.bottom()
+                && wb_rect.y < rect.bottom()
+            {
+                return None;
+            }
+        }
+        // Never block the doorway tile directly inside the Living Space hatch.
+        if let Some(hatch) = self.zones.hatch() {
+            let doorway = Pos::new(hatch.x, hatch.y.saturating_sub(1));
+            if rect.contains(doorway) {
+                return None;
+            }
+        }
+        // Check overlap against other already-placed props.
+        for (&other_slot, &opos) in &self.living_prop_pos {
+            if Some(other_slot) == exclude || !self.living_props.contains_key(&other_slot) {
+                continue;
+            }
+            let orect = Rect::new(opos.x, opos.y, PROP_W, PROP_H);
+            if rect.x < orect.right()
+                && orect.x < rect.right()
+                && rect.y < orect.bottom()
+                && orect.y < rect.bottom()
+            {
+                return None;
+            }
+        }
+
+        // Architectural preferences per slot (normalized `(fx_pct, fy_pct)` in `0..=100`
+        // + whether the slot strongly prefers hugging the back wall).
+        let (fx, fy, wall_slot): (i32, i32, bool) = match slot {
+            LivingSlot::Wall => (24, 0, true),
+            LivingSlot::Light => (48, 0, true),
+            LivingSlot::Books => (70, 0, true),
+            LivingSlot::Media => (90, 0, true),
+            LivingSlot::Desk => (34, 62, false),
+            LivingSlot::Bed => (74, 72, false),
+            LivingSlot::Pantry => (96, 56, false),
+            LivingSlot::Pet => (14, 92, false),
+        };
+        let span_x = i32::from(inner.w.saturating_sub(PROP_W));
+        let span_y = i32::from(inner.h.saturating_sub(PROP_H));
+        let target_x = i32::from(inner.x) + (span_x * fx) / 100;
+        let target_y = i32::from(inner.y) + (span_y * fy) / 100;
+        let dx = i32::from(pos.x) - target_x;
+        let dy = i32::from(pos.y) - target_y;
+        let mut score = dx * dx + (dy * dy) * 3;
+        if wall_slot && pos.y != inner.y {
+            score += 24;
+        }
+        if !wall_slot && inner.h >= 4 && pos.y == inner.y {
+            score += 10;
+        }
+        if let Some(hatch) = self.zones.hatch() {
+            let door_dist = i32::from(pos.x + 1).abs_diff(i32::from(hatch.x))
+                + i32::from(pos.y + 1).abs_diff(i32::from(hatch.y.saturating_sub(1)));
+            if door_dist <= 1 {
+                score += 16;
+            }
+        }
+        Some(score)
+    }
+
+    /// Best interior position and score for `slot` inside `zones.living`.
+    pub fn preferred_prop_pos(
+        &self,
+        catalog: &Catalog,
+        slot: LivingSlot,
+        exclude: Option<LivingSlot>,
+    ) -> Option<(Pos, i32)> {
+        let inner = self.living_inner_rect();
+        if inner.w < 3 || inner.h < 2 {
+            return None;
+        }
+        let mut best: Option<(i32, Pos)> = None;
+        for y in inner.y..=inner.bottom().saturating_sub(2) {
+            for x in inner.x..=inner.right().saturating_sub(3) {
+                let p = Pos::new(x, y);
+                if let Some(score) = self.score_prop_pos(catalog, slot, p, exclude)
+                    && best.is_none_or(|(bs, bp)| (score, p) < (bs, bp))
+                {
+                    best = Some((score, p));
+                }
+            }
+        }
+        best.map(|(score, pos)| (pos, score))
+    }
+
+    /// Find an installed prop that is out of place (invalid spot after resize/carve-out,
+    /// or a substantially better preferred spot is now open) so Isako can move it.
+    pub fn find_prop_to_rearrange(&self, catalog: &Catalog) -> Option<(LivingSlot, Pos, Pos)> {
+        let mut best_move: Option<(i32, LivingSlot, Pos, Pos)> = None;
+        for &slot in self.living_props.keys() {
+            let Some((target, best_score)) = self.preferred_prop_pos(catalog, slot, Some(slot))
+            else {
+                continue;
+            };
+            let Some(&cur) = self.living_prop_pos.get(&slot) else {
+                return Some((slot, target, target));
+            };
+            if cur == target {
+                continue;
+            }
+            let cur_score = self.score_prop_pos(catalog, slot, cur, Some(slot));
+            let gain = match cur_score {
+                None => 10_000,
+                Some(cs) => cs - best_score,
+            };
+            if gain >= 6 && best_move.is_none_or(|(bg, bs, _, _)| (gain, slot) > (bg, bs)) {
+                best_move = Some((gain, slot, cur, target));
+            }
+        }
+        best_move.map(|(_, slot, from, to)| (slot, from, to))
+    }
+
+    /// Install `prop_id` into its `LivingSlot` at `pos` (or its preferred spot),
+    /// returning any replaced lower-tier prop's `ItemId` so the caller conserves it.
+    pub fn install_living_prop(
+        &mut self,
+        catalog: &Catalog,
+        prop_id: PropId,
+        pos: Option<Pos>,
+    ) -> Option<ItemId> {
+        let prop = catalog.prop(prop_id);
+        let slot = prop.slot;
+        let chosen = pos
+            .or_else(|| self.living_prop_pos.get(&slot).copied())
+            .or_else(|| {
+                self.preferred_prop_pos(catalog, slot, Some(slot))
+                    .map(|(p, _)| p)
+            });
+        if let Some(p) = chosen {
+            self.living_prop_pos.insert(slot, p);
+        }
+        self.living_props
+            .insert(slot, prop_id)
+            .map(|old| catalog.prop(old).item)
+    }
+
+    /// Find a walkable bank cell orthogonally adjacent to a [`SurfaceTile::Pond`]
+    /// tile (preferring `fish == true` pond tiles) that Isako can walk to.
+    pub fn find_pond_fishing_spot(&self) -> Option<(Pos, Pos)> {
+        let cut_off = self.cut_off();
         let (eff_w, eff_h) = self.active_bounds();
         let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
-
-        // 1. Gently meandering south-east river (`Water`) + wide grassy meadow banks (`Grass`).
-        if eff_w >= 36 && bottom >= 14 {
-            let bottom_y = bottom.saturating_sub(1);
-            let span_y = if bottom >= 26 { 8u16 } else { 6u16 };
-            let y_start = bottom_y.saturating_sub(span_y).max(1);
-            let actual_span = bottom_y.saturating_sub(y_start).max(1);
-            let max_end_x = self
-                .zones
-                .hud
-                .map_or(eff_w.saturating_sub(5), |bl| bl.x.saturating_sub(4))
-                .min(eff_w.saturating_sub(3));
-            let end_x = ((u32::from(eff_w) * 38) / 100)
-                .min(u32::from(max_end_x))
-                .max(8) as u16;
-
-            // Normalized south-east meander profile (`-\`, `\`, `|`, `\`, `--`, `\`, `\`).
-            const PROFILE: [u16; 10] = [0, 14, 22, 26, 30, 44, 66, 80, 90, 100];
-            let interp_pct = |i: u16, total: u16| -> u16 {
-                let scaled = u32::from(i) * 9;
-                let seg = (scaled / u32::from(total)) as usize;
-                let rem = scaled % u32::from(total);
-                let p0 = u32::from(PROFILE[seg.min(9)]);
-                let p1 = u32::from(PROFILE[(seg + 1).min(9)]);
-                (p0 + ((p1 - p0) * rem) / u32::from(total)) as u16
-            };
-
-            let mut water_cells: Vec<Pos> = Vec::new();
-            let mut row_left: Vec<Option<u16>> = vec![None; usize::from(eff_h)];
-            for step in 0..=actual_span {
-                let y = y_start.saturating_add(step);
-                let x0 = ((u32::from(interp_pct(step, actual_span + 1)) * u32::from(end_x)) / 100)
-                    as u16;
-                let mut x1 = ((u32::from(interp_pct(step + 1, actual_span + 1)) * u32::from(end_x))
-                    / 100) as u16;
-                // Keep every row at least 2 tiles wide (and overlapping prior row by >=1 tile
-                // so workers can never squeeze diagonally through unbridged water!).
-                if x1 < x0.saturating_add(1) {
-                    x1 = x0.saturating_add(1);
-                }
-                let x1 = x1.min(max_end_x);
-                let x0 = x0.min(x1.saturating_sub(1));
-                row_left[usize::from(y)] = Some(x0);
-                for x in x0..=x1 {
-                    let p = Pos::new(x, y);
-                    if self.zones.living.contains(p)
-                        || self.zones.hud.is_some_and(|bl| bl.contains(p))
-                    {
-                        continue;
-                    }
-                    if let Some(c) = self.cell_mut(p)
-                        && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
-                    {
-                        c.surface = SurfaceTile::Water;
-                        water_cells.push(p);
-                    }
-                }
-            }
-
-            // Generous 2–3 tile grassy meadow banks on BOTH sides of the meandering river,
-            // plus the cozy inner south-west corner bank.
-            let grass_y_lo = y_start.saturating_sub(3).max(1);
-            let grass_x_hi = end_x.saturating_add(4).min(eff_w);
-            for y in grass_y_lo..bottom {
-                for x in 0..grass_x_hi {
-                    let p = Pos::new(x, y);
-                    if self.zones.living.contains(p)
-                        || self.zones.hud.is_some_and(|bl| bl.contains(p))
-                        || !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Empty))
-                    {
-                        continue;
-                    }
-                    let near_river = water_cells
-                        .iter()
-                        .any(|w| p.x.abs_diff(w.x) <= 3 && p.y.abs_diff(w.y) <= 2);
-                    let in_inner_corner = y >= y_start.saturating_add(1)
-                        && row_left[usize::from(y)].is_some_and(|lx| x < lx);
-                    if (near_river || in_inner_corner)
-                        && let Some(c) = self.cell_mut(p)
-                    {
-                        c.surface = SurfaceTile::Grass;
-                    }
-                }
-            }
-        }
-
-        // 2. Sparse harvestable rocks (4-5 small outcrops) & boulders (2 large) on open floor.
-        let prod = self.zones.production;
-        if prod.w >= 12 && prod.h >= 8 {
-            let candidates: [(u16, u16, bool); 7] = [
-                (prod.x + prod.w / 3, prod.y + prod.h / 3, false),
-                (prod.x + (prod.w * 2) / 3, prod.y + prod.h / 4, true),
-                (prod.x + prod.w / 2, prod.y + (prod.h * 2) / 3, false),
-                (prod.x + prod.w / 4, prod.y + (prod.h * 3) / 4, false),
-                (prod.x + (prod.w * 3) / 4, prod.y + prod.h / 2, true),
-                (prod.x + (prod.w * 2) / 5, prod.y + prod.h / 2, false),
-                (prod.x + (prod.w * 4) / 5, prod.y + (prod.h * 2) / 3, false),
-            ];
-            for (rx, ry, boulder) in candidates {
-                let p = Pos::new(
-                    rx.min(eff_w.saturating_sub(2)),
-                    ry.min(bottom.saturating_sub(1)),
-                );
-                if p.y <= 1
-                    || self.zones.living.contains(p)
-                    || self.zones.grove.contains(p)
-                    || self.zones.power_spine.contains(p)
-                    || self.zones.west_frontier.contains(p)
-                    || self.zones.hud.is_some_and(|bl| bl.contains(p))
-                    || p.manhattan(self.zones.threshold) <= 2
-                {
+        let mut fallback: Option<(Pos, Pos)> = None;
+        for y in 1..bottom.min(self.height) {
+            for x in 0..eff_w.min(self.width) {
+                let water = Pos::new(x, y);
+                let Some(SurfaceTile::Pond { fish }) = self.cell(water).map(|c| c.surface) else {
                     continue;
-                }
-                if let Some(c) = self.cell_mut(p)
-                    && matches!(c.surface, SurfaceTile::Empty)
-                {
-                    c.surface = SurfaceTile::Rock { boulder };
+                };
+                for dir in Dir::ALL {
+                    let Some(bank) = water.step(dir, self.width, self.height) else {
+                        continue;
+                    };
+                    if bank.y < 1
+                        || bank.y >= bottom
+                        || bank.x >= eff_w
+                        || cut_off.contains(bank)
+                        || !self.walkable(bank)
+                    {
+                        continue;
+                    }
+                    if fish {
+                        return Some((bank, water));
+                    }
+                    fallback.get_or_insert((bank, water));
                 }
             }
         }
+        fallback
     }
 
     /// Whether `p` is a [`SurfaceTile::Rock`] a worker can walk up to. The HUD may
@@ -1174,6 +1295,7 @@ impl World {
                     SurfaceTile::Empty
                         | SurfaceTile::Grass
                         | SurfaceTile::Path
+                        | SurfaceTile::Bush
                         | SurfaceTile::Rock { .. }
                 ) || !matches!(c.kinetic, KineticTile::None)
             }) || ghost_covers(p)
@@ -1205,8 +1327,10 @@ impl World {
         let index = |p: Pos| usize::from(p.y) * usize::from(w) + usize::from(p.x);
         let surface = |p: Pos| self.cell(p).map(|c| c.surface);
         let barred = |p: Pos| {
-            matches!(surface(p), Some(SurfaceTile::Water))
-                || !bridge && matches!(surface(p), Some(SurfaceTile::Bridge { .. }))
+            matches!(
+                surface(p),
+                Some(SurfaceTile::Water | SurfaceTile::Pond { .. })
+            ) || !bridge && matches!(surface(p), Some(SurfaceTile::Bridge { .. }))
                 || self.zones.hud.is_some_and(|hud| hud.contains(p))
         };
         // The river runs on below its last row, so there's no way round its end.
@@ -1536,6 +1660,7 @@ impl World {
                     SurfaceTile::Empty
                         | SurfaceTile::Grass
                         | SurfaceTile::Path
+                        | SurfaceTile::Bush
                         | SurfaceTile::Bench { .. }
                 )
             )
@@ -1804,7 +1929,10 @@ impl World {
         let Some(c) = self.cell_mut(pos) else {
             return false;
         };
-        if matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass) {
+        if matches!(
+            c.surface,
+            SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Bush
+        ) {
             c.surface = SurfaceTile::Tree {
                 stage: 0,
                 grow_ticks: 0,
@@ -1877,7 +2005,7 @@ impl World {
                 *count += add;
                 add
             }
-            SurfaceTile::Empty | SurfaceTile::Grass if may_start_pile => {
+            SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Bush if may_start_pile => {
                 let add = qty.min(FLOOR_PILE_CAP);
                 c.surface = SurfaceTile::FloorPile { item, count: add };
                 add
@@ -2191,6 +2319,9 @@ impl World {
                         rel_x: dx,
                         rel_y: dy,
                     };
+                    if matches!(c.ground, GroundTile::Wildflower | GroundTile::Reed) {
+                        c.ground = GroundTile::Dirt;
+                    }
                     if is_kinetic && matches!(c.kinetic, KineticTile::None) {
                         c.kinetic = KineticTile::MachineDrive { machine_uid: uid };
                     }
@@ -2331,10 +2462,13 @@ impl World {
                     }
                 }
             }
-            SurfaceTile::Grass | SurfaceTile::Path => {
+            SurfaceTile::Grass | SurfaceTile::Path | SurfaceTile::Bush => {
                 c.surface = SurfaceTile::Empty;
             }
-            SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::Water => {}
+            SurfaceTile::Empty
+            | SurfaceTile::MachinePart { .. }
+            | SurfaceTile::Water
+            | SurfaceTile::Pond { .. } => {}
         }
         refund
     }
@@ -2362,6 +2496,8 @@ impl World {
             | SurfaceTile::Tree { .. }
             | SurfaceTile::Rock { .. }
             | SurfaceTile::Water
+            | SurfaceTile::Pond { .. }
+            | SurfaceTile::Bush
             | SurfaceTile::Grass
             | SurfaceTile::Path
             | SurfaceTile::Bench { .. }
@@ -2984,6 +3120,8 @@ impl World {
                 | SurfaceTile::MachinePart { .. }
                 | SurfaceTile::Rock { .. }
                 | SurfaceTile::Water
+                | SurfaceTile::Pond { .. }
+                | SurfaceTile::Bush
                 | SurfaceTile::Path
                 | SurfaceTile::Bench { .. }
                 | SurfaceTile::Grass => {}
@@ -2993,9 +3131,12 @@ impl World {
             }
         }
 
-        // 3. Installed Living Space props.
+        // 3. Installed Living Space props, wooden floor planks, and shelved books.
         for &prop_id in self.living_props.values() {
             *actual.entry(catalog.prop(prop_id).item).or_insert(0) += 1;
+        }
+        for &plank_item in self.living_planks.values() {
+            *actual.entry(plank_item).or_insert(0) += 1;
         }
         *actual.entry(catalog.book_item).or_insert(0) += u64::from(self.shelved_books);
 
@@ -3112,6 +3253,7 @@ impl World {
         let max_y = l.bottom().saturating_sub(fh + 1).max(l.y);
         let new_pos = Pos::new((l.x + 1).min(max_x), (l.y + 1).min(max_y));
         if old_pos == new_pos || new_pos.x + fw > self.width || new_pos.y + fh > self.height {
+            self.reconcile_living_planks(catalog);
             return;
         }
 
@@ -3162,6 +3304,7 @@ impl World {
                         | SurfaceTile::Bridge { .. }
                         | SurfaceTile::Bench { .. }
                         | SurfaceTile::Path
+                        | SurfaceTile::Bush
                         | SurfaceTile::Grass,
                     ) => {
                         refunds.extend(self.remove_surface_tile_raw(catalog, p));
@@ -3190,6 +3333,7 @@ impl World {
                 *wb.inputs.entry(id).or_insert(0) += qty;
             }
         }
+        self.reconcile_living_planks(catalog);
     }
 
     /// Prune unbuilt non-deconstruct ghosts that now overlap `zones.living`,
@@ -3695,6 +3839,8 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         | SurfaceTile::Tree { .. }
         | SurfaceTile::Rock { .. }
         | SurfaceTile::Water
+        | SurfaceTile::Pond { .. }
+        | SurfaceTile::Bush
         | SurfaceTile::Grass
         | SurfaceTile::Path
         | SurfaceTile::Bench { .. }
@@ -3713,6 +3859,8 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         | SurfaceTile::Tree { .. }
         | SurfaceTile::Rock { .. }
         | SurfaceTile::Water
+        | SurfaceTile::Pond { .. }
+        | SurfaceTile::Bush
         | SurfaceTile::Grass
         | SurfaceTile::Path
         | SurfaceTile::Bench { .. }
