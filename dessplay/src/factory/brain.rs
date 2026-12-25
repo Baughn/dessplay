@@ -19,8 +19,8 @@ use crate::factory::layout::{
 };
 use crate::factory::persist::DepotBridge;
 use crate::factory::world::{
-    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, Rect, SurfaceTile, WorkerId,
-    World,
+    ActiveCraft, FxKind, GhostOp, KineticTile, Pos, ProjectEscrow, Rect, Seat, SurfaceTile,
+    WorkerId, World,
 };
 
 /// Current high-level strategic mode of the Dual-Track `Director`.
@@ -129,6 +129,31 @@ pub enum Task {
         /// Remaining ticks.
         ticks_left: u16,
     },
+    /// Sit on the bench or under a tree.
+    Laze {
+        /// Where she sits ([`World::seat_at`]).
+        pos: Pos,
+        /// What she does there.
+        pastime: Pastime,
+        /// Remaining ticks.
+        ticks_left: u16,
+    },
+    /// Put the book she has read on the shelf, or take one down to read again.
+    Bookshelf {
+        /// Putting it back, rather than taking one.
+        put: bool,
+    },
+}
+
+/// What Isako does on her bench or under a tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pastime {
+    /// Reads the book she brought.
+    Read,
+    /// Stares into space.
+    SpaceOut,
+    /// Has fallen asleep.
+    Nap,
 }
 
 /// Cooldown between Isako's routine grumble barks (`40` ticks = `10s` at 4 Hz).
@@ -180,6 +205,15 @@ const PATIENCE_TICKS: u64 = 480;
 const STOKED: u32 = 4;
 /// Isako stops digging coal when there is this much lying about.
 const PLENTY_OF_COAL: u64 = 24;
+
+/// How long she reads at a time: a minute.
+const READ_TICKS: u16 = 240;
+/// How long she spaces out for.
+const SPACE_OUT_TICKS: u16 = 96;
+/// How long she sleeps if she drops off.
+const NAP_TICKS: u16 = 160;
+/// While swimming she drifts about this often.
+const DRIFT_TICKS: u16 = 14;
 
 /// Where something is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,6 +660,15 @@ impl Brain {
                 }
             }
             self.step_worker(wid, catalog, world, quarry, chat_rows);
+            if wid == 0 {
+                world.shade = self.workers[0].stack.iter().find_map(|t| match t {
+                    Task::Laze { pos, .. } => match world.seat_at(*pos) {
+                        Some(Seat::Tree(tree)) => Some(tree),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            }
             let now_in_living = world.zones.living.contains(self.workers[wid].pos);
             if now_in_living != self.workers[wid].prev_in_living {
                 self.workers[wid].prev_in_living = now_in_living;
@@ -1341,6 +1384,8 @@ impl Brain {
         }
 
         self.chalk_out_bridge(catalog, world);
+        world.wear_paths();
+        self.chalk_out_bench(catalog, world);
         let mut options: Vec<(u64, Chore)> = self
             .chores(catalog, world)
             .into_iter()
@@ -1377,7 +1422,7 @@ impl Brain {
             let worth = if priority <= 4 { 1_000 } else { 600 };
             chores.push((Chore::Build, if new { worth * 3 / 2 } else { worth }));
         }
-        if has("mechanical_press") && world.living_props.len() < 3 {
+        if has("mechanical_press") && next_living_prop(catalog, world, &self.workers).is_some() {
             chores.push((Chore::Furnish, 700));
         }
         let trees = world.tree_count() as u64;
@@ -1420,7 +1465,21 @@ impl Brain {
         chores.push((Chore::Tend, 250 + nagging));
         chores.push((Chore::Tidy, 100));
         if world.find_swim_water_tile().is_some() {
-            chores.push((Chore::Swim, 350));
+            chores.push((Chore::Swim, 320));
+        }
+        let space = world.shelf_space(catalog);
+        let unread = self.at_bench(catalog, world, catalog.book_item) > 0;
+        let full = space > 0 && world.shelved_books >= space;
+        if space > 0 && !full && !unread {
+            let shelved = u64::from(world.shelved_books);
+            chores.push((Chore::BuyBook, diminishing(240, 2, shelved)));
+        }
+        if world.seats().next().is_some() {
+            if space > 0 && (unread || full) {
+                // A new one is more fun than one she knows.
+                chores.push((Chore::Read, if unread { 420 } else { 280 }));
+            }
+            chores.push((Chore::Daydream, 270));
         }
         chores.push((Chore::Loaf, 60));
         chores.retain(|&(_, worth)| worth > 0);
@@ -1455,6 +1514,9 @@ impl Brain {
             Chore::Tend => self.push_gofer_hungry_machine(catalog, world),
             Chore::Tidy => self.start_tidying(catalog, world),
             Chore::Swim => self.start_swim(world),
+            Chore::BuyBook => self.resolve(catalog, world, catalog.book_item, 1, Need::AtBench),
+            Chore::Read => self.start_reading(catalog, world),
+            Chore::Daydream => self.start_daydreaming(world),
             Chore::Loaf => self.start_loafing(catalog, world),
         }
     }
@@ -1576,7 +1638,7 @@ impl Brain {
 
     /// Make and put up something cheap and homely.
     fn start_furnishing(&mut self, catalog: &Catalog, world: &mut World) -> bool {
-        let Some(prop_id) = next_affordable_living_prop(catalog, world) else {
+        let Some(prop_id) = next_living_prop(catalog, world, &self.workers) else {
             return false;
         };
         let prop_item = catalog.prop(prop_id).item;
@@ -1636,16 +1698,44 @@ impl Brain {
         }
     }
 
+    /// Chalk out a bench by the bridge, on the far side, once there are planks to spare.
+    fn chalk_out_bench(&self, catalog: &Catalog, world: &mut World) {
+        let bench = catalog.bench_item;
+        if world.has_bench_or_ghost()
+            || (self.at_bench(catalog, world, bench) == 0
+                && total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item)
+                    < 8)
+        {
+            return;
+        }
+        let home = world.zones.threshold;
+        let spot = world
+            .bench_spots()
+            .into_iter()
+            .find(|p| can_walk(home, Pos::new(p.x + 1, p.y - 1), world));
+        if let Some(pos) = spot {
+            let backing_item = bench;
+            world
+                .ghosts
+                .insert(pos, GhostOp::BuildBench { backing_item });
+            world.record_ghost_pos(pos);
+        }
+    }
+
     /// Execute the highest-priority unreserved ghost across both surface & kinetic planes
     /// (Deconstruct=0 -> DepotPort=1 -> Generator=2 -> Shaft=3 -> Machine=4 -> Belt=5),
     /// iterating in priority order so an unresolvable/deferred ghost NEVER freezes Isako!
     fn start_building(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let cut_off = world.cut_off();
         let isako_pos = self.workers[0].pos;
         let mut candidate_ghosts: Vec<(u8, u16, Pos, GhostOp)> = world
             .ghosts
             .iter()
             .chain(world.kinetic_ghosts.iter())
-            .filter(|&(pos, _)| !world.reserved.contains_key(pos))
+            .filter(|&(pos, _)| {
+                // Out of reach until there's a bridge, if a growing river cut it off.
+                !world.reserved.contains_key(pos) && !cut_off.contains(*pos)
+            })
             .map(|(&p, g)| {
                 (
                     g.build_priority(catalog),
@@ -1773,8 +1863,7 @@ impl Brain {
         let Some(water) = world.find_swim_water_tile() else {
             return false;
         };
-        let here = self.workers[0].pos;
-        if here != water && step_avoiding_obstacles(here, water, world).is_none() {
+        if !can_walk(self.workers[0].pos, water, world) {
             return false;
         }
         let w = &mut self.workers[0];
@@ -1784,6 +1873,74 @@ impl Brain {
             ticks_left: 60,
         });
         w.stack.push(Task::MoveTo(water));
+        self.whims.under_way = false;
+        true
+    }
+
+    /// Pick somewhere outdoors to sit: her bench as often as not, else the nearest tree.
+    fn pick_seat(&self, world: &World) -> Option<Pos> {
+        let here = self.workers[0].pos;
+        let fancies_bench = scatter(world.tick, here).is_multiple_of(2);
+        let mut seats: Vec<(bool, u16, Pos)> = world
+            .seats()
+            .map(|(p, seat)| {
+                let bench = seat == Seat::Bench;
+                (bench != fancies_bench, p.manhattan(here), p)
+            })
+            .collect();
+        seats.sort_unstable();
+        seats
+            .into_iter()
+            .map(|(_, _, p)| p)
+            .find(|&p| can_walk(here, p, world))
+    }
+
+    /// Take a book outdoors: a new one if she has it, else one off a full shelf.
+    fn start_reading(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let book = catalog.book_item;
+        let Some(seat) = self.pick_seat(world) else {
+            return false;
+        };
+        let new = self.at_bench(catalog, world, book) > 0;
+        if new && self.workers[0].count(book) == 0 {
+            return self.push_fetch_from_alcove(catalog, world, book, 1);
+        }
+        if !new {
+            let space = world.shelf_space(catalog);
+            if space == 0 || world.shelved_books < space {
+                return false;
+            }
+            if self.make_room(catalog, world, book, 1) {
+                return true;
+            }
+        }
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Laze {
+            pos: seat,
+            pastime: Pastime::Read,
+            ticks_left: READ_TICKS,
+        });
+        w.stack.push(Task::MoveTo(seat));
+        if !new {
+            w.stack.push(Task::Bookshelf { put: false });
+            w.stack.push(Task::MoveTo(world.workbench_pos(catalog)));
+        }
+        self.whims.under_way = false;
+        true
+    }
+
+    /// Sit outdoors and do nothing at all.
+    fn start_daydreaming(&mut self, world: &World) -> bool {
+        let Some(seat) = self.pick_seat(world) else {
+            return false;
+        };
+        let w = &mut self.workers[0];
+        w.stack.push(Task::Laze {
+            pos: seat,
+            pastime: Pastime::SpaceOut,
+            ticks_left: SPACE_OUT_TICKS,
+        });
+        w.stack.push(Task::MoveTo(seat));
         self.whims.under_way = false;
         true
     }
@@ -3033,7 +3190,7 @@ impl Brain {
             } => {
                 // Structural proximity guard: never teleport-build from afar!
                 if self.workers[wid].pos.manhattan(gpos) > 1 {
-                    self.workers[wid].stack.push(Task::MoveTo(gpos));
+                    self.approach(wid, world, gpos);
                     return;
                 }
                 // Check ghost still exists & worker still holds the required item
@@ -3099,7 +3256,7 @@ impl Brain {
                         backing_item,
                     } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
+                            && c.surface.is_open()
                         {
                             c.surface = SurfaceTile::Belt {
                                 dir,
@@ -3137,7 +3294,7 @@ impl Brain {
                     }
                     GhostOp::BuildTunnel { dir, role, span } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
+                            && c.surface.is_open()
                         {
                             c.surface = SurfaceTile::Tunnel {
                                 dir,
@@ -3153,7 +3310,7 @@ impl Brain {
                     }
                     GhostOp::BuildSplitter { dir, filter } => {
                         if let Some(c) = world.cell_mut(gpos)
-                            && matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
+                            && c.surface.is_open()
                         {
                             c.surface = SurfaceTile::Splitter {
                                 dir,
@@ -3177,6 +3334,7 @@ impl Brain {
                             false
                         }
                     }
+                    GhostOp::BuildBench { backing_item } => world.place_bench(gpos, backing_item),
                     GhostOp::UpgradeMachine { kind } => {
                         if let Some(SurfaceTile::MachinePart { machine_uid, .. }) =
                             world.cell(gpos).map(|c| c.surface)
@@ -3231,6 +3389,7 @@ impl Brain {
                         GhostOp::BuildTunnel { .. } => world.record_build("Tunnel", true),
                         GhostOp::BuildSplitter { .. } => world.record_build("Splitter", true),
                         GhostOp::BuildBridge { .. } => world.record_build("Wooden Bridge", true),
+                        GhostOp::BuildBench { .. } => world.record_build("Bench", false),
                         GhostOp::DeconstructSurface => {}
                     }
                     if !self.celebrated_first_belt
@@ -3255,7 +3414,7 @@ impl Brain {
                     return;
                 }
                 if self.workers[wid].pos.manhattan(pos) > 1 {
-                    self.workers[wid].stack.push(Task::MoveTo(pos));
+                    self.approach(wid, world, pos);
                     return;
                 }
                 if ticks_left > 1 {
@@ -3403,7 +3562,7 @@ impl Brain {
                 ticks_left,
             } => {
                 if self.workers[wid].pos.manhattan(pos) > 1 {
-                    self.workers[wid].stack.push(Task::MoveTo(pos));
+                    self.approach(wid, world, pos);
                     return;
                 }
                 if ticks_left > 1 {
@@ -3522,6 +3681,16 @@ impl Brain {
                     world.emit_bark(catalog, pos, ev);
                     self.bark_cooldown = 160;
                 }
+                let here = self.workers[wid].pos;
+                if ticks_left.is_multiple_of(DRIFT_TICKS)
+                    && here == pos
+                    && let Some(next) = drift(here, world)
+                {
+                    self.workers[wid].pos = next;
+                    if let Some(Task::Rest { pos, .. }) = self.workers[wid].stack.last_mut() {
+                        *pos = next;
+                    }
+                }
                 if ticks_left <= 1 {
                     self.workers[wid].stack.pop();
                 } else if let Some(Task::Rest {
@@ -3534,6 +3703,88 @@ impl Brain {
                     *b = None;
                 }
             }
+
+            Task::Laze {
+                pos,
+                pastime,
+                ticks_left,
+            } => self.step_lazing(wid, catalog, world, pos, pastime, ticks_left),
+
+            Task::Bookshelf { put } => {
+                let book = catalog.book_item;
+                if !put {
+                    if world.shelved_books > 0 {
+                        world.shelved_books -= 1;
+                        self.workers[wid].add_item(book, 1);
+                    }
+                } else if world.shelved_books < world.shelf_space(catalog) {
+                    world.shelved_books += self.workers[wid].take_item(book, 1);
+                }
+                self.workers[wid].stack.pop();
+            }
+        }
+    }
+
+    /// Walk up to the site of the task on top of the stack, or give it up if there is
+    /// no way there.
+    fn approach(&mut self, wid: usize, world: &mut World, site: Pos) {
+        let w = &mut self.workers[wid];
+        if can_walk(w.pos, site, world) {
+            w.stack.push(Task::MoveTo(site));
+        } else {
+            world.reserved.remove(&site);
+            w.stack.pop();
+        }
+    }
+
+    /// One tick on the bench or under a tree.
+    fn step_lazing(
+        &mut self,
+        wid: usize,
+        catalog: &Catalog,
+        world: &mut World,
+        pos: Pos,
+        pastime: Pastime,
+        ticks_left: u16,
+    ) {
+        let w = &mut self.workers[wid];
+        let seat = world.seat_at(pos).filter(|_| w.pos == pos);
+        let bookless = pastime == Pastime::Read && w.count(catalog.book_item) == 0;
+        let Some(seat) = seat.filter(|_| !bookless) else {
+            // Her seat is gone, or she never got there.
+            w.stack.pop();
+            return;
+        };
+        let (event, whole) = match pastime {
+            Pastime::Read => (BarkEvent::Reading, READ_TICKS),
+            Pastime::SpaceOut => (BarkEvent::SpacingOut, SPACE_OUT_TICKS),
+            Pastime::Nap => (BarkEvent::FellAsleep, NAP_TICKS),
+        };
+        if ticks_left == whole && self.bark_cooldown == 0 {
+            world.emit_bark(catalog, pos, event);
+            self.bark_cooldown = 160;
+        }
+        if ticks_left > 1 {
+            if let Some(Task::Laze { ticks_left: t, .. }) = w.stack.last_mut() {
+                *t -= 1;
+            }
+            return;
+        }
+        w.stack.pop();
+        let in_shade = matches!(seat, Seat::Tree(_));
+        match pastime {
+            Pastime::Read => {
+                w.stack.push(Task::Bookshelf { put: true });
+                w.stack.push(Task::MoveTo(world.workbench_pos(catalog)));
+            }
+            Pastime::SpaceOut if in_shade && scatter(world.tick, pos).is_multiple_of(3) => {
+                w.stack.push(Task::Laze {
+                    pos,
+                    pastime: Pastime::Nap,
+                    ticks_left: NAP_TICKS,
+                });
+            }
+            Pastime::SpaceOut | Pastime::Nap => {}
         }
     }
 
@@ -3723,8 +3974,10 @@ impl Brain {
             .collect();
 
         // Leisure rest/swim breaks never inherit stale crafting dependency breadcrumbs.
-        if stack_tasks.len() == 1 && matches!(stack_tasks[0], Task::Rest { .. }) {
-            return describe_task(stack_tasks[0], catalog, world);
+        if matches!(stack_tasks.last(), Some(Task::Laze { .. }))
+            || (stack_tasks.len() == 1 && matches!(stack_tasks[0], Task::Rest { .. }))
+        {
+            return describe_task(stack_tasks[stack_tasks.len() - 1], catalog, world);
         }
 
         // 1. Dependency breadcrumbs captured while backward-chaining BOM needs.
@@ -3815,10 +4068,8 @@ pub fn total_available_stock(
         total += u64::from(m.outputs.get(&item).copied().unwrap_or(0));
         total += u64::from(m.inputs.get(&item).copied().unwrap_or(0));
     }
-    for c in &world.cells {
-        if let SurfaceTile::FloorPile { item: it, count } = c.surface
-            && it == item
-        {
+    for (_, it, count) in world.floor_piles() {
+        if it == item {
             total += u64::from(count);
         }
     }
@@ -4000,6 +4251,7 @@ const fn ghost_build_ticks(ghost: &GhostOp) -> u8 {
         | GhostOp::BuildTunnel { .. }
         | GhostOp::BuildSplitter { .. }
         | GhostOp::BuildBridge { .. }
+        | GhostOp::BuildBench { .. }
         | GhostOp::DeconstructSurface => 3,
     }
 }
@@ -4127,10 +4379,14 @@ fn machine_is_backed_up(catalog: &Catalog, world: &World, uid: u32) -> bool {
 /// pickup), preferring backed-up / stalled belts first and breaking ties by nearest
 /// Manhattan distance to `near`.
 fn find_belt_item_to_scoop(world: &World, item: ItemId, near: Pos) -> Option<Pos> {
+    let cut_off = world.cut_off();
     let mut best: Option<(bool, u16, Pos)> = None;
     for y in 0..world.height {
         for x in 0..world.width {
             let pos = Pos::new(x, y);
+            if cut_off.contains(pos) {
+                continue;
+            }
             let Some(c) = world.cell(pos) else { continue };
             let dir_and_timer = match c.surface {
                 SurfaceTile::Belt {
@@ -4283,15 +4539,44 @@ fn find_processor_for_item(
     None
 }
 
-fn next_affordable_living_prop(catalog: &Catalog, world: &World) -> Option<PropId> {
-    catalog
+/// The next piece of furniture for Isako to make: three cheap basics, then a shelf
+/// for her books, and a bigger shelf when the workshop can make one.
+fn next_living_prop(catalog: &Catalog, world: &World, workers: &[Worker]) -> Option<PropId> {
+    let props = || {
+        catalog
+            .living_props
+            .iter()
+            .filter(|p| p.room_tier_req <= world.room_tier)
+    };
+    let basics = world
         .living_props
-        .iter()
+        .values()
+        .filter(|&&p| catalog.prop(p).books == 0)
+        .count();
+    let basic = props().find(|p| {
+        p.tier == 1
+            && p.books == 0
+            && p.upgrade_from.is_none()
+            && !world.living_props.contains_key(&p.slot)
+    });
+    if basics < 3 && basic.is_some() {
+        return basic.map(|p| p.id);
+    }
+    // Parts from beyond the basic workshop have to be there already: a bookshelf is no
+    // reason to go and make brass.
+    let in_stock = |item: ItemId| {
+        catalog.recipes_producing(item).next().is_some_and(|r| {
+            r.inputs.iter().all(|&(part, qty)| {
+                catalog.item(part).tier < 2
+                    || total_available_stock(catalog, world, workers, part) >= u64::from(qty)
+            })
+        })
+    };
+    props()
         .find(|p| {
-            p.tier == 1
-                && p.room_tier_req <= world.room_tier
-                && p.upgrade_from.is_none()
-                && !world.living_props.contains_key(&p.slot)
+            p.books > 0
+                && world.living_props.get(&p.slot).copied() == p.upgrade_from
+                && in_stock(p.item)
         })
         .map(|p| p.id)
 }
@@ -4344,6 +4629,13 @@ fn derive_active_ghost_label(catalog: &Catalog, world: &World) -> String {
         .any(|g| matches!(g, GhostOp::BuildBridge { .. }))
     {
         return "Build Wooden Bridge".to_string();
+    }
+    if world
+        .ghosts
+        .values()
+        .any(|g| matches!(g, GhostOp::BuildBench { .. }))
+    {
+        return "Build Bench".to_string();
     }
     if world.ghosts.values().any(|g| {
         matches!(
@@ -4402,6 +4694,7 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
                 Some(GhostOp::BuildTunnel { .. }) => "Build Tunnel".to_string(),
                 Some(GhostOp::BuildSplitter { .. }) => "Build Splitter".to_string(),
                 Some(GhostOp::BuildBridge { .. }) => "Build Wooden Bridge".to_string(),
+                Some(GhostOp::BuildBench { .. }) => "Build Bench".to_string(),
                 _ => "Build".to_string(),
             }
         }
@@ -4483,6 +4776,20 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
             }
             "Trade".to_string()
         }
+        Task::Laze { pos, pastime, .. } => {
+            let what = match pastime {
+                Pastime::Read => "Read",
+                Pastime::SpaceOut => "Space Out",
+                Pastime::Nap => "Doze",
+            };
+            let place = match world.seat_at(*pos) {
+                Some(Seat::Bench) => "on the Bench",
+                _ => "under a Tree",
+            };
+            format!("{what} {place}")
+        }
+        Task::Bookshelf { put: true } => "Shelve Book".to_string(),
+        Task::Bookshelf { put: false } => "Pick a Book".to_string(),
         Task::Rest { pos, .. } => {
             if matches!(
                 world.cell(*pos).map(|c| c.surface),
@@ -4496,6 +4803,45 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
             }
         }
     }
+}
+
+/// Whether there is a way on foot from `from` to `to`, which may be a water tile.
+pub fn can_walk(from: Pos, to: Pos, world: &World) -> bool {
+    from == to || step_avoiding_obstacles(from, to, world).is_some()
+}
+
+/// A number that looks random, for choices that don't matter.
+fn scatter(tick: u64, pos: Pos) -> u64 {
+    let seed = tick ^ (u64::from(pos.x) << 40) ^ (u64::from(pos.y) << 52);
+    seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40
+}
+
+/// Where someone swimming at `here` drifts to next. Only along the bank she can walk
+/// home from: there is no walking through the water in between.
+fn drift(here: Pos, world: &World) -> Option<Pos> {
+    let is_water = |p: Pos| matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water));
+    if !is_water(here) {
+        return None;
+    }
+    let (w, h) = world.active_bounds();
+    let options: Vec<Pos> = (-1..=1)
+        .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+        .filter(|&d| d != (0, 0))
+        .filter_map(|(dx, dy)| {
+            let x = here.x.checked_add_signed(dx)?;
+            let y = here.y.checked_add_signed(dy)?;
+            // Not over a corner of the bank.
+            let wet = is_water(Pos::new(x, here.y)) || is_water(Pos::new(here.x, y));
+            (wet && x < w && y < h).then_some(Pos::new(x, y))
+        })
+        .filter(|&p| {
+            is_water(p)
+                && world.zones.hud.is_none_or(|hud| !hud.contains(p))
+                && can_walk(world.zones.threshold, p, world)
+        })
+        .collect();
+    let pick = scatter(world.tick, here) as usize;
+    (!options.is_empty()).then(|| options[pick % options.len()])
 }
 
 /// Advance one tile from `cur` toward `target` on foot: around `zones.hud`,
@@ -4539,7 +4885,21 @@ fn step_avoiding_obstacles(cur: Pos, target: Pos, world: &World) -> Option<Pos> 
         .hatch()
         .is_some_and(|hatch| hatch.x <= max_x && hatch.y < max_y);
     let is_wall = |p: Pos| walled && world.zones.is_living_wall(p);
-    let is_water = |p: Pos| matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water));
+    // The river runs on below its last row, under the status line, so there is no
+    // walking around its end.
+    let is_river = |p: Pos| {
+        matches!(
+            world.cell(p).map(|c| c.surface),
+            Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
+        )
+    };
+    let mouth = (0..world.height)
+        .rev()
+        .find(|&y| (0..world.width).any(|x| is_river(Pos::new(x, y))));
+    let is_water = |p: Pos| {
+        matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+            || mouth.is_some_and(|y| p.y > y && is_river(Pos::new(p.x, y)))
+    };
     let can_stand =
         |p: Pos| p == goal || (bl.is_none_or(|r| !r.contains(p)) && !is_water(p) && !is_wall(p));
     // No squeezing diagonally between two water tiles, or past a wall's corner or door jamb.

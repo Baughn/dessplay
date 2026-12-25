@@ -34,6 +34,12 @@ pub enum Chore {
     Tidy,
     /// Go swimming.
     Swim,
+    /// Buy a book.
+    BuyBook,
+    /// Read outdoors.
+    Read,
+    /// Sit outdoors and space out.
+    Daydream,
     /// Laze about at home.
     Loaf,
 }
@@ -45,7 +51,8 @@ impl Chore {
             Self::Snack => 150,
             Self::Furnish => 130,
             Self::Build => 120,
-            Self::Grove | Self::Swim | Self::Loaf => 100,
+            Self::BuyBook => 110,
+            Self::Grove | Self::Swim | Self::Read | Self::Daydream | Self::Loaf => 100,
             Self::Trade => 90,
             Self::Project(_) => 80,
             // Digging is all right, and leaving it for the Mojos is better still.
@@ -58,15 +65,15 @@ impl Chore {
 
     /// Boredom at which the chore appeals half as much. Treats wear off sooner.
     fn half_bored(self) -> u64 {
-        match self {
-            Self::Swim | Self::Loaf | Self::Snack => 600,
-            _ => 1_200,
-        }
+        if self.is_leisure() { 600 } else { 1_200 }
     }
 
     /// Time off, as opposed to work.
     pub fn is_leisure(self) -> bool {
-        matches!(self, Self::Swim | Self::Loaf | Self::Snack)
+        matches!(
+            self,
+            Self::Swim | Self::Read | Self::Daydream | Self::Loaf | Self::Snack
+        )
     }
 }
 
@@ -89,7 +96,14 @@ pub struct Whims {
 impl Whims {
     /// How much `chore` appeals to her right now, given its `worth` to the workshop.
     pub fn appeal(&self, chore: Chore, worth: u64) -> u64 {
-        let bored = u64::from(self.bored.get(&chore).copied().unwrap_or(0));
+        let mut bored = u64::from(self.bored.get(&chore).copied().unwrap_or(0));
+        if chore.is_leisure() {
+            // Any time off takes some of the shine off the rest, or more ways to
+            // spend it would mean more of it.
+            let others = self.bored.iter().filter(|(c, _)| c.is_leisure());
+            let others: u64 = others.map(|(_, &b)| u64::from(b)).sum();
+            bored += (others - bored) / 2;
+        }
         let half = chore.half_bored();
         let appeal = worth * chore.liking() * half / (half + bored);
         if self.under_way && self.doing == Some(chore) {

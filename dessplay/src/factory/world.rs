@@ -106,6 +106,9 @@ pub const MAX_FLOOR_PILES: usize = 8;
 /// Growth ticks per Timber Grove tree stage (`0 -> 1 -> 2` = `120` ticks = `30s`).
 pub const TREE_STAGE_TICKS: u16 = 60;
 
+/// How many cells wide a bench is.
+pub const BENCH_WIDTH: u16 = 4;
+
 /// Surface layer tile (machines, belts, splitters, tunnels, floor piles, trees).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurfaceTile {
@@ -186,11 +189,36 @@ pub enum SurfaceTile {
     /// Soft meadow grass bordering the river banks (walkable; cleared automatically
     /// when a machine, belt, floor pile, or tree is placed on it).
     Grass,
+    /// Trodden earth leading up to the bridge. Walkable, and may be built over.
+    Path,
+    /// One cell of a bench, [`BENCH_WIDTH`] cells wide (walkable).
+    Bench {
+        /// Which cell, from the left. The first one stands for the item.
+        part: u8,
+        /// Backing item ID (`park_bench`) for exact 1:1 conservation.
+        backing_item: ItemId,
+    },
     /// Walkable timber plank bridge over water (`1:1` backed by `wood_bridge`).
     Bridge {
         /// Backing item ID (`wood_bridge`) for exact 1:1 conservation.
         backing_item: ItemId,
     },
+}
+
+impl SurfaceTile {
+    /// Bare ground: something can be built here.
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Empty | Self::Grass | Self::Path)
+    }
+}
+
+/// Somewhere to sit outdoors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    /// On the bench across the river.
+    Bench,
+    /// Against the trunk of this tree.
+    Tree(Pos),
 }
 
 /// Underfloor kinetic layer tile (zero surface belt conflict!).
@@ -411,6 +439,11 @@ pub enum GhostOp {
         /// Backing item ID (`wood_bridge`).
         backing_item: ItemId,
     },
+    /// Place a bench, whose leftmost cell is here.
+    BuildBench {
+        /// Backing item ID (`park_bench`).
+        backing_item: ItemId,
+    },
     /// Dismantle an obsolete surface entity (`1:1` refunds into inventory).
     DeconstructSurface,
 }
@@ -431,7 +464,7 @@ impl GhostOp {
                 _ => 4,
             },
             Self::BuildShaft { .. } => 3,
-            Self::UpgradeMachine { .. } | Self::BuildBridge { .. } => 4,
+            Self::UpgradeMachine { .. } | Self::BuildBridge { .. } | Self::BuildBench { .. } => 4,
             Self::BuildBelt { .. }
             | Self::BuildTunnel { .. }
             | Self::BuildSplitter { .. }
@@ -447,6 +480,7 @@ impl GhostOp {
             }
             Self::BuildBelt { backing_item, .. }
             | Self::UpgradeBelt { backing_item, .. }
+            | Self::BuildBench { backing_item }
             | Self::BuildBridge { backing_item } => Some(*backing_item),
             Self::BuildShaft { .. } => Some(catalog.shaft_item),
             Self::BuildTunnel { .. } => Some(catalog.tunnel_item),
@@ -716,6 +750,12 @@ pub struct World {
     /// Where Isako leaves coal for the Mojos, next to the chat.
     #[serde(default)]
     pub coal_heap: Option<Pos>,
+    /// The books on Isako's shelf, all of which she has read.
+    #[serde(default)]
+    pub shelved_books: u32,
+    /// The tree Isako is sitting under, or on her way to. Nobody fells it.
+    #[serde(default)]
+    pub shade: Option<Pos>,
     /// Current Isako focus speed multiplier in Q8 (`256 = 1.0×` baseline, never `< 256`).
     pub focus_q8: u16,
     /// Remaining ticks on active provision focus buff.
@@ -731,6 +771,25 @@ pub struct World {
     pub recent_builds: VecDeque<BuildLogEntry>,
     /// Exact per-tick conservation-of-mass ledger.
     pub ledger: ConservationLedger,
+}
+
+/// Which cells are out of reach: see [`World::cut_off`].
+#[derive(Debug, Clone, Default)]
+pub struct CutOff {
+    width: u16,
+    cells: Vec<bool>,
+}
+
+impl CutOff {
+    /// Whether `p` is out of reach.
+    pub fn contains(&self, p: Pos) -> bool {
+        p.x < self.width
+            && self
+                .cells
+                .get(usize::from(p.y) * usize::from(self.width) + usize::from(p.x))
+                .copied()
+                .unwrap_or(false)
+    }
 }
 
 impl World {
@@ -763,6 +822,8 @@ impl World {
             completed_milestones: BTreeSet::new(),
             mojo_tier: MojoTier::Dumb,
             macro_project: None,
+            shelved_books: 0,
+            shade: None,
             coal_heap: None,
             focus_q8: 256,
             focus_buff_ticks: 0,
@@ -1110,7 +1171,10 @@ impl World {
             self.cell(p).is_some_and(|c| {
                 !matches!(
                     c.surface,
-                    SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Rock { .. }
+                    SurfaceTile::Empty
+                        | SurfaceTile::Grass
+                        | SurfaceTile::Path
+                        | SurfaceTile::Rock { .. }
                 ) || !matches!(c.kinetic, KineticTile::None)
             }) || ghost_covers(p)
         };
@@ -1129,14 +1193,71 @@ impl World {
         zones
     }
 
-    /// Find the nearest harvestable [`SurfaceTile::Rock`] on the workshop floor.
+    /// The cells that nobody can walk to from the alcove, for want of a bridge. Pick
+    /// nothing there to fetch, cut down, plant or build on.
+    pub fn cut_off(&self) -> CutOff {
+        let (w, h) = (self.width, self.height);
+        let index = |p: Pos| usize::from(p.y) * usize::from(w) + usize::from(p.x);
+        let surface = |p: Pos| self.cell(p).map(|c| c.surface);
+        let barred = |p: Pos| {
+            matches!(surface(p), Some(SurfaceTile::Water))
+                || self.zones.hud.is_some_and(|hud| hud.contains(p))
+        };
+        // The river runs on below its last row, so there's no way round its end.
+        let is_river = |p: Pos| {
+            matches!(
+                surface(p),
+                Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
+            )
+        };
+        let mouth = (0..h)
+            .rev()
+            .find(|&y| (0..w).any(|x| is_river(Pos::new(x, y))));
+        let blocked: Vec<bool> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| Pos::new(x, y)))
+            .map(|p| barred(p) || mouth.is_some_and(|y| p.y > y && is_river(Pos::new(p.x, y))))
+            .collect();
+        let start = self.zones.threshold;
+        if start.x >= w || start.y >= h || blocked[index(start)] {
+            return CutOff::default();
+        }
+        let mut cells: Vec<bool> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| Pos::new(x, y)))
+            .map(|p| !barred(p))
+            .collect();
+        cells[index(start)] = false;
+        let mut open = vec![start];
+        while let Some(at) = open.pop() {
+            for y in at.y.saturating_sub(1)..=(at.y + 1).min(h - 1) {
+                for x in at.x.saturating_sub(1)..=(at.x + 1).min(w - 1) {
+                    let to = Pos::new(x, y);
+                    // As in walking: not diagonally between two water tiles.
+                    let squeezed = x != at.x
+                        && y != at.y
+                        && blocked[index(Pos::new(x, at.y))]
+                        && blocked[index(Pos::new(at.x, y))];
+                    if cells[index(to)] && !squeezed {
+                        cells[index(to)] = false;
+                        // She may wade in off the bank, but not across.
+                        if !blocked[index(to)] {
+                            open.push(to);
+                        }
+                    }
+                }
+            }
+        }
+        CutOff { width: w, cells }
+    }
+
+    /// Find the nearest harvestable [`SurfaceTile::Rock`] that can be walked to.
     pub fn find_nearest_rock(&self, near: Pos) -> Option<Pos> {
         let (eff_w, eff_h) = self.active_bounds();
+        let cut_off = self.cut_off();
         let mut best: Option<(u16, Pos)> = None;
         for y in 1..eff_h {
             for x in 0..eff_w {
                 let p = Pos::new(x, y);
-                if self.is_harvestable_rock(p) {
+                if self.is_harvestable_rock(p) && !cut_off.contains(p) {
                     let d = p.manhattan(near);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, p));
@@ -1152,10 +1273,8 @@ impl World {
     pub fn find_river_bridge_span(&self) -> Option<Vec<Pos>> {
         let (eff_w, eff_h) = self.active_bounds();
         let is_walkable_bank = |p: Pos| {
-            matches!(
-                self.cell(p).map(|c| c.surface),
-                Some(SurfaceTile::Empty | SurfaceTile::Grass)
-            ) && !self.zones.living.contains(p)
+            self.is_open(p)
+                && !self.zones.living.contains(p)
                 && self.zones.hud.is_none_or(|bl| !bl.contains(p))
         };
         let is_open_water = |p: Pos| {
@@ -1232,6 +1351,8 @@ impl World {
                             Some(
                                 SurfaceTile::Empty
                                     | SurfaceTile::Grass
+                                    | SurfaceTile::Path
+                                    | SurfaceTile::Bench { .. }
                                     | SurfaceTile::Bridge { .. }
                             )
                         ) && self.zones.hud.is_none_or(|bl| !bl.contains(adj))
@@ -1254,6 +1375,214 @@ impl World {
                 .ghosts
                 .values()
                 .any(|g| matches!(g, GhostOp::BuildBridge { .. }))
+    }
+
+    /// Whether `p` is bare ground.
+    pub fn is_open(&self, p: Pos) -> bool {
+        self.cell(p).is_some_and(|c| c.surface.is_open())
+    }
+
+    /// Where the finished bridge comes ashore: near side first, then the far one.
+    /// The river cuts off the bottom left corner, so that is the far side.
+    pub fn bridge_ends(&self) -> Option<(Pos, Pos)> {
+        if self
+            .ghosts
+            .values()
+            .any(|g| matches!(g, GhostOp::BuildBridge { .. }))
+        {
+            return None;
+        }
+        let planks = || {
+            (0..self.height)
+                .flat_map(|y| (0..self.width).map(move |x| Pos::new(x, y)))
+                .filter(|&p| {
+                    matches!(
+                        self.cell(p).map(|c| c.surface),
+                        Some(SurfaceTile::Bridge { .. })
+                    )
+                })
+        };
+        let (first, last) = (planks().next()?, planks().next_back()?);
+        if first.y == last.y {
+            Some((
+                Pos::new(last.x + 1, last.y),
+                Pos::new(first.x.checked_sub(1)?, first.y),
+            ))
+        } else {
+            Some((
+                Pos::new(first.x, first.y.checked_sub(1)?),
+                Pos::new(last.x, last.y + 1),
+            ))
+        }
+    }
+
+    /// Wear a path into the grass on both sides of a finished bridge, once.
+    pub fn wear_paths(&mut self) {
+        if self
+            .cells
+            .iter()
+            .any(|c| matches!(c.surface, SurfaceTile::Path))
+        {
+            return;
+        }
+        let Some((near, far)) = self.bridge_ends() else {
+            return;
+        };
+        // Straight off the bridge, then bending away from the river.
+        let (near_steps, far_steps) = if near.y == far.y {
+            (
+                [(0, 0), (1, 0), (2, 0), (3, -1), (4, -1)],
+                [(0, 0), (-1, 0), (-2, 0), (-3, 1)],
+            )
+        } else {
+            (
+                [(0, 0), (0, -1), (1, -2), (1, -3), (2, -4)],
+                [(0, 0), (0, 1), (-1, 2), (-1, 3)],
+            )
+        };
+        for (end, steps) in [(near, &near_steps[..]), (far, &far_steps[..])] {
+            for &(dx, dy) in steps {
+                let to = |a: u16, d: i32| u16::try_from(i32::from(a) + d).ok();
+                let Some(p) = to(end.x, dx)
+                    .zip(to(end.y, dy))
+                    .map(|(x, y)| Pos::new(x, y))
+                else {
+                    break;
+                };
+                if !self.may_landscape(p) {
+                    break;
+                }
+                if let Some(c) = self.cell_mut(p) {
+                    c.surface = SurfaceTile::Path;
+                }
+            }
+        }
+    }
+
+    /// Bare ground outdoors, on screen, that nothing is planned for.
+    fn may_landscape(&self, p: Pos) -> bool {
+        let (w, h) = self.active_bounds();
+        self.is_open(p)
+            && p.x < w
+            && (1..h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)).contains(&p.y)
+            && !self.zones.living.contains(p)
+            && self.zones.hud.is_none_or(|hud| !hud.contains(p))
+            && !self.ghosts.contains_key(&p)
+    }
+
+    /// Whether a bench fits here, off the path.
+    pub fn bench_fits(&self, left: Pos) -> bool {
+        (left.x..left.x.saturating_add(BENCH_WIDTH)).all(|x| {
+            let p = Pos::new(x, left.y);
+            self.may_landscape(p)
+                && !matches!(self.cell(p).map(|c| c.surface), Some(SurfaceTile::Path))
+        })
+    }
+
+    /// Whether there is a bench, or one is chalked out.
+    pub fn has_bench_or_ghost(&self) -> bool {
+        self.cells
+            .iter()
+            .any(|c| matches!(c.surface, SurfaceTile::Bench { .. }))
+            || self
+                .ghosts
+                .values()
+                .any(|g| matches!(g, GhostOp::BuildBench { .. }))
+    }
+
+    /// Places for a bench on the far side of the bridge, nearest to it first.
+    pub fn bench_spots(&self) -> Vec<Pos> {
+        let Some((near, far)) = self.bridge_ends() else {
+            return Vec::new();
+        };
+        let (w, h) = (self.width, self.height);
+        let mut spots: Vec<(u16, Pos)> = (far.y.saturating_sub(4)..(far.y + 5).min(h))
+            .flat_map(|y| {
+                (far.x.saturating_sub(8)..(far.x + 5).min(w)).map(move |x| Pos::new(x, y))
+            })
+            .filter(|p| {
+                let far_side = if near.y == far.y {
+                    p.x + BENCH_WIDTH <= far.x + 1
+                } else {
+                    p.y >= far.y
+                };
+                // Room for her head above it.
+                far_side
+                    && self.bench_fits(*p)
+                    && Pos::new(p.x + 1, p.y - 1).manhattan(far) > 0
+                    && self.walkable(Pos::new(p.x + 1, p.y - 1))
+            })
+            .map(|p| (Pos::new(p.x + 2, p.y).manhattan(far), p))
+            .collect();
+        spots.sort_unstable();
+        spots.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Outdoors, on screen, and neither water nor somebody's machine.
+    fn walkable(&self, p: Pos) -> bool {
+        let (w, h) = self.active_bounds();
+        p.x + 1 < w
+            && p.y >= 1
+            && p.y + 1 < h
+            && !self.zones.living.contains(p)
+            && self.zones.hud.is_none_or(|hud| !hud.contains(p))
+            && matches!(
+                self.cell(p).map(|c| c.surface),
+                Some(
+                    SurfaceTile::Empty
+                        | SurfaceTile::Grass
+                        | SurfaceTile::Path
+                        | SurfaceTile::Bench { .. }
+                )
+            )
+    }
+
+    /// Place a bench (the caller takes the item).
+    pub fn place_bench(&mut self, left: Pos, backing_item: ItemId) -> bool {
+        if !self.bench_fits(left) {
+            return false;
+        }
+        for part in 0..BENCH_WIDTH as u8 {
+            if let Some(c) = self.cell_mut(Pos::new(left.x + u16::from(part), left.y)) {
+                c.surface = SurfaceTile::Bench { part, backing_item };
+            }
+        }
+        true
+    }
+
+    /// What Isako would be sitting on or under at `p`, if it is somewhere to sit.
+    pub fn seat_at(&self, p: Pos) -> Option<Seat> {
+        if !self.walkable(p) {
+            return None;
+        }
+        let surface =
+            |x: Option<u16>, y: u16| x.and_then(|x| self.cell(Pos::new(x, y)).map(|c| c.surface));
+        if matches!(
+            surface(Some(p.x), p.y + 1),
+            Some(SurfaceTile::Bench { part: 1, .. })
+        ) {
+            return Some(Seat::Bench);
+        }
+        [p.x.checked_sub(1), Some(p.x + 2)]
+            .into_iter()
+            .find(|&x| matches!(surface(x, p.y), Some(SurfaceTile::Tree { stage: 2, .. })))
+            .flatten()
+            .map(|x| Seat::Tree(Pos::new(x, p.y)))
+    }
+
+    /// Everywhere Isako could sit down outdoors.
+    pub fn seats(&self) -> impl Iterator<Item = (Pos, Seat)> + '_ {
+        (1..self.height)
+            .flat_map(|y| (0..self.width).map(move |x| Pos::new(x, y)))
+            .filter_map(|p| self.seat_at(p).map(|seat| (p, seat)))
+    }
+
+    /// How many books Isako's shelf holds.
+    pub fn shelf_space(&self, catalog: &Catalog) -> u32 {
+        self.living_props
+            .values()
+            .map(|&p| u32::from(catalog.prop(p).books))
+            .sum()
     }
 
     /// Index into dense `cells` array.
@@ -1305,15 +1634,20 @@ impl World {
             .count()
     }
 
-    /// Find any mature (`stage == 2`) [`SurfaceTile::Tree`] tile on the grid.
+    /// Find any mature (`stage == 2`) [`SurfaceTile::Tree`] tile on the grid, other
+    /// than the one Isako is sitting under.
     pub fn find_mature_tree(&self) -> Option<Pos> {
+        let cut_off = self.cut_off();
         for y in 1..self.height {
             for x in 0..self.width {
                 let p = Pos::new(x, y);
-                if matches!(
-                    self.cell(p).map(|c| c.surface),
-                    Some(SurfaceTile::Tree { stage: 2, .. })
-                ) {
+                if self.shade != Some(p)
+                    && !cut_off.contains(p)
+                    && matches!(
+                        self.cell(p).map(|c| c.surface),
+                        Some(SurfaceTile::Tree { stage: 2, .. })
+                    )
+                {
                     return Some(p);
                 }
             }
@@ -1390,8 +1724,10 @@ impl World {
             eff_w
         };
 
+        let cut_off = self.cut_off();
         let is_legal_base = |p: Pos| -> bool {
-            p.y >= min_y
+            !cut_off.contains(p)
+                && p.y >= min_y
                 && p.y < bottom
                 && p.x >= min_x
                 && p.x < max_x
@@ -1562,27 +1898,20 @@ impl World {
 
     /// Find any [`SurfaceTile::FloorPile`] holding `item`, returning `(pos, count)`.
     pub fn find_floor_pile_for_item(&self, item: ItemId) -> Option<(Pos, u32)> {
-        for y in 1..self.height {
-            for x in 0..self.width {
-                let p = Pos::new(x, y);
-                if let Some(SurfaceTile::FloorPile { item: it, count }) =
-                    self.cell(p).map(|c| c.surface)
-                    && it == item
-                    && count > 0
-                {
-                    return Some((p, count));
-                }
-            }
-        }
-        None
+        self.floor_piles()
+            .find(|&(_, it, _)| it == item)
+            .map(|(p, _, count)| (p, count))
     }
 
     /// Every [`SurfaceTile::FloorPile`] as `(pos, item, count)`, top to bottom.
     pub fn floor_piles(&self) -> impl Iterator<Item = (Pos, ItemId, u32)> + '_ {
+        let cut_off = self.cut_off();
         (1..self.height)
             .flat_map(move |y| (0..self.width).map(move |x| Pos::new(x, y)))
-            .filter_map(|p| match self.cell(p)?.surface {
-                SurfaceTile::FloorPile { item, count } if count > 0 => Some((p, item, count)),
+            .filter_map(move |p| match self.cell(p)?.surface {
+                SurfaceTile::FloorPile { item, count } if count > 0 && !cut_off.contains(p) => {
+                    Some((p, item, count))
+                }
                 _ => None,
             })
     }
@@ -1601,6 +1930,8 @@ impl World {
             Some(SurfaceTile::FloorPile { item, .. }) => item == coal,
             _ => false,
         };
+        let cut_off = self.cut_off();
+        let usable = |p: Pos| usable(p) && !cut_off.contains(p);
         if let Some(p) = self.coal_heap.filter(|&p| usable(p)) {
             return Some(p);
         }
@@ -1619,6 +1950,7 @@ impl World {
     /// Choose a tidy open floor tile (or existing same-item pile with headroom)
     /// near `near` for stashing excess ore when no StorageCrate has space.
     pub fn find_drop_pos_for_pile(&self, near: Pos, item: ItemId) -> Option<Pos> {
+        let cut_off = self.cut_off();
         let mut best_existing: Option<(u16, Pos)> = None;
         let mut pile_count = 0usize;
         for y in 1..self.height {
@@ -1628,7 +1960,7 @@ impl World {
                     self.cell(p).map(|c| c.surface)
                 {
                     pile_count += 1;
-                    if it == item && count < FLOOR_PILE_CAP {
+                    if it == item && count < FLOOR_PILE_CAP && !cut_off.contains(p) {
                         let d = p.manhattan(near);
                         if best_existing.is_none_or(|(bd, _)| d < bd) {
                             best_existing = Some((d, p));
@@ -1653,7 +1985,8 @@ impl World {
         for y in y_lo..y_hi {
             for x in 1..eff_w.saturating_sub(1) {
                 let p = Pos::new(x, y);
-                if self.zones.living.contains(p)
+                if cut_off.contains(p)
+                    || self.zones.living.contains(p)
                     || self.zones.grove.contains(p)
                     || self.zones.hud.is_some_and(|bl| bl.contains(p))
                     || self.ghosts.contains_key(&p)
@@ -1806,10 +2139,7 @@ impl World {
                 if self.zones.hud.is_some_and(|bl| bl.contains(p)) {
                     return false;
                 }
-                if !matches!(
-                    self.cell(p).map(|c| c.surface),
-                    Some(SurfaceTile::Empty | SurfaceTile::Grass)
-                ) {
+                if !self.is_open(p) {
                     return false;
                 }
             }
@@ -1974,7 +2304,18 @@ impl World {
                 refund.push((backing_item, 1));
                 c.surface = SurfaceTile::Water;
             }
-            SurfaceTile::Grass => {
+            SurfaceTile::Bench { part, backing_item } => {
+                refund.push((backing_item, 1));
+                let left = pos.x.saturating_sub(u16::from(part));
+                for x in left..left + BENCH_WIDTH {
+                    if let Some(c) = self.cell_mut(Pos::new(x, pos.y))
+                        && matches!(c.surface, SurfaceTile::Bench { .. })
+                    {
+                        c.surface = SurfaceTile::Grass;
+                    }
+                }
+            }
+            SurfaceTile::Grass | SurfaceTile::Path => {
                 c.surface = SurfaceTile::Empty;
             }
             SurfaceTile::Empty | SurfaceTile::MachinePart { .. } | SurfaceTile::Water => {}
@@ -2006,6 +2347,8 @@ impl World {
             | SurfaceTile::Rock { .. }
             | SurfaceTile::Water
             | SurfaceTile::Grass
+            | SurfaceTile::Path
+            | SurfaceTile::Bench { .. }
             | SurfaceTile::Bridge { .. } => false,
         }
     }
@@ -2614,13 +2957,19 @@ impl World {
                 SurfaceTile::Tree { .. } => {
                     *actual.entry(catalog.tree_seed_item).or_insert(0) += 1;
                 }
-                SurfaceTile::Bridge { backing_item } => {
+                SurfaceTile::Bridge { backing_item }
+                | SurfaceTile::Bench {
+                    part: 0,
+                    backing_item,
+                } => {
                     *actual.entry(backing_item).or_insert(0) += 1;
                 }
                 SurfaceTile::Empty
                 | SurfaceTile::MachinePart { .. }
                 | SurfaceTile::Rock { .. }
                 | SurfaceTile::Water
+                | SurfaceTile::Path
+                | SurfaceTile::Bench { .. }
                 | SurfaceTile::Grass => {}
             }
             if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
@@ -2632,6 +2981,7 @@ impl World {
         for &prop_id in self.living_props.values() {
             *actual.entry(catalog.prop(prop_id).item).or_insert(0) += 1;
         }
+        *actual.entry(catalog.book_item).or_insert(0) += u64::from(self.shelved_books);
 
         // 4. Multi-night ProjectEscrow delivered items.
         if let Some(escrow) = &self.macro_project {
@@ -2794,6 +3144,8 @@ impl World {
                         | SurfaceTile::Tree { .. }
                         | SurfaceTile::Rock { .. }
                         | SurfaceTile::Bridge { .. }
+                        | SurfaceTile::Bench { .. }
+                        | SurfaceTile::Path
                         | SurfaceTile::Grass,
                     ) => {
                         refunds.extend(self.remove_surface_tile_raw(catalog, p));
@@ -3328,6 +3680,8 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         | SurfaceTile::Rock { .. }
         | SurfaceTile::Water
         | SurfaceTile::Grass
+        | SurfaceTile::Path
+        | SurfaceTile::Bench { .. }
         | SurfaceTile::Bridge { .. } => {}
     }
 }
@@ -3344,6 +3698,8 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         | SurfaceTile::Rock { .. }
         | SurfaceTile::Water
         | SurfaceTile::Grass
+        | SurfaceTile::Path
+        | SurfaceTile::Bench { .. }
         | SurfaceTile::Bridge { .. } => {}
     }
 }

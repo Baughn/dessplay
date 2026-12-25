@@ -97,6 +97,8 @@ pub enum PlaceableKind {
     Splitter,
     /// Places a walkable wooden bridge plank over a `SurfaceTile::Water` tile.
     Bridge,
+    /// Places a bench on the grass.
+    Bench,
     /// Places a living-space prop in its designated slot.
     LivingProp(PropId),
 }
@@ -179,8 +181,10 @@ pub enum LivingSlot {
     Light,
     /// Provision stack / kettle bar / mini fridge slot.
     Pantry,
-    /// Chalk wallboard / pointless bookshelf / relay globe slot.
+    /// Chalk wallboard / relay globe slot.
     Wall,
+    /// Plank bookshelf / pointless bookshelf slot.
+    Books,
     /// Handheld monitor / retro CRT TV slot.
     Media,
     /// Mojo rag / basket / cushion slot.
@@ -239,6 +243,12 @@ pub enum BarkEvent {
     SanctumNominal,
     /// Pointless bookshelf placed.
     BookshelfVanity,
+    /// Isako opens a book under a tree or on her bench.
+    Reading,
+    /// Isako stares into space.
+    SpacingOut,
+    /// ...and drops off.
+    FellAsleep,
     /// Rare andagi parcel ordered.
     AndagiParcel,
     /// Surplus sold or non-mineable components traded at Trade Post / Depot.
@@ -479,6 +489,8 @@ pub struct LivingPropDef {
     pub comfort_pts: u16,
     /// Optional previous prop replaced in-slot.
     pub upgrade_from: Option<PropId>,
+    /// How many books it holds.
+    pub books: u8,
     /// Exact `3×2` fallback Unicode glyph lines.
     pub glyph: Vec<String>,
 }
@@ -595,6 +607,10 @@ pub struct Catalog {
     pub splitter_item: ItemId,
     /// Interned `"wood_bridge"` item ID.
     pub bridge_item: ItemId,
+    /// Interned `"park_bench"` item ID.
+    pub bench_item: ItemId,
+    /// Interned `"book"` item ID.
+    pub book_item: ItemId,
     /// Ore rules in priority order.
     pub ores: Vec<OreRule>,
     /// All interned items indexed by `ItemId::0`.
@@ -756,6 +772,7 @@ impl Catalog {
                 Some(RawPlaceableKind::TunnelEnd) => Some(PlaceableKind::TunnelEnd),
                 Some(RawPlaceableKind::Splitter) => Some(PlaceableKind::Splitter),
                 Some(RawPlaceableKind::Bridge) => Some(PlaceableKind::Bridge),
+                Some(RawPlaceableKind::Bench) => Some(PlaceableKind::Bench),
                 Some(RawPlaceableKind::LivingProp(s)) => {
                     Some(PlaceableKind::LivingProp(lookup_prop(&s)?))
                 }
@@ -987,6 +1004,7 @@ impl Catalog {
                 room_tier_req: p.room_tier_req,
                 comfort_pts: p.comfort_pts,
                 upgrade_from,
+                books: p.books,
                 glyph: p.glyph,
             });
         }
@@ -1076,6 +1094,8 @@ impl Catalog {
             tunnel_item: lookup_item("tunnel_hood")?,
             splitter_item: lookup_item("splitter_unit")?,
             bridge_item: lookup_item("wood_bridge")?,
+            bench_item: lookup_item("park_bench")?,
+            book_item: lookup_item("book")?,
             ores,
             items,
             machines,
@@ -1601,6 +1621,7 @@ enum RawPlaceableKind {
     TunnelEnd,
     Splitter,
     Bridge,
+    Bench,
     LivingProp(String),
 }
 
@@ -1713,6 +1734,8 @@ struct RawLivingPropDef {
     room_tier_req: u8,
     comfort_pts: u16,
     upgrade_from: Option<String>,
+    #[serde(default)]
+    books: u8,
     glyph: Vec<String>,
 }
 

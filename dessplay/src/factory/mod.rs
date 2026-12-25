@@ -131,6 +131,8 @@ pub struct WorkerView {
     pub threshold_crossing: bool,
     /// True iff this worker is currently taking a leisure swim on a `SurfaceTile::Water` tile.
     pub swimming: bool,
+    /// What she is doing on her bench or under a tree, if she is sitting there.
+    pub lazing: Option<crate::factory::brain::Pastime>,
     /// True iff actively executing a hand-craft, mining strike, or build task.
     pub busy: bool,
 }
@@ -700,7 +702,10 @@ impl FactorySim {
                         active_task_item
                     } else if matches!(
                         w.stack.last(),
-                        Some(crate::factory::brain::Task::Rest { .. })
+                        Some(
+                            crate::factory::brain::Task::Rest { .. }
+                                | crate::factory::brain::Task::Laze { .. }
+                        )
                     ) {
                         None
                     } else {
@@ -764,6 +769,14 @@ impl FactorySim {
                     living_pose,
                     threshold_crossing,
                     swimming,
+                    lazing: match w.stack.last() {
+                        Some(crate::factory::brain::Task::Laze { pos, pastime, .. })
+                            if *pos == w.pos =>
+                        {
+                            Some(*pastime)
+                        }
+                        _ => None,
+                    },
                     busy: w.active_craft.is_some()
                         || matches!(
                             w.stack.last(),

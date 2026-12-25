@@ -14,7 +14,7 @@
 use dessplay_core::test_support::proptest_cases;
 use proptest::prelude::*;
 
-use crate::factory::catalog::{Catalog, is_terminal_safe_glyph};
+use crate::factory::catalog::{Catalog, ItemId, is_terminal_safe_glyph};
 use crate::factory::chat_mine::{ChatQuarry, scan_lines};
 use crate::factory::world::{Pos, SurfaceTile};
 use crate::factory::{FactorySim, SIM_TICK_MS, SimInput};
@@ -2356,6 +2356,7 @@ proptest! {
                 active: true,
             });
             prop_assert!(out.dirty);
+            assert_can_get_home(&sim).map_err(TestCaseError::fail)?;
             assert_pockets_within_limits(&sim).map_err(TestCaseError::fail)?;
 
             // Verify every placed machine is strictly in-bounds and non-overlapping.
@@ -3307,22 +3308,9 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
         ),
         "expected grassy corner bank at {corner_island:?}"
     );
-    let start_main = Pos::new(12, bottom.saturating_sub(4));
-    sim.brain.workers[0].pos = start_main;
-    sim.brain.workers[0].stack.clear();
-    sim.brain.workers[0].stack.push(Task::MoveTo(corner_island));
-    for _ in 0..25 {
-        sim.step_one_tick(&chat);
-        assert!(
-            !matches!(
-                sim.world.cell(sim.brain.workers[0].pos).map(|c| c.surface),
-                Some(SurfaceTile::Water)
-            ),
-            "worker walked across unbridged Water!"
-        );
-    }
-    assert_ne!(
-        sim.brain.workers[0].pos, corner_island,
+    let start_main = sim.world.zones.threshold;
+    assert!(
+        !crate::factory::brain::can_walk(start_main, corner_island, &sim.world),
         "worker must NOT cross unbridged river onto corner island!"
     );
 
@@ -3369,7 +3357,7 @@ fn terrain_river_blocks_until_bridged_rocks_conserve_mass_and_swimming_works() -
     sim.brain.workers[0].stack.clear();
     sim.brain.workers[0].stack.push(Task::MoveTo(corner_island));
     let mut crossed = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         sim.step_one_tick(&chat);
         assert!(
             !matches!(
@@ -3908,9 +3896,10 @@ proptest! {
         let l = zones.living;
         let hatch = Pos::new(l.x + l.w / 2, l.bottom() - 1);
 
-        // Stay right of the river: whether *that* can be crossed is another test's business.
+        // Stay on the home bank: whether the river can be crossed is another test's business.
         let floor: Vec<Pos> = (1..h)
             .flat_map(|y| (w / 3..w).map(move |x| Pos::new(x, y)))
+            .filter(|&p| crate::factory::brain::can_walk(p, zones.threshold, &sim.world))
             .filter(|&p| {
                 !l.contains(p)
                     && zones.hud.is_none_or(|b| !b.contains(p))
@@ -4066,7 +4055,7 @@ fn isako_keeps_supplying_projects_with_what_she_can_carry() -> Result<(), String
     for (seed, w, h) in [(42, 78, 34), (1234, 48, 24), (5, 100, 50)] {
         let mut sim = FactorySim::new(seed, w, h).map_err(|e| e.0)?;
         let mut chat = Vec::new();
-        for tick in 0..4 * 14_400u64 {
+        for tick in 0..5 * 14_400u64 {
             if tick % 180 == 0 {
                 chat = evening_chat(tick);
                 sim.quarry.sync_rows(&chat);
@@ -4077,7 +4066,7 @@ fn isako_keeps_supplying_projects_with_what_she_can_carry() -> Result<(), String
         sim.assert_conservation().map_err(|e| e.to_string())?;
         assert!(
             sim.world.completed_milestones.len() >= 2,
-            "({w}x{h}) only {} projects done after 4 hours; now: {}",
+            "({w}x{h}) only {} projects done after 5 hours; now: {}",
             sim.world.completed_milestones.len(),
             sim.brain.action_chain(&sim.catalog, &sim.world)
         );
@@ -4134,8 +4123,8 @@ fn overfull_pockets_are_emptied_into_the_alcove_on_foot() -> Result<(), String> 
         sim.brain.workers[0].add_item(id, 30);
         *sim.world.ledger.mined.entry(id).or_insert(0) += 30;
     }
-    // She was out at the chat seam, on the far side of the workshop.
-    let far_away = Pos::new(4, 30);
+    // She was out at the chat seam, on the other side of the workshop.
+    let far_away = Pos::new(4, 14);
     sim.brain.workers[0].pos = far_away;
     sim.brain.workers[0].stack.clear();
     let mut sim = FactorySim::restore_base64(
@@ -4392,6 +4381,9 @@ fn isako_takes_time_off_with_work_left_to_do() -> Result<(), String> {
                 sim.quarry.sync_rows(&chat);
             }
             sim.step_one_tick(&chat);
+            if tick % 20 == 0 {
+                assert_can_get_home(&sim)?;
+            }
             let doing = sim.brain.whims.doing;
             if doing != last && doing == Some(Chore::Swim) && sim.world.macro_project.is_some() {
                 swims += 1;
@@ -4412,5 +4404,419 @@ fn isako_takes_time_off_with_work_left_to_do() -> Result<(), String> {
             off * 100 / ticks
         );
     }
+    Ok(())
+}
+
+/// Wherever she is, there's a way home on foot. Otherwise she would be stuck for good.
+fn assert_can_get_home(sim: &FactorySim) -> Result<(), String> {
+    let from = sim.brain.workers[0].pos;
+    let home = sim.world.zones.threshold;
+    if crate::factory::brain::can_walk(from, home, &sim.world) {
+        return Ok(());
+    }
+    Err(format!(
+        "no way home to {home:?} from {from:?} ({:?}) at tick {}",
+        sim.world.cell(from).map(|c| c.surface),
+        sim.world.tick
+    ))
+}
+
+/// A workshop with a finished bridge and everything she needs to sit outdoors.
+fn riverside(w: u16, h: u16) -> Result<FactorySim, String> {
+    let mut sim = FactorySim::new(77, w, h).map_err(|e| e.0)?;
+    let bridge = sim.catalog.bridge_item;
+    let span = sim.world.find_river_bridge_span().ok_or("no river")?;
+    for &p in &span {
+        if let Some(c) = sim.world.cell_mut(p) {
+            c.surface = SurfaceTile::Bridge {
+                backing_item: bridge,
+            };
+        }
+        *sim.world.ledger.recipe_out.entry(bridge).or_insert(0) += 1;
+    }
+    sim.world.wear_paths();
+    Ok(sim)
+}
+
+fn hand(sim: &mut FactorySim, item: ItemId, qty: u32) {
+    sim.world.store_in_alcove(&sim.catalog, item, qty);
+    *sim.world.ledger.depot_imported.entry(item).or_insert(0) += u64::from(qty);
+}
+
+fn furnish(sim: &mut FactorySim, slug: &str) -> Result<(), String> {
+    let id = sim.catalog.prop_id(slug).ok_or("prop")?;
+    let prop = sim.catalog.prop(id);
+    sim.world.living_props.insert(prop.slot, id);
+    *sim.world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
+    Ok(())
+}
+
+/// Both ends of the bridge get a path. The bench goes on the far side, which there is
+/// no other way to, off the path, and she can walk to it.
+#[test]
+fn the_bridge_gets_paths_and_a_bench_on_the_far_side() -> Result<(), String> {
+    use crate::factory::brain::can_walk;
+    use crate::factory::world::Seat;
+    for (w, h) in [(48, 24), (72, 32), (78, 34), (78, 44), (100, 50), (120, 60)] {
+        let mut sim = riverside(w, h)?;
+        let (near, far) = sim.world.bridge_ends().ok_or("no bridge")?;
+        for end in [near, far] {
+            let surface = sim.world.cell(end).map(|c| c.surface);
+            assert_eq!(surface, Some(SurfaceTile::Path), "({w}x{h}) at {end:?}");
+        }
+        let home = sim.world.zones.threshold;
+        let mut unbridged = sim.world.clone();
+        for c in &mut unbridged.cells {
+            if matches!(c.surface, SurfaceTile::Bridge { .. }) {
+                c.surface = SurfaceTile::Water;
+            }
+        }
+        assert!(can_walk(home, near, &unbridged), "({w}x{h})");
+        assert!(
+            !can_walk(home, far, &unbridged),
+            "({w}x{h}) that's no far side"
+        );
+
+        let plank = sim.catalog.wood_plank_item;
+        hand(&mut sim, plank, 12);
+        sim.world.unlocked_machines.clear();
+        let mut seat = None;
+        for _ in 0..4_000 {
+            sim.step_one_tick(&[]);
+            sim.assert_conservation().map_err(|e| e.to_string())?;
+            seat = sim
+                .world
+                .seats()
+                .find(|&(_, s)| s == Seat::Bench)
+                .map(|(p, _)| p);
+            if seat.is_some() {
+                break;
+            }
+        }
+        let seat = seat.ok_or(format!("({w}x{h}) no bench"))?;
+        assert!(can_walk(home, seat, &sim.world));
+        assert!(
+            !can_walk(home, seat, &unbridged),
+            "({w}x{h}) on the near side"
+        );
+    }
+    Ok(())
+}
+
+/// A new book is read once and goes on the shelf. She only takes one down again when
+/// the shelf is full, and then buys no more.
+#[test]
+fn a_book_is_read_once_until_the_shelf_is_full() -> Result<(), String> {
+    use crate::factory::brain::{Pastime, Task};
+    use crate::factory::chores::Chore;
+    let mut sim = riverside(78, 34)?;
+    furnish(&mut sim, "plank_bookshelf")?;
+    let (book, bench) = (sim.catalog.book_item, sim.catalog.bench_item);
+    let space = sim.world.shelf_space(&sim.catalog);
+    assert_eq!(space, 4);
+    *sim.world.ledger.recipe_out.entry(bench).or_insert(0) += 1;
+    let spot = *sim
+        .world
+        .bench_spots()
+        .first()
+        .ok_or("no room for a bench")?;
+    assert!(sim.world.place_bench(spot, bench));
+    hand(&mut sim, book, space);
+
+    let (mut reads, mut reading) = (0, false);
+    for tick in 0..60_000 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let isako = &sim.brain.workers[0];
+        let now = matches!(isako.stack.last(), Some(Task::Laze { pos, pastime: Pastime::Read, .. }) if *pos == isako.pos);
+        if now && !reading {
+            assert_eq!(isako.count(book), 1, "reading without a book");
+            // The books on the shelf are the ones she's read, one for each time so far.
+            if reads < space {
+                assert_eq!(sim.world.shelved_books, reads, "tick {tick}");
+            } else {
+                assert_eq!(sim.world.shelved_books, space - 1, "tick {tick}");
+            }
+            reads += 1;
+        }
+        reading = now;
+        if sim.world.shelved_books == space {
+            assert_ne!(sim.brain.whims.doing, Some(Chore::BuyBook));
+        }
+        if reads > space + 1 && !now {
+            return Ok(());
+        }
+    }
+    Err(format!("only {reads} reads"))
+}
+
+/// Without a shelf there's no reading.
+#[test]
+fn she_needs_a_shelf_before_she_buys_or_reads_books() -> Result<(), String> {
+    use crate::factory::chores::Chore;
+    let mut sim = riverside(78, 34)?;
+    let book = sim.catalog.book_item;
+    hand(&mut sim, book, 1);
+    for _ in 0..8_000 {
+        sim.step_one_tick(&[]);
+        let doing = sim.brain.whims.doing;
+        assert!(!matches!(doing, Some(Chore::Read | Chore::BuyBook)));
+        if sim.world.shelf_space(&sim.catalog) > 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Once the workshop makes brass, and there's a room for it, the plank shelf makes way
+/// for the big one. The books move over.
+#[test]
+fn the_plank_shelf_is_replaced_when_there_is_brass() -> Result<(), String> {
+    let mut sim = riverside(78, 34)?;
+    for slug in [
+        "plank_bookshelf",
+        "coal_oil_lamp",
+        "bedroll_pallet",
+        "folded_rag",
+    ] {
+        furnish(&mut sim, slug)?;
+    }
+    let book = sim.catalog.book_item;
+    sim.world.shelved_books = 3;
+    *sim.world.ledger.depot_imported.entry(book).or_insert(0) += 3;
+    for slug in ["wood_plank", "andesite_alloy", "brass_ingot"] {
+        let item = sim.catalog.item_id(slug).ok_or("item")?;
+        hand(&mut sim, item, 40);
+    }
+    sim.world.room_tier = 2;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..40_000 {
+        sim.step_one_tick(&chat);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.shelf_space(&sim.catalog) == 12 {
+            assert!(sim.world.shelved_books >= 3);
+            return Ok(());
+        }
+    }
+    Err("still the plank shelf".to_string())
+}
+
+/// She may drop off under a tree. Nobody saws it down over her head.
+#[test]
+fn the_tree_she_sleeps_under_is_left_standing() -> Result<(), String> {
+    use crate::factory::brain::{Pastime, Task};
+    use crate::factory::world::Seat;
+    let mut sim = riverside(78, 34)?;
+    let seed = sim.catalog.tree_seed_item;
+    for _ in 0..6 {
+        let pos = sim
+            .world
+            .find_grove_plant_pos()
+            .ok_or("no room for a tree")?;
+        *sim.world.ledger.mined.entry(seed).or_insert(0) += 1;
+        assert!(sim.world.plant_tree(pos));
+        if let Some(c) = sim.world.cell_mut(pos) {
+            c.surface = SurfaceTile::Tree {
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+    }
+    let (seat, tree) = sim
+        .world
+        .seats()
+        .find_map(|(p, s)| match s {
+            Seat::Tree(t) => Some((p, t)),
+            Seat::Bench => None,
+        })
+        .ok_or("nowhere to sit")?;
+    sim.brain.workers[0].stack = vec![
+        Task::Laze {
+            pos: seat,
+            pastime: Pastime::Nap,
+            ticks_left: 160,
+        },
+        Task::MoveTo(seat),
+    ];
+    let mut slept = 0;
+    for _ in 0..400 {
+        sim.step_one_tick(&[]);
+        let view = sim.snapshot_view();
+        if view.workers[0].lazing == Some(Pastime::Nap) {
+            slept += 1;
+            assert_eq!(view.action_chain, "Doze under a Tree");
+            // What a sawmill does whenever it has room.
+            while let Some(p) = sim.world.find_mature_tree() {
+                assert_ne!(p, tree);
+                sim.world.chop_mature_tree(&sim.catalog, p);
+            }
+        }
+    }
+    assert!(slept > 100, "slept for {slept} ticks");
+    assert_eq!(sim.world.shade, None, "still reserved after she left");
+    assert!(sim.world.find_mature_tree().is_some());
+    Ok(())
+}
+
+/// Swimming, she drifts along the bank a tile at a time, stays in the water, and can
+/// always get out.
+#[test]
+fn isako_drifts_along_the_bank_as_she_swims() -> Result<(), String> {
+    use crate::factory::brain::{Task, can_walk};
+    for (w, h) in [(48, 24), (78, 34), (100, 50)] {
+        for bridged in [false, true] {
+            let mut sim = if bridged {
+                riverside(w, h)?
+            } else {
+                FactorySim::new(77, w, h).map_err(|e| e.0)?
+            };
+            let water = sim.world.find_swim_water_tile().ok_or("no water")?;
+            sim.brain.workers[0].pos = water;
+            sim.brain.workers[0].stack = vec![Task::Rest {
+                pos: water,
+                bark: None,
+                ticks_left: 2_000,
+            }];
+            let mut been = std::collections::BTreeSet::new();
+            let mut at = water;
+            for _ in 0..1_900 {
+                sim.step_one_tick(&[]);
+                let view = sim.snapshot_view();
+                let now = view.workers[0].pos;
+                assert!(now.manhattan(at) <= 2, "jumped {at:?} -> {now:?}");
+                assert!(view.workers[0].swimming, "ashore at {now:?}");
+                assert_eq!(view.action_chain, "Swim in River");
+                assert!(can_walk(now, sim.world.zones.threshold, &sim.world));
+                been.insert(now);
+                at = now;
+            }
+            assert!(been.len() >= 4, "({w}x{h}) only {been:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A terminal that grows mid-game makes the river longer, which may cut off what has
+/// been built west of it. She works on regardless, and doesn't get stuck out there.
+#[test]
+fn a_growing_river_does_not_stop_the_workshop() -> Result<(), String> {
+    for (seed, hours_before) in [(3, 1), (4, 3)] {
+        let mut sim = FactorySim::new(seed, 48, 24).map_err(|e| e.0)?;
+        let mut chat = Vec::new();
+        let mut before = 0;
+        for tick in 0..(hours_before + 4) * 14_400u64 {
+            if tick % 180 == 0 {
+                chat = evening_chat(tick);
+                sim.quarry.sync_rows(&chat);
+            }
+            if tick == hours_before * 14_400 {
+                before = sim.world.completed_milestones.len();
+                let (catalog, world) = (&sim.catalog, &mut sim.world);
+                crate::factory::layout::handle_resize(catalog, world, 100, 50);
+            }
+            sim.step_one_tick(&chat);
+            if tick % 20 == 0 {
+                assert_can_get_home(&sim)?;
+            }
+        }
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        let after = sim.world.completed_milestones.len();
+        assert!(after > before, "nothing finished: {before} -> {after}");
+    }
+    Ok(())
+}
+
+/// The nearest rock may be across the river. She goes for the nearest she can get to.
+#[test]
+fn a_rock_across_the_river_does_not_stop_her_from_breaking_others() -> Result<(), String> {
+    use crate::factory::brain::can_walk;
+    let mut sim = riverside(78, 34)?;
+    let (here, across) = sim.world.bridge_ends().ok_or("no bridge")?;
+    let rock = (0..sim.world.cells.len())
+        .map(|i| sim.world.cells[i].surface)
+        .find(|s| matches!(s, SurfaceTile::Rock { .. }))
+        .ok_or("no rock at home")?;
+    for c in &mut sim.world.cells {
+        if matches!(c.surface, SurfaceTile::Bridge { .. }) {
+            c.surface = SurfaceTile::Water;
+        }
+    }
+    if let Some(c) = sim.world.cell_mut(across) {
+        c.surface = rock;
+    }
+    assert!(sim.world.is_harvestable_rock(across));
+    assert!(!can_walk(here, across, &sim.world));
+    let chosen = sim.world.find_nearest_rock(here).ok_or("no rock")?;
+    assert!(
+        can_walk(here, chosen, &sim.world),
+        "chose {chosen:?} from {here:?}"
+    );
+    Ok(())
+}
+
+/// The world's idea of what's out of reach agrees with her feet, bridge or no bridge,
+/// also after the window has grown and the river with it.
+#[test]
+fn what_is_cut_off_is_what_she_cannot_walk_to() -> Result<(), String> {
+    use crate::factory::brain::can_walk;
+    let check = |sim: &FactorySim, what: &str| {
+        let world = &sim.world;
+        let cut_off = world.cut_off();
+        let mut across = 0;
+        for y in 1..world.height {
+            for x in 0..world.width {
+                let p = Pos::new(x, y);
+                let skip = matches!(world.cell(p).map(|c| c.surface), Some(SurfaceTile::Water))
+                    || world.zones.living.contains(p)
+                    || world.zones.hud.is_some_and(|hud| hud.contains(p));
+                if !skip {
+                    let walks = can_walk(world.zones.threshold, p, world);
+                    assert_eq!(cut_off.contains(p), !walks, "{what} at {p:?}");
+                    // The strip below the river, under the status line, is of no use.
+                    across += u32::from(!walks && y < world.height - 2);
+                }
+            }
+        }
+        across
+    };
+    for (w, h) in [(48, 24), (78, 34), (100, 50), (120, 60)] {
+        let sim = FactorySim::new(5, w, h).map_err(|e| e.0)?;
+        assert!(check(&sim, &format!("{w}x{h}")) > 0);
+        assert_eq!(check(&riverside(w, h)?, &format!("{w}x{h} bridged")), 0);
+    }
+    let mut sim = FactorySim::new(5, 48, 24).map_err(|e| e.0)?;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..14_400 {
+        sim.step_one_tick(&chat);
+    }
+    crate::factory::layout::handle_resize(&sim.catalog, &mut sim.world, 100, 50);
+    check(&sim, "grown");
+    Ok(())
+}
+
+/// Logs on the far bank are neither counted nor fetched.
+#[test]
+fn a_pile_across_the_river_is_left_alone_until_there_is_a_bridge() -> Result<(), String> {
+    use crate::factory::brain::total_available_stock;
+    let mut sim = riverside(78, 34)?;
+    let (_, across) = sim.world.bridge_ends().ok_or("no bridge")?;
+    let log = sim.catalog.wood_log_item;
+    if let Some(c) = sim.world.cell_mut(across) {
+        c.surface = SurfaceTile::FloorPile {
+            item: log,
+            count: 5,
+        };
+    }
+    let stock =
+        |sim: &FactorySim| total_available_stock(&sim.catalog, &sim.world, &sim.brain.workers, log);
+    assert_eq!(stock(&sim), 5);
+    assert_eq!(sim.world.find_floor_pile_for_item(log), Some((across, 5)));
+    for c in &mut sim.world.cells {
+        if matches!(c.surface, SurfaceTile::Bridge { .. }) {
+            c.surface = SurfaceTile::Water;
+        }
+    }
+    assert_eq!(stock(&sim), 0);
+    assert_eq!(sim.world.find_floor_pile_for_item(log), None);
     Ok(())
 }

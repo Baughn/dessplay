@@ -112,6 +112,7 @@
         (slug: "splitter_unit", name: "Splitter", glyph: '┼', code: 'Y', color: "brass", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(Splitter), provision: None, tradeable: false),
         (slug: "express_belt_segment", name: "Express Belt", glyph: '━', code: 'X', color: "brass", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(Belt(3)), provision: None, tradeable: false),
         (slug: "wood_bridge", name: "Wooden Bridge", glyph: '═', code: 'b', color: "ochre", tier: 1, export_value: 2, fuel_ticks: 0, placeable: Some(Bridge), provision: None, tradeable: false),
+        (slug: "park_bench", name: "Bench", glyph: '╥', code: 'h', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(Bench), provision: None, tradeable: false),
 
         // --- Craftable Machine Items (1:1 Placeable) ---
         (slug: "alcove_workbench", name: "Alcove Workbench", glyph: '╦', code: 'W', color: "slate", tier: 0, export_value: 0, fuel_ticks: 0, placeable: Some(Machine("alcove_workbench")), provision: None, tradeable: false),
@@ -139,6 +140,8 @@
 
         // --- Credits & Provisions (Zero Tamagotchi Penalties) ---
         (slug: "credit_scrip", name: "Slipstream Scrip", glyph: 'c', code: 'e', color: "bright_gold", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        // Kept off the market: she would sell her library.
+        (slug: "book", name: "Book", glyph: '=', code: 'B', color: "rust", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         (slug: "canned_coffee", name: "Canned Coffee", glyph: '▄', code: 'k', color: "ember", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 38, duration_ticks: 1200, mojo_boost: false, req_prop: None)), tradeable: false),
         (slug: "pour_over_tea", name: "Pour-Over Tea", glyph: '▄', code: 'y', color: "teal", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 64, duration_ticks: 1920, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
         (slug: "cup_ramen", name: "Cup Ramen", glyph: '▄', code: 'n', color: "bright_gold", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 77, duration_ticks: 2400, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
@@ -163,6 +166,7 @@
         (slug: "mini_fridge", name: "Mini Fridge", glyph: '█', code: 'v', color: "silver", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("mini_fridge")), provision: None, tradeable: false),
 
         (slug: "chalk_wallboard", name: "Chalk Wallboard", glyph: '░', code: 'h', color: "cyan", tier: 2, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("chalk_wallboard")), provision: None, tradeable: false),
+        (slug: "plank_bookshelf", name: "Plank Bookshelf", glyph: '║', code: 'h', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("plank_bookshelf")), provision: None, tradeable: false),
         (slug: "pointless_bookshelf", name: "Pointless Bookshelf", glyph: '║', code: 'h', color: "gold_rust", tier: 3, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("pointless_bookshelf")), provision: None, tradeable: false),
         (slug: "relay_globe", name: "Relay Globe", glyph: '@', code: 'h', color: "prism", tier: 4, export_value: 0, fuel_ticks: 0, placeable: Some(LivingProp("relay_globe")), provision: None, tradeable: false),
 
@@ -616,6 +620,7 @@
         (slug: "smelt_charcoal", craft_tag: "smelt", inputs: [("wood_log", 2)], outputs: [("coal", 1)], hand_ticks: None, machine_ticks: 8, tier: 1),
         (slug: "buy_leather", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("leather", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
         (slug: "buy_sail_cloth", craft_tag: "trade", inputs: [("credit_scrip", 16)], outputs: [("sail_cloth", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
+        (slug: "buy_book", craft_tag: "trade", inputs: [("credit_scrip", 20)], outputs: [("book", 1)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
         (slug: "buy_wood_emergency", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("wood_log", 4)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
 
         // --- Smelting & Washing (Machine-only -> forces Burner Smelter #1) ---
@@ -646,6 +651,7 @@
         (slug: "craft_splitter_unit", craft_tag: "assemble", inputs: [("andesite_alloy", 2), ("cogwheel", 1), ("iron_sheet", 1)], outputs: [("splitter_unit", 1)], hand_ticks: Some(28), machine_ticks: 6, tier: 2),
         (slug: "craft_express_belt", craft_tag: "assemble", inputs: [("belt_segment", 2), ("brass_ingot", 1), ("cogwheel", 1)], outputs: [("express_belt_segment", 2)], hand_ticks: None, machine_ticks: 4, tier: 3),
         (slug: "craft_wood_bridge", craft_tag: "bench", inputs: [("wood_plank", 4)], outputs: [("wood_bridge", 2)], hand_ticks: Some(16), machine_ticks: 4, tier: 1),
+        (slug: "craft_park_bench", craft_tag: "bench", inputs: [("wood_plank", 6)], outputs: [("park_bench", 1)], hand_ticks: Some(20), machine_ticks: 6, tier: 1),
 
         // --- Affordable Unit Machines (Built repeatedly from Mall reserve) ---
         (slug: "craft_trade_post", craft_tag: "bench", inputs: [("stone", 8)], outputs: [("trade_post", 1)], hand_ticks: Some(12), machine_ticks: 6, tier: 1),
@@ -694,7 +700,8 @@
         (slug: "craft_mini_fridge", craft_tag: "assemble", inputs: [("brass_kettle_bar", 1), ("precision_mech", 4), ("copper_sheet", 12), ("iron_sheet", 12)], outputs: [("mini_fridge", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
 
         (slug: "craft_chalk_wallboard", craft_tag: "bench", inputs: [("stone", 6), ("andesite_alloy", 2)], outputs: [("chalk_wallboard", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 2),
-        (slug: "craft_pointless_bookshelf", craft_tag: "assemble", inputs: [("wood_plank", 16), ("andesite_alloy", 8), ("brass_ingot", 4)], outputs: [("pointless_bookshelf", 1)], hand_ticks: None, machine_ticks: 12, tier: 3),
+        (slug: "craft_plank_bookshelf", craft_tag: "bench", inputs: [("wood_plank", 6)], outputs: [("plank_bookshelf", 1)], hand_ticks: Some(16), machine_ticks: 8, tier: 1),
+        (slug: "craft_pointless_bookshelf", craft_tag: "bench", inputs: [("wood_plank", 16), ("andesite_alloy", 8), ("brass_ingot", 4)], outputs: [("pointless_bookshelf", 1)], hand_ticks: Some(48), machine_ticks: 12, tier: 3),
         (slug: "craft_relay_globe", craft_tag: "assemble", inputs: [("dennou_core", 1), ("brass_ingot", 6), ("kira_shard", 4)], outputs: [("relay_globe", 1)], hand_ticks: None, machine_ticks: 16, tier: 4),
 
         (slug: "craft_handheld_monitor", craft_tag: "assemble", inputs: [("copper_sheet", 6), ("iron_sheet", 4), ("cogwheel", 2)], outputs: [("handheld_monitor", 1)], hand_ticks: Some(24), machine_ticks: 8, tier: 2),
@@ -724,8 +731,10 @@
         (slug: "mini_fridge", slot: Pantry, tier: 4, room_tier_req: 3, comfort_pts: 24, upgrade_from: Some("brass_kettle_bar"), glyph: ["┏█┓", "┗═┛"]),
 
         (slug: "chalk_wallboard", slot: Wall, tier: 2, room_tier_req: 1, comfort_pts: 6, upgrade_from: None, glyph: ["┌░┐", "└─┘"]),
-        (slug: "pointless_bookshelf", slot: Wall, tier: 3, room_tier_req: 2, comfort_pts: 12, upgrade_from: Some("chalk_wallboard"), glyph: ["╔║╗", "╚║╝"]),
-        (slug: "relay_globe", slot: Wall, tier: 4, room_tier_req: 3, comfort_pts: 28, upgrade_from: Some("pointless_bookshelf"), glyph: ["┏@┓", "┗┴┛"]),
+        (slug: "relay_globe", slot: Wall, tier: 4, room_tier_req: 3, comfort_pts: 28, upgrade_from: Some("chalk_wallboard"), glyph: ["┏@┓", "┗┴┛"]),
+
+        (slug: "plank_bookshelf", slot: Books, tier: 1, room_tier_req: 1, comfort_pts: 4, upgrade_from: None, books: 4, glyph: ["┌║╴", "└─┘"]),
+        (slug: "pointless_bookshelf", slot: Books, tier: 3, room_tier_req: 2, comfort_pts: 12, upgrade_from: Some("plank_bookshelf"), books: 12, glyph: ["╔║╗", "╚║╝"]),
 
         (slug: "handheld_monitor", slot: Media, tier: 2, room_tier_req: 2, comfort_pts: 8, upgrade_from: None, glyph: ["┌▄┐", "└─┘"]),
         (slug: "retro_crt_tv", slot: Media, tier: 4, room_tier_req: 3, comfort_pts: 24, upgrade_from: Some("handheld_monitor"), glyph: ["┏█┓", "┗═┛"]),
@@ -871,6 +880,20 @@
             "Tucked a seed in the timber patch.",
             "Mature timber down. Time to saw planks.",
             "Timber grove's holding steady.",
+        ]),
+        (event: Reading, lines: [
+            "Paper. My glasses could show me this. ...Don't ask.",
+            "One more chapter. The press can wait.",
+            "No battery, no signal. Strangely good.",
+        ]),
+        (event: SpacingOut, lines: [
+            "...",
+            "That cloud looks like a kirabug.",
+            "The factory sounds nice from over here.",
+        ]),
+        (event: FellAsleep, lines: [
+            "Zzz...",
+            "...five more minutes...",
         ]),
         (event: RiverSwim, lines: [
             "Factory's nominal. Taking a dip.",

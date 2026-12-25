@@ -232,7 +232,12 @@ pub fn plan_blueprint(
         for x in 0..w {
             if matches!(
                 world.cell(Pos::new(x, y)).map(|c| c.surface),
-                Some(SurfaceTile::Water | SurfaceTile::Rock { .. } | SurfaceTile::Bridge { .. })
+                Some(
+                    SurfaceTile::Water
+                        | SurfaceTile::Rock { .. }
+                        | SurfaceTile::Bench { .. }
+                        | SurfaceTile::Bridge { .. }
+                )
             ) {
                 blocked[usize::from(y) * usize::from(w) + usize::from(x)] = true;
             }
@@ -362,13 +367,7 @@ pub fn plan_blueprint(
                     | SurfaceTile::Splitter { .. }
             )
         );
-        if !already_belt
-            && matches!(
-                world.cell(pos).map(|c| c.surface),
-                Some(SurfaceTile::Empty | SurfaceTile::Grass)
-            )
-            && !world.ghosts.contains_key(&pos)
-        {
+        if !already_belt && world.is_open(pos) && !world.ghosts.contains_key(&pos) {
             world.ghosts.insert(pos, ghost);
             world.record_ghost_pos(pos);
             emitted += 1;
@@ -566,6 +565,7 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         let _ = max_layer;
         let pref_y = zone.y + 1;
 
+        let cut_off = world.cut_off();
         let mut best: Option<(u32, Pos)> = None;
         let x_start = zone.x.min(eff_w.saturating_sub(fw));
         let x_end = zone.right().min(eff_w).saturating_sub(fw);
@@ -583,7 +583,9 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                 }
                 // Never place a machine on top of existing belts or colliding with an existing belt at its ports.
                 let cand_pos = Pos::new(x, y);
-                if !world.can_place_machine(catalog, node.kind, cand_pos) {
+                if cut_off.contains(cand_pos)
+                    || !world.can_place_machine(catalog, node.kind, cand_pos)
+                {
                     continue;
                 }
                 let port_hits_belt = def.effective_ports(world.scale).iter().any(|p| {
@@ -591,9 +593,7 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                     pcell
                         .step(p.dir, world.width, world.height)
                         .and_then(|ext| world.cell(ext))
-                        .is_some_and(|c| {
-                            !matches!(c.surface, SurfaceTile::Empty | SurfaceTile::Grass)
-                        })
+                        .is_some_and(|c| !c.surface.is_open())
                 });
                 if port_hits_belt {
                     continue;
@@ -619,6 +619,7 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                     let halo =
                         Rect::new(p.x.saturating_sub(2), p.y.saturating_sub(1), fw + 4, fh + 2);
                     !occupied_rects.iter().any(|r| rects_overlap(*r, halo))
+                        && !cut_off.contains(p)
                         && world.can_place_machine(catalog, node.kind, p)
                 })
                 .map(|p| (u32::from(p.manhattan(Pos::new(zone.x, zone.y))), p))
@@ -632,6 +633,7 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
                     let cand = Rect::new(x, y, fw, fh);
                     let cand_pos = Pos::new(x, y);
                     if !occupied_rects.iter().any(|r| rects_overlap(*r, cand))
+                        && !cut_off.contains(cand_pos)
                         && world.can_place_machine(catalog, node.kind, cand_pos)
                     {
                         best = Some((0, cand_pos));

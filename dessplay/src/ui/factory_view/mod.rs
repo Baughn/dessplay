@@ -1825,6 +1825,7 @@ mod tests {
 
         let base_key = LivingCanvasKey {
             room_tier: 1,
+            books: 0,
             props: Vec::new(),
             has_workbench: false,
             isako: Some((LivingPose::Walk1, 50, 80)),

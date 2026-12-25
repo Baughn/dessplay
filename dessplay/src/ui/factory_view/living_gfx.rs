@@ -52,6 +52,7 @@ struct SpriteAtlas {
     brass_kettle_bar: RgbaImage,
     mini_fridge: RgbaImage,
     chalk_wallboard: RgbaImage,
+    plank_bookshelf: RgbaImage,
     pointless_bookshelf: RgbaImage,
     relay_globe: RgbaImage,
     handheld_monitor: RgbaImage,
@@ -99,6 +100,7 @@ fn atlas() -> &'static SpriteAtlas {
         brass_kettle_bar: decode_png(include_bytes!("sprites/brass_kettle_bar.png")),
         mini_fridge: decode_png(include_bytes!("sprites/mini_fridge.png")),
         chalk_wallboard: decode_png(include_bytes!("sprites/chalk_wallboard.png")),
+        plank_bookshelf: decode_png(include_bytes!("sprites/plank_bookshelf.png")),
         pointless_bookshelf: decode_png(include_bytes!("sprites/pointless_bookshelf.png")),
         relay_globe: decode_png(include_bytes!("sprites/relay_globe.png")),
         handheld_monitor: decode_png(include_bytes!("sprites/handheld_monitor.png")),
@@ -146,6 +148,7 @@ impl SpriteAtlas {
             "brass_kettle_bar" => &self.brass_kettle_bar,
             "mini_fridge" => &self.mini_fridge,
             "chalk_wallboard" => &self.chalk_wallboard,
+            "plank_bookshelf" => &self.plank_bookshelf,
             "pointless_bookshelf" => &self.pointless_bookshelf,
             "relay_globe" => &self.relay_globe,
             "handheld_monitor" => &self.handheld_monitor,
@@ -171,6 +174,8 @@ impl SpriteAtlas {
 pub(crate) struct LivingCanvasKey {
     pub room_tier: u8,
     pub props: Vec<(LivingSlot, String)>,
+    /// Books to be seen on a plank shelf.
+    pub books: u8,
     pub has_workbench: bool,
     pub isako: Option<(LivingPose, u8, u8)>,
     pub isako_facing_left: bool,
@@ -245,6 +250,11 @@ impl LivingCanvasKey {
 
         Self {
             room_tier: out.telemetry.room_tier,
+            books: if props.iter().any(|(_, slug)| slug == "plank_bookshelf") {
+                sim.world.shelved_books.min(PLANK_SPINES.len() as u32) as u8
+            } else {
+                0
+            },
             props,
             has_workbench,
             isako_facing_left: isako.is_some() && isako_facing_left,
@@ -411,6 +421,12 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
     {
         blit_scaled(&mut canvas, img, 0.28, 0.58, scale);
     }
+    if let Some(slug) = prop_slug(LivingSlot::Books)
+        && let Some(img) = sprites.prop(slug, key.tv_frame)
+    {
+        let img = with_books(img, key.books);
+        blit_scaled(&mut canvas, &img, 0.63, 0.60, scale);
+    }
     if let Some(slug) = prop_slug(LivingSlot::Media)
         && let Some(img) = sprites.prop(slug, key.tv_frame)
     {
@@ -511,6 +527,36 @@ pub(crate) fn compose_living_rgba(key: &LivingCanvasKey) -> RgbaImage {
     canvas
 }
 
+/// Book spines along the top of a plank shelf: `(x, width, height, colour)`.
+const PLANK_SPINES: [(u32, u32, u32, [u8; 3]); 4] = [
+    (13, 5, 12, [0xe0, 0x5a, 0x63]),
+    (20, 4, 10, [0x6c, 0x8f, 0xd6]),
+    (26, 6, 13, [0x55, 0xa8, 0x8f]),
+    (34, 4, 11, [0xe3, 0xa9, 0x4a]),
+];
+
+/// The plank shelf with the first `books` books standing on it.
+fn with_books(shelf: &RgbaImage, books: u8) -> RgbaImage {
+    let mut img = shelf.clone();
+    for &(x0, w, h, [r, g, b]) in PLANK_SPINES.iter().take(usize::from(books)) {
+        for y in 0..=h {
+            for x in 0..w + 2 {
+                let edge = y == h || x == 0 || x == w + 1;
+                let band = y == h - 3;
+                let rgb = if edge {
+                    [0x3d, 0x35, 0x46]
+                } else if band {
+                    [0xf2, 0xe6, 0xc8]
+                } else {
+                    [r, g, b]
+                };
+                img.put_pixel(x0 - 1 + x, 20 - y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+    }
+    img
+}
+
 fn paint_room_backdrop(canvas: &mut RgbaImage, key: &LivingCanvasKey) {
     let (w, h) = canvas.dimensions();
     let wall_bottom = (h * 58) / 100;
@@ -597,9 +643,11 @@ fn blit_scaled_lift(
 pub fn export_sanctum_preview_png(path: &Path) -> Result<(), String> {
     let key = LivingCanvasKey {
         room_tier: 3,
+        books: 0,
         props: vec![
             (LivingSlot::Light, "electric_strip_light".to_string()),
-            (LivingSlot::Wall, "pointless_bookshelf".to_string()),
+            (LivingSlot::Wall, "relay_globe".to_string()),
+            (LivingSlot::Books, "pointless_bookshelf".to_string()),
             (LivingSlot::Desk, "triple_crt_rack".to_string()),
             (LivingSlot::Bed, "sage_sofa_futon".to_string()),
             (LivingSlot::Pantry, "mini_fridge".to_string()),
@@ -633,4 +681,89 @@ pub(crate) fn rects_intersect(a: Rect, b: Rect) -> bool {
         && b.left() < a.right()
         && a.top() < b.bottom()
         && b.top() < a.bottom()
+}
+
+#[cfg(test)]
+mod shelf_tests {
+    use super::*;
+
+    #[test]
+    fn every_piece_of_furniture_has_a_picture() -> Result<(), String> {
+        let catalog = crate::factory::catalog::Catalog::load_default().map_err(|e| e.0)?;
+        for prop in &catalog.living_props {
+            assert!(atlas().prop(&prop.slug, 0).is_some(), "{}", prop.slug);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_furniture_slot_is_drawn_and_a_plank_shelf_fills_up() -> Result<(), String> {
+        let catalog = crate::factory::catalog::Catalog::load_default().map_err(|e| e.0)?;
+        let key = |props, books| LivingCanvasKey {
+            room_tier: 1,
+            props,
+            books,
+            has_workbench: false,
+            isako: None,
+            isako_facing_left: false,
+            mojos: Vec::new(),
+            mojo_bounce_phase: false,
+            tv_frame: 0,
+            cols: 40,
+            rows: 10,
+            cell_w: 8,
+            cell_h: 16,
+        };
+        let bare = compose_living_rgba(&key(Vec::new(), 0));
+        for prop in catalog
+            .living_props
+            .iter()
+            .filter(|p| p.slot != LivingSlot::Light)
+        {
+            let with = compose_living_rgba(&key(vec![(prop.slot, prop.slug.clone())], 0));
+            assert!(with != bare, "{} isn't drawn", prop.slug);
+        }
+        let shelf = || vec![(LivingSlot::Books, "plank_bookshelf".to_string())];
+        for books in 0..4 {
+            assert!(
+                compose_living_rgba(&key(shelf(), books))
+                    != compose_living_rgba(&key(shelf(), books + 1))
+            );
+        }
+        if let Ok(dir) = std::env::var("SHELF_PREVIEW_DIR") {
+            for (name, books, props) in [
+                (
+                    "t1",
+                    3,
+                    vec![
+                        (LivingSlot::Light, "coal_oil_lamp".to_string()),
+                        (LivingSlot::Bed, "bedroll_pallet".to_string()),
+                        (LivingSlot::Desk, "crate_planning_table".to_string()),
+                        (LivingSlot::Books, "plank_bookshelf".to_string()),
+                    ],
+                ),
+                (
+                    "t3",
+                    0,
+                    vec![
+                        (LivingSlot::Light, "electric_strip_light".to_string()),
+                        (LivingSlot::Wall, "relay_globe".to_string()),
+                        (LivingSlot::Books, "pointless_bookshelf".to_string()),
+                        (LivingSlot::Bed, "sage_sofa_futon".to_string()),
+                        (LivingSlot::Desk, "triple_crt_rack".to_string()),
+                        (LivingSlot::Media, "retro_crt_tv".to_string()),
+                        (LivingSlot::Pantry, "mini_fridge".to_string()),
+                        (LivingSlot::Pet, "mojo_cushion".to_string()),
+                    ],
+                ),
+            ] {
+                let mut key = key(props, books);
+                key.has_workbench = true;
+                compose_living_rgba(&key)
+                    .save(format!("{dir}/{name}.png"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
 }

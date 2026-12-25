@@ -4240,6 +4240,15 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   and hauling. In 12-hour simulations of five workshops, furnaces with ore were
   lit about 100% of the time, time off was 7–16% from the second hour on, and the
   Gantry project was at 22–59% after 12 hours, against 44–77% before.
+- **Idle time (2026-12-25, 0 protocol bump, `TRACE_FORMAT_VERSION` 9):** drifting
+  while swimming, books and two bookshelves, sitting under trees and on a bench across
+  the bridge, dirt paths, no walking round the end of the river. In 12-hour
+  simulations of five workshops, time off was 7–19% from the second hour on, the
+  furnaces 99–100% lit, and the Gantry project at 20–56% after 12 hours (22–59%
+  before). On large windows the first project came as soon as with the
+  river's end left open (24 runs).
+  **Open:** apart from the bookshelf, nothing makes her build the other furniture
+  upgrades.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

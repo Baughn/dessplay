@@ -6881,3 +6881,27 @@ Rule: the v2 proposal, §4, "Saves outlive catalog changes".
   old recordings.
 - **One reset** (save version 9), agreed with the user: "barely anything's happened
   yet".
+
+## Books, a bench, and the far bank (2026-12-25)
+
+Rule: the v2 proposal, §3 and §4.
+
+- **"Books can be used only once, unless the bookshelf is already full"** (user's
+  design) is read as: a new book is read once and shelved; a full shelf means no more
+  buying, and rereading. The bigger shelf starts the buying again.
+- **A cheap plank shelf first** (user's choice). The Pointless Bookshelf was the only
+  shelf, needs brass, and nothing in the code ever built it. Its own slot, so the
+  wallboard doesn't have to go. It's now made by hand at the bench: waiting for an
+  assembler that was busy with belts, she never got it.
+- **The Pointless Bookshelf waits for brass to be there already.** Otherwise she set
+  up a brass works for a piece of furniture.
+- **She used to walk round the end of the river**, through the row under it. That
+  made the bridge pointless, and a bench "on the far side" just another place. When
+  that was closed, one simulated workshop in 24 stopped for good: logs lay on the far
+  bank, were counted as stock, and she set off for them for ever. So the world now
+  says what is out of reach (a flood fill with the rules of walking), and everything
+  that picks a place to go asks it, instead of a check at each site.
+- **Books on the shelf are a number in the world**, counted in the conservation check,
+  not items in the alcove: there they'd be tidied, hauled and count as spares.
+- **`TRACE_FORMAT_VERSION` 9.** Saves needed nothing: the new fields have defaults and
+  the new catalog entries are matched by name.

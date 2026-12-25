@@ -9,6 +9,19 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-25
+
+- Added: Isako reads. She builds a cheap plank bookshelf on her first evening,
+  buys books for scrip, and reads them under a tree. Each new book is read once
+  and then shelved; when the shelf is full, she rereads old favourites. A bigger
+  bookshelf comes later.
+- Added: Isako's bridge now gets a dirt path at both ends, and she may put a
+  bench on the far side of the river, to read or just space out on.
+- Added: Isako sometimes stares into space under a tree, or falls asleep there.
+- Changed: Isako drifts along the river when she swims, instead of staying put.
+- Fixed: Isako no longer walks around the end of the river to get to the other
+  side. She needs the bridge.
+
 ## 2026-12-24
 
 - Added: Isako's Workshop now grows a timber grove from periods (`.`) mined

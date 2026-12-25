@@ -5,10 +5,12 @@ use tuirealm::ratatui::buffer::Buffer;
 use tuirealm::ratatui::layout::{Position, Rect};
 use tuirealm::ratatui::style::{Color, Modifier};
 
-use crate::factory::brain::WorkerKind;
+use crate::factory::brain::{Pastime, WorkerKind};
 use crate::factory::catalog::{Dir, GridScale, LivingSlot, MachineBehavior};
 use crate::factory::depot::CommsEntry;
-use crate::factory::world::{FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole};
+use crate::factory::world::{
+    BENCH_WIDTH, FxKind, GhostOp, KineticTile, Pos, SurfaceTile, TunnelRole,
+};
 use crate::factory::{FactorySim, SimOutput};
 use crate::ui::cells::{Ink, put, untouchable};
 
@@ -38,6 +40,8 @@ struct Palette {
     water_bg: Color,
     grass_fg: Color,
     bridge_fg: Color,
+    path_fg: Color,
+    paper: Color,
     chalk: Color,
     compile_flash: Color,
     hair: Color,
@@ -76,6 +80,8 @@ impl Palette {
                 water_bg: Color::Rgb(15, 32, 54),
                 grass_fg: Color::Rgb(63, 140, 78),
                 bridge_fg: Color::Rgb(198, 144, 38),
+                path_fg: Color::Rgb(150, 112, 72),
+                paper: Color::Rgb(240, 230, 205),
                 chalk: Color::Rgb(88, 166, 255),
                 compile_flash: Color::Rgb(121, 192, 255),
                 hair: Color::Rgb(95, 86, 112),
@@ -111,6 +117,8 @@ impl Palette {
                 water_bg: Color::Reset,
                 grass_fg: Color::Green,
                 bridge_fg: Color::Yellow,
+                path_fg: Color::Yellow,
+                paper: Color::White,
                 chalk: Color::Cyan,
                 compile_flash: Color::LightCyan,
                 hair: Color::White,
@@ -536,6 +544,7 @@ fn paint_living_space(
         LivingSlot::Light,
         LivingSlot::Wall,
         LivingSlot::Bed,
+        LivingSlot::Books,
         LivingSlot::Pantry,
         LivingSlot::Media,
         LivingSlot::Pet,
@@ -914,6 +923,35 @@ fn paint_logistics(
                         focus_punch,
                     );
                 }
+                SurfaceTile::Path => {
+                    let ch = match (x.wrapping_mul(5) ^ y.wrapping_mul(3)) % 3 {
+                        0 => '.',
+                        1 => ':',
+                        _ => '.',
+                    };
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        ch,
+                        pal.path_fg,
+                        pal.floor_bg,
+                        Modifier::BOLD,
+                        focus_punch,
+                    );
+                }
+                SurfaceTile::Bench { part, .. } => {
+                    paint_cell(
+                        buf,
+                        sx,
+                        sy,
+                        bench_glyph(u16::from(part)),
+                        pal.bridge_fg,
+                        pal.floor_bg,
+                        Modifier::BOLD,
+                        focus_punch,
+                    );
+                }
                 SurfaceTile::Bridge { .. } => {
                     let ch = if (x.wrapping_add(y)) & 1 == 0 {
                         '═'
@@ -937,6 +975,15 @@ fn paint_logistics(
     }
 }
 
+/// One cell of a bench seen from the front: `╒══╕`.
+const fn bench_glyph(part: u16) -> char {
+    match part {
+        0 => '╒',
+        p if p + 1 == BENCH_WIDTH => '╕',
+        _ => '═',
+    }
+}
+
 /// True iff `(x, y)` is a safe empty/grass floor cell where an overhanging
 /// `Spacious` tree canopy can render without clipping headers, Living Space,
 /// the `Recent` HUD, machines, belts, or terrain obstacles.
@@ -955,6 +1002,65 @@ fn can_paint_tree_canopy(sim: &FactorySim, x: u16, y: u16, canvas: Rect) -> bool
         sim.world.cell(pos).map(|c| c.surface),
         Some(SurfaceTile::Empty | SurfaceTile::Grass)
     )
+}
+
+/// Isako sitting down, legs out in front of her: reading, staring, or asleep.
+fn paint_lazing(
+    buf: &mut Buffer,
+    canvas: Rect,
+    focus_punch: Option<Rect>,
+    pal: &Palette,
+    pos: Pos,
+    pastime: Pastime,
+    tick: u64,
+) {
+    let asleep = pastime == Pastime::Nap;
+    // Asleep, her glasses are off and her head has sunk.
+    let face = if asleep {
+        ('▖', pal.text)
+    } else {
+        ('─', pal.visor)
+    };
+    let lap = if pastime == Pastime::Read {
+        // She turns a page now and then.
+        let page = if tick % 40 < 2 { '/' } else { '≡' };
+        (page, pal.paper)
+    } else {
+        ('▄', pal.text)
+    };
+    let mut cells = vec![
+        (0, 0, '▛', pal.hair),
+        (1, 0, face.0, face.1),
+        (0, 1, '▐', pal.text),
+        (1, 1, lap.0, lap.1),
+    ];
+    if asleep {
+        // A slow "z", drifting up.
+        let z = if (tick / 8).is_multiple_of(2) {
+            'z'
+        } else {
+            'Z'
+        };
+        cells.push((2, -1, z, pal.chalk));
+    }
+    for (dx, dy, ch, fg) in cells {
+        let x = pos.x + dx;
+        let Some(y) = pos.y.checked_add_signed(dy) else {
+            continue;
+        };
+        if y > 0 && y < canvas.height && x < canvas.width {
+            paint_cell(
+                buf,
+                canvas.left().saturating_add(x),
+                canvas.top().saturating_add(y),
+                ch,
+                fg,
+                pal.floor_bg,
+                Modifier::BOLD,
+                focus_punch,
+            );
+        }
+    }
 }
 
 fn belt_glyph(sim: &FactorySim, pos: Pos, dir: Dir, tier: u8, tick_phase: bool) -> char {
@@ -1080,6 +1186,22 @@ fn paint_ghosts(
                             } else {
                                 mods
                             },
+                            focus_punch,
+                        );
+                    }
+                }
+            }
+            GhostOp::BuildBench { .. } => {
+                for part in 0..BENCH_WIDTH {
+                    if pos.x + part < canvas.width {
+                        paint_cell(
+                            buf,
+                            canvas.left().saturating_add(pos.x + part),
+                            canvas.top().saturating_add(pos.y),
+                            bench_glyph(part),
+                            pal.chalk,
+                            pal.floor_bg,
+                            Modifier::empty(),
                             focus_punch,
                         );
                     }
@@ -1397,6 +1519,18 @@ fn paint_workers(
                             );
                         }
                     }
+                    continue;
+                }
+                if let Some(pastime) = w.lazing {
+                    paint_lazing(
+                        buf,
+                        canvas,
+                        focus_punch,
+                        pal,
+                        w.pos,
+                        pastime,
+                        sim.world.tick,
+                    );
                     continue;
                 }
                 // Upright, forward-looking 2×2 token (facing right `▛─` or left `─▜`).
