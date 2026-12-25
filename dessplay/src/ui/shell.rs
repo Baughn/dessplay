@@ -1098,13 +1098,17 @@ fn dispatch_tv_picture(
     now: u64,
 ) -> bool {
     use super::tv_feed::Sent;
-    feed.turn(guest, ui.held_now_playing(), now, |ask| {
-        match actions.try_send(UserAction::TvPicture { ask }) {
+    feed.turn(
+        guest,
+        ui.held_now_playing()
+            .map(|h| super::houseguest::FileId(h.0)),
+        now,
+        |ask| match actions.try_send(UserAction::TvPicture { ask }) {
             Ok(()) => Sent::Gone,
             Err(mpsc::error::TrySendError::Full(_)) => Sent::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => Sent::Closed,
-        }
-    })
+        },
+    )
 }
 
 /// Avoid blocking the terminal on automated work. A full or closed queue

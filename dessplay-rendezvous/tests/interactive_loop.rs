@@ -119,7 +119,10 @@ async fn tv_answer(rig: &LoopRig, seq: u64, budget: Duration) -> dessplay::ui::t
 async fn ask_tv(rig: &LoopRig, seq: u64, file: dessplay_core::types::Ed2kHash) {
     rig.actions
         .send(UserAction::TvPicture {
-            ask: dessplay::ui::tv_feed::TvAsk { seq, file },
+            ask: dessplay::ui::tv_feed::TvAsk {
+                seq,
+                file: dessplay::ui::houseguest::FileId(file.0),
+            },
         })
         .await
         .expect("loop gone");

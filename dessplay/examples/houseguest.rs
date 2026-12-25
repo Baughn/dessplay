@@ -102,9 +102,7 @@ fn main() -> color_eyre::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::sync::Mutex::new(log))
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::new(
-            "dessplay::ui::houseguest=debug",
-        ))
+        .with_env_filter(tracing_subscriber::EnvFilter::new("dessplay_osaka=debug"))
         .init();
     let mut seed: u64 = std::env::args()
         .nth(1)

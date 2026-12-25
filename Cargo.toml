@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["dessplay-core", "dessplay", "dessplay-rendezvous"]
+members = ["dessplay-core", "dessplay-osaka", "dessplay", "dessplay-rendezvous"]
 # Vendored patches are dependencies, not workspace crates — kept out so
 # workspace-wide fmt/clippy/test leave upstream's code style alone.
 exclude = ["dessplay-core/fuzz", "dessplay/fuzz", "vendor/quinn-udp", "vendor/crdts"]

@@ -918,6 +918,7 @@ dependencies = [
  "cssparser",
  "csv",
  "dessplay-core",
+ "dessplay-osaka",
  "dirs",
  "flate2",
  "image",
@@ -980,6 +981,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "dessplay-osaka"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "chrono",
+ "image",
+ "insta",
+ "proptest",
+ "ratatui-image",
+ "resvg",
+ "ron",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tuirealm",
+ "unicode-width",
 ]
 
 [[package]]

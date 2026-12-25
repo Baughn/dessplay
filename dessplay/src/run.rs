@@ -929,7 +929,7 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
             tracing::warn!(%error, "cannot restore layout sizes");
             Default::default()
         });
-    ui.houseguest_ledger = match crate::ui::houseguest::Ledger::load(&setup_storage) {
+    ui.houseguest_ledger = match crate::ui::houseguest::load_ledger(&setup_storage) {
         Ok(Some(ledger)) => Some(Ok(ledger)),
         Ok(None) => None,
         Err(error) => {
@@ -972,7 +972,8 @@ pub async fn run_interactive(args: HeadlessArgs) -> Result<(), String> {
                     }
                 }
                 Some(UserAction::SaveHouseguest(ledger)) => {
-                    if let Err(error) = ledger.save(&setup_storage) {
+                    if let Err(error) = crate::ui::houseguest::save_ledger(&ledger, &setup_storage)
+                    {
                         tracing::error!(%error, "saving the houseguest");
                     }
                 }
@@ -1272,7 +1273,7 @@ fn save_ui_exit(
         }
     };
     if let Some(ledger) = &exit.houseguest {
-        match ledger.save(storage) {
+        match crate::ui::houseguest::save_ledger(ledger, storage) {
             Ok(()) => tracing::debug!("houseguest saved at exit"),
             Err(error) => tracing::error!(%error, "saving the houseguest at exit"),
         }
@@ -1904,7 +1905,9 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
                             }
                         }
                         Some(UserAction::SaveHouseguest(ledger)) => {
-                            if let Err(error) = ledger.save(&self.storage) {
+                            if let Err(error) =
+                                crate::ui::houseguest::save_ledger(&ledger, &self.storage)
+                            {
                                 tracing::error!(%error, "saving the houseguest");
                             }
                         }
@@ -2684,10 +2687,11 @@ impl<F: crate::player::PlayerFactory> SessionLoop<F> {
             .tv_screenshots
             .as_ref()
             .and_then(crate::screenshot::Slot::claim);
+        let file = dessplay_core::types::Ed2kHash(ask.file.0);
         let asked = match claim {
             Some(claim) => self
                 .shell
-                .request_screenshot(claim.path().to_path_buf(), ask.file, view)
+                .request_screenshot(claim.path().to_path_buf(), file, view)
                 .await
                 .map(|taken| (claim, taken)),
             None => None,
@@ -3128,7 +3132,7 @@ pub fn load_dotenv() {
 /// debug); never pixels.
 fn tv_still(
     claim: crate::screenshot::Claim,
-    file: dessplay_core::types::Ed2kHash,
+    file: crate::ui::houseguest::FileId,
 ) -> Option<crate::ui::houseguest::TvPicture> {
     tv_still_with(claim, file, crate::screenshot::Claim::poll)
 }
@@ -3136,7 +3140,7 @@ fn tv_still(
 /// [`tv_still`], its frame waited for by `poll` (tests wait less).
 fn tv_still_with(
     claim: crate::screenshot::Claim,
-    file: dessplay_core::types::Ed2kHash,
+    file: crate::ui::houseguest::FileId,
     poll: impl FnOnce(crate::screenshot::Claim) -> Option<Vec<u8>>,
 ) -> Option<crate::ui::houseguest::TvPicture> {
     let started = std::time::Instant::now();
@@ -3186,7 +3190,7 @@ mod tests {
     /// none.
     #[test]
     fn a_tv_still_is_made_of_the_players_frame() {
-        let file = dessplay_core::types::Ed2kHash([5; 16]);
+        let file = crate::ui::houseguest::FileId([5; 16]);
         let film = jpeg(&crate::ui::houseguest::film::test_frame(640, 360, 3));
         let flat = jpeg(&image::RgbaImage::from_pixel(
             640,
@@ -3769,7 +3773,10 @@ mod tests {
             }),
             &storage,
         );
-        assert_eq!(Ledger::load(&storage).unwrap(), Some(Ledger::new(5)));
+        assert_eq!(
+            crate::ui::houseguest::load_ledger(&storage).unwrap(),
+            Some(Ledger::new(5))
+        );
         assert_eq!(
             storage
                 .setting(crate::ui::factory_view::FACTORY_STATE_KEY)
@@ -3780,13 +3787,16 @@ mod tests {
 
         save_ui_exit(Ok(UiExit::default()), &storage);
         save_ui_exit(Err(Box::new("the UI thread panicked")), &storage);
-        assert_eq!(Ledger::load(&storage).unwrap(), Some(Ledger::new(5)));
+        assert_eq!(
+            crate::ui::houseguest::load_ledger(&storage).unwrap(),
+            Some(Ledger::new(5))
+        );
         assert_eq!(LayoutSettings::load(&storage).unwrap(), layout);
 
         let fresh = Storage::open_in_memory().unwrap();
         save_ui_exit(Ok(UiExit::default()), &fresh);
         save_ui_exit(Err(Box::new("the UI thread panicked")), &fresh);
-        assert_eq!(Ledger::load(&fresh).unwrap(), None);
+        assert_eq!(crate::ui::houseguest::load_ledger(&fresh).unwrap(), None);
         assert_eq!(fresh.setting("layout_sizes").unwrap(), None);
     }
 }

@@ -7,9 +7,14 @@
 [profile.default]
 # The perf.rs wall-clock regression tests sample real CPU/latency over 3s+
 # windows and only *assert* in release builds (debug just prints) — in the
-# debug gate they cost ~4s and verify nothing. Run them explicitly with:
+# debug gate they cost ~4s and verify nothing. Frozen houseguest v1
+# (`dessplay-osaka`, a pure leaf crate) is also excluded from the fast
+# default gate so Osaka's ~43k-line simulation suite neither recompiles
+# nor re-runs on `dessplay` / `dessplay-core` edits. Run everything with:
 #   cargo nextest run --profile full [--release]
-default-filter = "not binary(perf)"
+# or run Osaka alone with:
+#   cargo nextest run --profile full -p dessplay-osaka
+default-filter = "not binary(perf) and not package(dessplay-osaka)"
 # No test legitimately takes >30s (paused-time tokio; worst real-time test
 # ~4s): flag anything slower as SLOW — usually an accidental real sleep —
 # and kill it at 60s so the blocking gate is bounded. A property test's
@@ -25,7 +30,8 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.deep]
 # A deep property pass: PROPTEST_CASES=256, release, e.g.
-#   PROPTEST_CASES=256 cargo nextest run --release --profile deep -p dessplay houseguest
+#   PROPTEST_CASES=256 cargo nextest run --release --profile deep -p dessplay-osaka
+default-filter = "not binary(perf)"
 # Every property test's cost scales with its case count, eight times the
 # gate's 32. The houseguest's whole-visit properties take ~21-28 s at the
 # gate (dev, full load) but up to ~72 s alone at 256, ~81 s in the full
@@ -47,4 +53,5 @@ slow-timeout = { period = "90s", terminate-after = 2 }
 # threads; about 15 at step 8c); run a spread test
 # at its own line's N. At the gate's seeds the band tests run about 4 s
 # and keep the default 60 s.
+default-filter = "not binary(perf)"
 slow-timeout = { period = "300s", terminate-after = 4 }

@@ -101,28 +101,6 @@ pub(crate) fn put(buf: &mut Buffer, x: i32, y: i32, glyph: char, ink: Ink) -> bo
     true
 }
 
-/// Test fixtures: make `buf` look like a real frame, where the cell after
-/// a wide glyph is always ratatui's reset blank (overlapping
-/// `set_string`s can break that; the real renderer never does).
-#[cfg(test)]
-pub(crate) fn sanitize(buf: &mut Buffer) {
-    let area = buf.area;
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right().saturating_sub(1) {
-            let wide = buf.cell((x, y)).is_some_and(|cell| width(cell) > 1);
-            let broken = buf
-                .cell((x + 1, y))
-                .is_some_and(|cell| cell.symbol() != " ");
-            if wide
-                && broken
-                && let Some(cell) = buf.cell_mut((x, y))
-            {
-                cell.set_symbol(" ");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

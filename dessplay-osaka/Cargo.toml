@@ -1,0 +1,21 @@
+[package]
+name = "dessplay-osaka"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+image = { workspace = true }
+ratatui-image = { workspace = true }
+resvg = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tuirealm = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+ab_glyph = { workspace = true }
+insta = { workspace = true }
+proptest = { workspace = true }
+ron = { workspace = true }

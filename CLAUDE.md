@@ -120,10 +120,12 @@ Full details in docs/testing-strategy.md. This section covers the practical esse
 
 The gate is `cargo nextest run` (parallel across binaries; the stop hook
 uses it with `PROPTEST_CASES=32` for a fast gate). The `perf.rs`
-wall-clock tests are excluded by the default nextest profile — run them
-with `cargo nextest run --profile full --release`. `PROPTEST_CASES` does
-not override hardcoded `with_cases(N)`: pinned counts must go through
-`dessplay_core::test_support::proptest_cases(N)`. Details in
+wall-clock tests and frozen houseguest v1 (`dessplay-osaka`) are excluded
+by the default nextest profile — run everything with
+`cargo nextest run --profile full --release` (or Osaka alone with
+`cargo nextest run --profile full -p dessplay-osaka`). `PROPTEST_CASES`
+does not override hardcoded `with_cases(N)`: pinned counts must go
+through `dessplay_core::test_support::proptest_cases(N)`. Details in
 docs/testing-strategy.md ("Running the Suite").
 
 ## Philosophy

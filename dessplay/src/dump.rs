@@ -151,7 +151,7 @@ impl Houseguest {
     /// wall-clock time `now`.
     pub fn load(storage: &crate::storage::Storage, now: std::time::SystemTime) -> Self {
         Self {
-            ledger: Ledger::load(storage).map_err(|e| e.to_string()),
+            ledger: crate::ui::houseguest::load_ledger(storage).map_err(|e| e.to_string()),
             date: crate::ui::shell::date_at(now),
         }
     }

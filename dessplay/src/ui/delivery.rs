@@ -269,7 +269,7 @@ mod tests {
             7 => UiInput::TvPicture {
                 ask: crate::ui::tv_feed::TvAsk {
                     seq: value,
-                    file: Ed2kHash([7; 16]),
+                    file: crate::ui::houseguest::FileId([7; 16]),
                 },
                 answer: crate::ui::tv_feed::TvAnswer::NotAsked,
             },

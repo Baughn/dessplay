@@ -10,6 +10,7 @@ mpv-tests = []
 
 [dependencies]
 dessplay-core = { path = "../dessplay-core" }
+dessplay-osaka = { path = "../dessplay-osaka" }
 color-eyre = { workspace = true }
 clap = { workspace = true }
 rusqlite = { workspace = true }
