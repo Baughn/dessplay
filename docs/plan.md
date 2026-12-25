@@ -4264,6 +4264,16 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
     placement preferences, physical rearranging (`Chore::Rearrange` /
     `Task::MoveProp`) when rooms expand or props are misplaced, and the full
     Living Space prop upgrade ladder wired up (plus multi-prop milestone grants).
+- **Mouse-hover workshop inspection (2026-12-25, 0 protocol bump):**
+  Coalesced `MouseEventKind::Moved` (`Delivery::Latest(UpdateKey::MouseHover)`)
+  wired through `shell.rs` into `FactoryOverlay::set_hover` (zero redraws while
+  hovering outside the active workshop canvas) and a read-only map inspector
+  (`dessplay/src/ui/factory_view/inspect.rs`) + smart rounded floating tooltip
+  (`render::paint_tooltip`) covering workers, machines, crates, alcove storage,
+  Living Space props (both Unicode and `easel` pixel mode, docking outside the
+  Kitty image rect when pixel graphics are active), blueprint ghosts, belts,
+  shafts, trees (including overhanging Spacious canopies), pond, river, and all
+  ground tiles while respecting `focus_punch`.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

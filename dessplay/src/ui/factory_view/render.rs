@@ -67,6 +67,9 @@ struct Palette {
     text: Color,
     dim: Color,
     action_dim: Color,
+    tooltip_bg: Color,
+    tooltip_border: Color,
+    tooltip_badge: Color,
 }
 
 impl Palette {
@@ -123,6 +126,9 @@ impl Palette {
                 text: Color::Rgb(201, 209, 217),
                 dim: Color::Rgb(110, 118, 129),
                 action_dim: Color::Rgb(139, 148, 158),
+                tooltip_bg: Color::Rgb(18, 24, 34),
+                tooltip_border: Color::Rgb(110, 152, 210),
+                tooltip_badge: Color::Rgb(240, 198, 116),
             }
         } else {
             Self {
@@ -176,6 +182,9 @@ impl Palette {
                 text: Color::White,
                 dim: Color::DarkGray,
                 action_dim: Color::DarkGray,
+                tooltip_bg: Color::Reset,
+                tooltip_border: Color::Cyan,
+                tooltip_badge: Color::LightYellow,
             }
         }
     }
@@ -287,6 +296,7 @@ pub(crate) fn paint_workshop(
     isako_in_chat: bool,
     isako_facing_left: bool,
     pixel_living_active: bool,
+    hover_pos: Option<(u16, u16)>,
 ) {
     if canvas.width < 12 || canvas.height < 6 {
         return;
@@ -481,6 +491,31 @@ pub(crate) fn paint_workshop(
             )
             .max(canvas.top().saturating_add(1));
         paint_bark_at(buf, bark, bark_y, canvas, focus_punch, &pal);
+    }
+
+    // 10. Floating mouse-hover inspection card (avoids focus punch-through and
+    // any active Kitty/iTerm2 pixel Living Space image cells).
+    if let Some(pos) = hover_pos
+        && let Some(card) = super::inspect::inspect_at(
+            sim,
+            out,
+            pos,
+            canvas,
+            focus_punch,
+            footer_h,
+            pixel_living_active,
+        )
+    {
+        paint_tooltip(
+            buf,
+            &card,
+            canvas,
+            out.zones.living,
+            focus_punch,
+            footer_h,
+            pixel_living_active,
+            &pal,
+        );
     }
 }
 
@@ -2537,6 +2572,370 @@ fn paint_build_log(
             } else {
                 Modifier::empty()
             },
+            focus_punch,
+        );
+    }
+}
+
+/// Word-wrap a tooltip body line to at most `max_w` terminal columns (single-width chars).
+fn wrap_tooltip_line(line: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    if line.chars().count() <= max_w {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut cur_len = 0usize;
+    for word in line.split_whitespace() {
+        let wlen = word.chars().count();
+        if cur_len == 0 {
+            if wlen <= max_w {
+                current.push_str(word);
+                cur_len = wlen;
+            } else {
+                // Hard-break an overly long token.
+                for ch in word.chars() {
+                    if cur_len >= max_w {
+                        out.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        } else if cur_len + 1 + wlen <= max_w {
+            current.push(' ');
+            current.push_str(word);
+            cur_len += 1 + wlen;
+        } else {
+            out.push(std::mem::take(&mut current));
+            if wlen <= max_w {
+                current.push_str(word);
+                cur_len = wlen;
+            } else {
+                cur_len = 0;
+                for ch in word.chars() {
+                    if cur_len >= max_w {
+                        out.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Semantic accent color for a tooltip badge (`CRAFTING`, `STARVED`, etc.).
+fn tooltip_badge_color(badge: &str, pal: &Palette) -> Color {
+    match badge {
+        "STARVED" | "NO POWER" | "OVERSTRESSED" | "COLD" | "OUTPUT FULL" | "STALLED" => pal.fault,
+        "CRAFTING" | "RUNNING" | "MINING" | "MATURE" | "ONLINE" | "PLANKED" | "SHADED" => {
+            pal.tree_mature
+        }
+        _ => pal.tooltip_badge,
+    }
+}
+
+/// Paint a rounded floating inspection card for the hovered workshop cell.
+///
+/// Placement avoids the hovered anchor cell, any focused `focus_punch` pane,
+/// the top header and bottom footers, and — when `pixel_living_active` is true —
+/// the entire Living Space Kitty/iTerm2 pixel rect so inline graphics are never
+/// overwritten or sheared.
+#[allow(clippy::too_many_arguments)]
+fn paint_tooltip(
+    buf: &mut Buffer,
+    card: &super::inspect::InspectCard,
+    canvas: Rect,
+    living_zone: crate::factory::world::Rect,
+    focus_punch: Option<Rect>,
+    footer_h: u16,
+    pixel_living_active: bool,
+    pal: &Palette,
+) {
+    let avail_top = canvas.top().saturating_add(1);
+    let avail_bottom = canvas.bottom().saturating_sub(footer_h);
+    let avail_h = avail_bottom.saturating_sub(avail_top);
+    if canvas.width < 14 || avail_h < 3 {
+        return;
+    }
+    let safe = Rect::new(canvas.left(), avail_top, canvas.width, avail_h);
+
+    let max_inner_w = usize::from(canvas.width.saturating_sub(4)).clamp(10, 44);
+    let max_body_lines = usize::from(avail_h.saturating_sub(2)).min(10);
+    if max_body_lines == 0 {
+        return;
+    }
+
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for raw in &card.lines {
+        for part in wrap_tooltip_line(raw, max_inner_w) {
+            if wrapped.len() < max_body_lines {
+                wrapped.push(part);
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated && let Some(last) = wrapped.last_mut() {
+        let mut s: String = last.chars().take(max_inner_w.saturating_sub(1)).collect();
+        s.push('…');
+        *last = s;
+    }
+
+    let title_chars = card.title.chars().count();
+    let badge_chars = card.badge.as_ref().map_or(0, |b| b.chars().count() + 3);
+    let header_min = title_chars + badge_chars + 1;
+    let body_max = wrapped.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+    let inner_w = body_max.max(header_min).clamp(14, max_inner_w);
+    let box_w = ((inner_w + 4) as u16).min(safe.width);
+    let box_h = ((wrapped.len() + 2) as u16).min(safe.height);
+    if box_w < 8 || box_h < 3 {
+        return;
+    }
+
+    // Screen-space Living Space rect (protected whenever pixel graphics are live).
+    let living_screen =
+        if pixel_living_active && living_zone.x < canvas.width && living_zone.y < canvas.height {
+            Some(Rect::new(
+                canvas.left().saturating_add(living_zone.x),
+                canvas.top().saturating_add(living_zone.y),
+                living_zone
+                    .w
+                    .min(canvas.width.saturating_sub(living_zone.x)),
+                living_zone
+                    .h
+                    .min(canvas.height.saturating_sub(living_zone.y)),
+            ))
+        } else {
+            None
+        };
+
+    let fits = |x: u16, y: u16| -> Option<Rect> {
+        if x < safe.left()
+            || y < safe.top()
+            || x.saturating_add(box_w) > safe.right()
+            || y.saturating_add(box_h) > safe.bottom()
+        {
+            return None;
+        }
+        let r = Rect::new(x, y, box_w, box_h);
+        if let Some(fp) = focus_punch
+            && super::living_gfx::rects_intersect(r, fp)
+        {
+            return None;
+        }
+        if let Some(ls) = living_screen
+            && super::living_gfx::rects_intersect(r, ls)
+        {
+            return None;
+        }
+        Some(r)
+    };
+
+    let clamp_x = |x: u16| -> u16 {
+        let max_x = safe.right().saturating_sub(box_w);
+        x.clamp(safe.left(), max_x)
+    };
+    let clamp_y = |y: u16| -> u16 {
+        let max_y = safe.bottom().saturating_sub(box_h);
+        y.clamp(safe.top(), max_y)
+    };
+
+    let (ax, ay) = card.anchor;
+    let mut chosen: Option<Rect> = None;
+
+    if card.in_living
+        && let Some(ls) = living_screen
+    {
+        // Hovering inside the Kitty pixel Living Space: dock cleanly outside it.
+        let candidates = [
+            // Directly below the Living Space, aligned near cursor X.
+            (clamp_x(ax.saturating_sub(2)), ls.bottom()),
+            // Directly below, flush with Living Space left/right edges.
+            (clamp_x(ls.left()), ls.bottom()),
+            (clamp_x(ls.right().saturating_sub(box_w)), ls.bottom()),
+            // Directly to the left of the Living Space, aligned near cursor Y.
+            (
+                ls.left().saturating_sub(box_w.saturating_add(1)),
+                clamp_y(ay.saturating_sub(box_h / 2)),
+            ),
+            // Directly to the right of the Living Space.
+            (
+                ls.right().saturating_add(1),
+                clamp_y(ay.saturating_sub(box_h / 2)),
+            ),
+            // Bottom-left / bottom-right fallback inside safe.
+            (safe.left(), safe.bottom().saturating_sub(box_h)),
+            (
+                safe.right().saturating_sub(box_w),
+                safe.bottom().saturating_sub(box_h),
+            ),
+        ];
+        for (cx, cy) in candidates {
+            if let Some(r) = fits(cx, cy) {
+                chosen = Some(r);
+                break;
+            }
+        }
+    } else {
+        let right_x = ax.saturating_add(2);
+        let left_x = ax.saturating_sub(box_w.saturating_add(1));
+        let below_y = ay.saturating_add(1);
+        let above_y = ay.saturating_sub(box_h);
+        let mid_y = clamp_y(ay.saturating_sub(box_h / 2));
+
+        let candidates = [
+            // Natural cursor-adjacent quadrants (never covering anchor cell).
+            (right_x, below_y),
+            (left_x, below_y),
+            (right_x, above_y),
+            (left_x, above_y),
+            (right_x, mid_y),
+            (left_x, mid_y),
+            // Clamped horizontally while staying strictly below/above anchor row.
+            (clamp_x(right_x), below_y),
+            (clamp_x(left_x), below_y),
+            (clamp_x(right_x), above_y),
+            (clamp_x(left_x), above_y),
+            // Opposite corners of safe area as last clean fallback.
+            (safe.left(), safe.bottom().saturating_sub(box_h)),
+            (safe.left(), safe.top()),
+            (
+                safe.right().saturating_sub(box_w),
+                safe.bottom().saturating_sub(box_h),
+            ),
+        ];
+        for (cx, cy) in candidates {
+            if let Some(r) = fits(cx, cy) {
+                chosen = Some(r);
+                break;
+            }
+        }
+    }
+
+    // If pixel Living Space is active and no non-overlapping spot exists on a tiny
+    // viewport, skip painting rather than corrupting inline Kitty image cells.
+    let rect = match chosen {
+        Some(r) => r,
+        None if pixel_living_active => return,
+        None => Rect::new(
+            clamp_x(ax.saturating_add(2)),
+            clamp_y(ay.saturating_add(1)),
+            box_w,
+            box_h,
+        ),
+    };
+
+    let rx = rect.right().saturating_sub(1);
+    let by = rect.bottom().saturating_sub(1);
+
+    // Paint background fill + rounded border (`╭─╮│╰─╯`).
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            let ch = if y == rect.top() && x == rect.left() {
+                '╭'
+            } else if y == rect.top() && x == rx {
+                '╮'
+            } else if y == by && x == rect.left() {
+                '╰'
+            } else if y == by && x == rx {
+                '╯'
+            } else if y == rect.top() || y == by {
+                '─'
+            } else if x == rect.left() || x == rx {
+                '│'
+            } else {
+                ' '
+            };
+            paint_cell(
+                buf,
+                x,
+                y,
+                ch,
+                pal.tooltip_border,
+                pal.tooltip_bg,
+                Modifier::empty(),
+                focus_punch,
+            );
+        }
+    }
+
+    // Title embedded in the top border: `╭─ Title ── BADGE ─╮`
+    let badge_reserve = card
+        .badge
+        .as_ref()
+        .map_or(0u16, |b| (b.chars().count() as u16).saturating_add(3));
+    let title_start = rect.left().saturating_add(2);
+    let title_max_x = rx.saturating_sub(badge_reserve.saturating_add(1));
+    let title_label = format!(" {} ", card.title);
+    paint_str(
+        buf,
+        title_start,
+        rect.top(),
+        title_max_x,
+        &title_label,
+        pal.chalk,
+        pal.tooltip_bg,
+        Modifier::BOLD,
+        focus_punch,
+    );
+
+    if let Some(badge) = &card.badge {
+        let badge_label = format!(" {badge} ");
+        let blen = badge_label.chars().count() as u16;
+        let bx = rx.saturating_sub(blen.saturating_add(1));
+        if bx > title_start.saturating_add(2) {
+            paint_str(
+                buf,
+                bx,
+                rect.top(),
+                rx,
+                &badge_label,
+                tooltip_badge_color(badge, pal),
+                pal.tooltip_bg,
+                Modifier::BOLD,
+                focus_punch,
+            );
+        }
+    }
+
+    // Body lines with subtle styling for flavor quotes (`"..."`).
+    let body_x = rect.left().saturating_add(2);
+    let body_max_x = rx.saturating_sub(1);
+    for (idx, line) in wrapped.iter().enumerate() {
+        let y = rect.top().saturating_add(1 + idx as u16);
+        if y >= by {
+            break;
+        }
+        let is_quote = line.starts_with('"') || line.ends_with('"');
+        let (fg, mods) = if is_quote {
+            (pal.paper, Modifier::ITALIC)
+        } else {
+            (pal.text, Modifier::empty())
+        };
+        paint_str(
+            buf,
+            body_x,
+            y,
+            body_max_x,
+            line,
+            fg,
+            pal.tooltip_bg,
+            mods,
             focus_punch,
         );
     }

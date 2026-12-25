@@ -8,6 +8,7 @@
 //! mined cells in the upper third of chat.
 
 mod chat_fx;
+mod inspect;
 mod living_gfx;
 mod render;
 
@@ -156,6 +157,7 @@ pub fn render_sim_frame(
         false,
         false,
         false,
+        None,
     );
 }
 
@@ -295,6 +297,12 @@ pub struct FactoryOverlay {
     /// `factory_depot[self_user]` reflects the cleared default manifest, so
     /// stale pre-reset frames never resurrect old Vault stock via `merge_monotonic`.
     awaiting_remote_reset: bool,
+    /// Latest hovered terminal cell inside the workshop canvas (cleared when
+    /// pointer leaves the canvas, window loses focus, or overlay is inactive).
+    hover_pos: Option<(u16, u16)>,
+    /// Last painted right-column canvas rect, used to gate mouse-hover redraws
+    /// so pointer movement over chat never triggers unnecessary repaints.
+    last_canvas: Rect,
 }
 
 impl FactoryOverlay {
@@ -323,6 +331,8 @@ impl FactoryOverlay {
             isako_facing_left: false,
             living_gfx: living_gfx::LivingCompositor::default(),
             awaiting_remote_reset: false,
+            hover_pos: None,
+            last_canvas: Rect::default(),
         })
     }
 
@@ -346,6 +356,8 @@ impl FactoryOverlay {
             isako_facing_left: false,
             living_gfx: living_gfx::LivingCompositor::default(),
             awaiting_remote_reset: false,
+            hover_pos: None,
+            last_canvas: Rect::default(),
         })
     }
 
@@ -371,6 +383,7 @@ impl FactoryOverlay {
                 self.isako_facing_left = false;
                 self.living_gfx.clear_cache();
                 self.awaiting_remote_reset = true;
+                self.hover_pos = None;
             }
             Err(error) => {
                 tracing::error!(%error, "rebuilding houseguest v2 catalog during reset");
@@ -382,6 +395,29 @@ impl FactoryOverlay {
     /// so Kitty/iTerm2 truecolor terminals render the `easel` Living Space.
     pub fn set_picker(&mut self, picker: ratatui_image::picker::Picker) {
         self.living_gfx.set_picker(picker);
+    }
+
+    /// Update the hovered terminal cell for map inspection tooltips.
+    ///
+    /// Returns `true` only when the visible hover state actually changed
+    /// (entering/moving inside the active workshop canvas, or clearing a
+    /// previously active hover). Moving the pointer outside the workshop canvas
+    /// while no tooltip is active returns `false` so zero redraws are triggered.
+    pub fn set_hover(&mut self, pos: Option<(u16, u16)>, active: bool) -> bool {
+        if !active {
+            return self.hover_pos.take().is_some();
+        }
+        let next = pos.filter(|&(col, row)| {
+            !self.last_canvas.is_empty()
+                && self
+                    .last_canvas
+                    .contains(tuirealm::ratatui::layout::Position::new(col, row))
+        });
+        if next == self.hover_pos {
+            return false;
+        }
+        self.hover_pos = next;
+        true
     }
 
     /// Map monotonic `shell.rs::now_millis()` into a strictly monotonic Unix
@@ -504,6 +540,8 @@ impl FactoryOverlay {
             .set_focus_punch(view.focus_punch.map(|r| (r.x, r.y, r.width, r.height)));
         let active = view.is_active();
         if !active {
+            self.hover_pos = None;
+            self.last_canvas = Rect::default();
             if self.last_step_ms.take().is_some() && self.dirty_for_save {
                 // Playback paused/stopped while dirty: checkpoint promptly so
                 // short sessions never wait for the 60s timer.
@@ -516,6 +554,14 @@ impl FactoryOverlay {
                 active: false,
             });
             return;
+        }
+        self.last_canvas = view.canvas;
+        if let Some((col, row)) = self.hover_pos
+            && !view
+                .canvas
+                .contains(tuirealm::ratatui::layout::Position::new(col, row))
+        {
+            self.hover_pos = None;
         }
 
         let chat_band = chat_fx::upper_third_inner(view.chat);
@@ -601,6 +647,7 @@ impl FactoryOverlay {
             isako_chat.is_some(),
             self.isako_facing_left,
             pixel_living_active,
+            self.hover_pos,
         );
 
         if pixel_living_active {
@@ -2092,6 +2139,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         );
         let visor_cell = buf_left
             .cell((canvas.left() + 24, canvas.top() + 12))
@@ -2132,6 +2180,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         assert_eq!(
             buf_right
@@ -2233,6 +2282,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         assert_eq!(
             buf_swim
@@ -2256,5 +2306,176 @@ mod tests {
             "▐",
             "swimming Isako must bob in water without painting standing legs below"
         );
+    }
+
+    #[test]
+    fn set_hover_gates_redraws_to_active_canvas_and_clears_cleanly() {
+        let mut overlay = FactoryOverlay::new(42).expect("catalog loads");
+        let canvas = Rect::new(40, 0, 60, 26);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 26));
+        let view = FactoryView {
+            mode: HouseguestMode::FactoryAlways,
+            playing: true,
+            suppressed: false,
+            canvas,
+            focus_punch: None,
+            chat: Rect::new(0, 0, 40, 26),
+            chat_mining_paused: true,
+            chat_skip_rects: Vec::new(),
+            truecolor: true,
+        };
+
+        // Before first paint, last_canvas is empty so hover causes zero redraws.
+        assert!(!overlay.set_hover(Some((50, 10)), true));
+
+        overlay.paint(&mut buf, &view, 1_000);
+
+        // Hovering over chat (outside canvas) with no active tooltip causes zero redraws.
+        assert!(!overlay.set_hover(Some((10, 10)), true));
+        assert!(!overlay.set_hover(Some((12, 11)), true));
+
+        // Entering the workshop canvas triggers a redraw; staying on the same cell does not.
+        assert!(overlay.set_hover(Some((50, 10)), true));
+        assert!(!overlay.set_hover(Some((50, 10)), true));
+
+        // Moving inside the canvas triggers a redraw.
+        assert!(overlay.set_hover(Some((51, 10)), true));
+
+        // Leaving the canvas clears the tooltip (1 redraw), and further outside moves do not.
+        assert!(overlay.set_hover(Some((5, 10)), true));
+        assert!(!overlay.set_hover(Some((6, 10)), true));
+
+        // Deactivating clears an active hover once and stays quiet afterwards.
+        assert!(overlay.set_hover(Some((55, 12)), true));
+        assert!(overlay.set_hover(None, false));
+        assert!(!overlay.set_hover(None, false));
+    }
+
+    #[test]
+    fn hover_tooltip_renders_tree_quip_and_respects_punch_and_pixel_living() {
+        use crate::factory::world::{Pos, SurfaceTile};
+
+        let mut sim = FactorySim::new(7, 68, 30).expect("catalog");
+        let total = Rect::new(0, 0, 100, 30);
+        let canvas = Rect::new(32, 0, 68, 30);
+
+        // Place a mature tree at (20, 20) in Spacious mode (canopy at y=19).
+        if let Some(c) = sim.world.cell_mut(Pos::new(20, 20)) {
+            c.surface = SurfaceTile::Tree {
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+        let out = sim.snapshot_view();
+
+        // 1. Hovering the overhanging canopy draws the rounded tooltip with Quickshot's flavor.
+        let mut buf = Buffer::empty(total);
+        let punch = Rect::new(32, 18, 12, 6);
+        for y in punch.top()..punch.bottom() {
+            for x in punch.left()..punch.right() {
+                buf[(x, y)].set_symbol("P");
+            }
+        }
+        let canopy_screen = (canvas.left() + 20, canvas.top() + 19);
+        render::paint_workshop(
+            &mut buf,
+            &sim,
+            &out,
+            canvas,
+            Some(punch),
+            true,
+            false,
+            false,
+            false,
+            Some(canopy_screen),
+        );
+
+        // Extract visible text inside canvas (outside punch) and verify title + flavor line.
+        let mut rendered = String::new();
+        for y in canvas.top()..canvas.bottom() {
+            for x in canvas.left()..canvas.right() {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("Timber Tree"),
+            "tooltip must display Timber Tree title:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Planks-to-be"),
+            "tooltip must display tree reading flavor:\n{rendered}"
+        );
+
+        // Every cell inside focus_punch must remain completely untouched.
+        for y in punch.top()..punch.bottom() {
+            for x in punch.left()..punch.right() {
+                assert_eq!(
+                    buf[(x, y)].symbol(),
+                    "P",
+                    "tooltip must never paint over focus_punch at ({x}, {y})"
+                );
+            }
+        }
+
+        // 2. When pixel_living_active is true and hovering inside the Living Space,
+        // the tooltip must dock cleanly OUTSIDE living_inner so Kitty graphics stay intact.
+        let l = out.zones.living;
+        let living_inner = Rect::new(
+            canvas.left() + l.x + 1,
+            canvas.top() + l.y + 1,
+            l.w.saturating_sub(2),
+            l.h.saturating_sub(2),
+        );
+        let mut buf_px = Buffer::empty(total);
+        for y in living_inner.top()..living_inner.bottom() {
+            for x in living_inner.left()..living_inner.right() {
+                buf_px[(x, y)].set_symbol("K");
+            }
+        }
+        let hover_inside_living = (
+            living_inner.left() + living_inner.width / 2,
+            living_inner.top() + living_inner.height / 2,
+        );
+        render::paint_workshop(
+            &mut buf_px,
+            &sim,
+            &out,
+            canvas,
+            None,
+            true,
+            false,
+            false,
+            true,
+            Some(hover_inside_living),
+        );
+
+        // Verify tooltip still rendered outside living_inner AND zero Kitty cells were touched.
+        let mut has_rounded_corner = false;
+        for y in canvas.top()..canvas.bottom() {
+            for x in canvas.left()..canvas.right() {
+                if buf_px[(x, y)].symbol() == "╭" {
+                    has_rounded_corner = true;
+                }
+            }
+        }
+        assert!(
+            has_rounded_corner,
+            "tooltip for pixel Living Space must render outside living_screen"
+        );
+        for y in living_inner.top()..living_inner.bottom() {
+            for x in living_inner.left()..living_inner.right() {
+                assert_ne!(
+                    buf_px[(x, y)].symbol(),
+                    "╭",
+                    "tooltip must never overlap pixel Living Space at ({x}, {y})"
+                );
+                assert_ne!(
+                    buf_px[(x, y)].symbol(),
+                    "│",
+                    "tooltip border must never overlap pixel Living Space at ({x}, {y})"
+                );
+            }
+        }
     }
 }

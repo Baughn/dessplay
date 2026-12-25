@@ -18,6 +18,7 @@ enum UpdateKey<'a> {
     Search(u64),
     Import(crate::torrent::engine::TorrentImportId),
     TvPicture,
+    MouseHover,
 }
 
 enum Delivery<'a> {
@@ -41,6 +42,7 @@ impl UiInput {
             }
             Self::NyaaImportProgress { id, .. } => Delivery::Latest(UpdateKey::Import(*id)),
             Self::TvPicture { .. } => Delivery::Latest(UpdateKey::TvPicture),
+            Self::MouseHover { .. } => Delivery::Latest(UpdateKey::MouseHover),
             Self::Roguelike(_)
             | Self::Event(_)
             | Self::Subtitle { .. }
@@ -273,6 +275,10 @@ mod tests {
                 },
                 answer: crate::ui::tv_feed::TvAnswer::NotAsked,
             },
+            8 => UiInput::MouseHover {
+                column: (value % 200) as u16,
+                row: ((value / 200) % 80) as u16,
+            },
             _ => unreachable!(),
         }
     }
@@ -292,6 +298,7 @@ mod tests {
             } => (request_id as u8 + 2, done as u64),
             UiInput::NyaaImportProgress { id, done_bytes, .. } => (id.0 as u8 + 4, done_bytes),
             UiInput::TvPicture { ask, .. } => (7, ask.seq),
+            UiInput::MouseHover { column, row } => (8, u64::from(row) * 200 + u64::from(column)),
             _ => panic!("expected replaceable state"),
         }
     }
@@ -304,7 +311,7 @@ mod tests {
         // consumer timing must not change event order or the state at barriers.
         #[test]
         fn coalescing_preserves_state_at_every_event(
-            segments in prop::collection::vec(prop::collection::vec((0u8..8, any::<bool>()), 0..80), 1..20),
+            segments in prop::collection::vec(prop::collection::vec((0u8..9, any::<bool>()), 0..80), 1..20),
         ) {
             let (sender, receiver) = channel();
             let mut expected = BTreeMap::new();

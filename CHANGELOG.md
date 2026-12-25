@@ -31,6 +31,10 @@ Add new days at the top. Add new entries at the bottom of existing days.
   fixtures along the back, desk near the workbench, bed tucked away from the
   hatch), rearranges pieces as her room expands, and builds her mid- and
   late-game furniture upgrades once materials are on hand.
+- Added: Mouse hover inspection for Isako's workshop—hover over Isako, Mojos,
+  machines, crates, the alcove workbench, furniture, blueprint ghosts, belts,
+  shafts, trees, the pond, or any terrain tile to see a floating status,
+  inventory, and flavor tooltip.
 
 ## 2026-12-24
 

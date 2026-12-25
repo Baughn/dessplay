@@ -73,6 +73,14 @@ pub enum UiInput {
     Snapshot(Box<UiSnapshot>),
     /// A terminal input event.
     Event(Event<NoUserEvent>),
+    /// Coalesced mouse hover position for workshop map inspection tooltips
+    /// (`Delivery::Latest`; never triggers Osaka Classic activity or `Ui::handle`).
+    MouseHover {
+        /// Terminal column (0-indexed).
+        column: u16,
+        /// Terminal row (0-indexed).
+        row: u16,
+    },
     /// A subtitle line from the local player. `video_millis` is the
     /// in-video position (displayed timestamp); `arrival_millis` is the
     /// wall-clock arrival used to interleave with chat. Local only.
@@ -768,7 +776,24 @@ where
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some(std::time::Instant::now());
                 }
+                UiInput::MouseHover { column, row } => {
+                    let changed = if ui.houseguest_mode().is_factory()
+                        && let Some(overlay) = factory.as_mut()
+                    {
+                        overlay.set_hover(Some((column, row)), ui.factory_active())
+                    } else {
+                        false
+                    };
+                    if !changed {
+                        continue;
+                    }
+                }
                 UiInput::Event(event) => {
+                    if matches!(event, Event::FocusLost)
+                        && let Some(overlay) = factory.as_mut()
+                    {
+                        overlay.set_hover(None, false);
+                    }
                     // Local input sends the Classic houseguest away (a resident stays,
                     // putting back what she moved in the chat); a resize only
                     // re-anchors her, and focus changes (alt-tab) are not
@@ -1162,7 +1187,7 @@ fn event_kind(event: &Event<NoUserEvent>) -> &'static str {
 }
 
 /// Whether a raw crossterm event is a left-button drag (the kind a
-/// selection produces in bursts, and the only kind worth coalescing).
+/// selection produces in bursts, and worth coalescing).
 fn is_left_drag(event: &crossterm::event::Event) -> bool {
     matches!(
         event,
@@ -1171,11 +1196,20 @@ fn is_left_drag(event: &crossterm::event::Event) -> bool {
     )
 }
 
+/// Whether a raw crossterm event is a bare mouse hover move (coalesced to
+/// its newest cell before forwarding as [`UiInput::MouseHover`]).
+fn is_mouse_move(event: &crossterm::event::Event) -> bool {
+    matches!(
+        event,
+        crossterm::event::Event::Mouse(m) if m.kind == crossterm::event::MouseEventKind::Moved
+    )
+}
+
 /// Read crossterm events on the current (dedicated) thread, forwarding
 /// them as [`UiInput::Event`]s until the channel closes.
 pub fn run_input_thread(inputs: super::delivery::UiSender) {
     tracing::debug!("input thread started");
-    // An event read ahead while coalescing a drag run, still to forward.
+    // An event read ahead while coalescing a drag or hover run, still to forward.
     let mut queued: Option<crossterm::event::Event> = None;
     loop {
         let mut raw = match queued.take().map(Ok).unwrap_or_else(crossterm::event::read) {
@@ -1185,15 +1219,18 @@ pub fn run_input_thread(inputs: super::delivery::UiSender) {
                 return;
             }
         };
-        // A selection drag emits motion events faster than the UI
-        // thread's full-redraw-per-event can drain; coalesce each run
-        // of drags to its newest point (the intermediate points draw
-        // nothing the final one doesn't).
-        while is_left_drag(&raw)
+        // A selection drag or hover sweep emits motion events faster than the UI
+        // thread's redraw can drain; coalesce each run to its newest point.
+        while (is_left_drag(&raw) || is_mouse_move(&raw))
             && matches!(crossterm::event::poll(std::time::Duration::ZERO), Ok(true))
         {
+            let matching = is_left_drag(&raw);
             match crossterm::event::read() {
-                Ok(next) if is_left_drag(&next) => raw = next,
+                Ok(next)
+                    if (matching && is_left_drag(&next)) || (!matching && is_mouse_move(&next)) =>
+                {
+                    raw = next;
+                }
                 Ok(next) => {
                     queued = Some(next);
                     break;
@@ -1203,6 +1240,21 @@ pub fn run_input_thread(inputs: super::delivery::UiSender) {
                     return;
                 }
             }
+        }
+        if let crossterm::event::Event::Mouse(m) = &raw
+            && m.kind == crossterm::event::MouseEventKind::Moved
+        {
+            if inputs
+                .send(UiInput::MouseHover {
+                    column: m.column,
+                    row: m.row,
+                })
+                .is_err()
+            {
+                tracing::debug!("input thread exiting (channel closed)");
+                return;
+            }
+            continue;
         }
         let event: Event<NoUserEvent> = raw.into();
         if matches!(event, Event::None) {
