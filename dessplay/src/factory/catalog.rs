@@ -13,32 +13,14 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
 
+pub use crate::factory::ids::{ItemId, MachineId, MilestoneId, PropId, RecipeId};
+
 /// Embedded production `catalog.ron` source.
 pub const DEFAULT_CATALOG_RON: &str = include_str!("data/catalog.ron");
-
-/// Interned item identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ItemId(pub u16);
-
-/// Interned recipe identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct RecipeId(pub u16);
-
-/// Interned machine archetype identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct MachineId(pub u16);
 
 /// Interned craft-tag identifier (e.g. `"smelt"`, `"press"`, `"assemble"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TagId(pub u16);
-
-/// Interned living-space prop identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct PropId(pub u16);
-
-/// Interned progression milestone identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct MilestoneId(pub u16);
 
 /// Cardinal direction on the 2D factory grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1527,9 +1509,9 @@ fn validate_art_box(
 
 /// Compute a deterministic structural FNV-1a hash over ONLY the ordered slug tables
 /// and machine footprint/kinetic layouts whose numeric IDs or cell offsets are stored
-/// in saves (`World`, `Brain`, `FactorySaveEnvelope`) and traces (`TraceKeyframe`).
+/// in traces (`TraceKeyframe`). Saves don't depend on it: see [`crate::factory::ids`].
 /// Cosmetic edits (display names, barks, comments, whitespace, colors, art, timings)
-/// leave this hash unchanged so players' workshops and traces keep loading cleanly.
+/// leave this hash unchanged so traces keep loading cleanly.
 fn structural_catalog_hash(
     items: &[ItemDef],
     machines: &[MachineDef],

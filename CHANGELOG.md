@@ -71,6 +71,8 @@ Add new days at the top. Add new entries at the bottom of existing days.
 - Changed: The Mojos are much more useful. They keep the furnaces lit, bring
   Isako parts for what she is making, clear finished goods out of machines, and
   no longer both run for the same thing.
+- Changed: Isako's workshop starts over from Day 1 this once. From now on it
+  survives updates that add new things to it.
 
 ## 2026-12-23
 

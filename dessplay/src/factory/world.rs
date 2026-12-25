@@ -3297,7 +3297,8 @@ pub fn compute_zones(catalog: &Catalog, w: u16, h: u16, room_tier: u8) -> ZoneRe
     }
 }
 
-fn default_t1_machines(catalog: &Catalog) -> BTreeSet<MachineId> {
+/// Machines that need no unlocking.
+pub fn default_t1_machines(catalog: &Catalog) -> BTreeSet<MachineId> {
     let mut set = BTreeSet::new();
     for slug in [
         "alcove_workbench",

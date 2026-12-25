@@ -3603,6 +3603,112 @@ fn cosmetic_catalog_edit_preserves_save_restore() -> Result<(), String> {
     Ok(())
 }
 
+/// Anything may be added anywhere in `catalog.ron`: a workshop saved before still
+/// loads, with every item, machine, recipe, prop and milestone it had.
+#[test]
+fn saves_survive_catalog_additions() -> Result<(), String> {
+    let mut sim = FactorySim::new(401, 78, 34).map_err(|e| e.0)?;
+    let mut chat = Vec::new();
+    for tick in 0..14_400u64 {
+        if tick % 180 == 0 {
+            chat = evening_chat(tick);
+            sim.quarry.sync_rows(&chat);
+        }
+        sim.step_one_tick(&chat);
+    }
+    assert!(sim.world.machines.len() > 3 && !sim.world.living_props.is_empty());
+    assert!(
+        sim.world.macro_project.is_some(),
+        "no project after an hour"
+    );
+    let saved = sim.save_base64().map_err(|e| e.to_string())?;
+
+    // Every table gets a new first entry: a copy of an existing one.
+    let mut edited = crate::factory::catalog::DEFAULT_CATALOG_RON.to_string();
+    for (table, copied) in [
+        ("items", "folded_rag"),
+        ("recipes", "craft_folded_rag"),
+        ("living_props", "folded_rag"),
+        ("milestones", "relay_stage_4"),
+    ] {
+        let start = edited.find(&format!("\n    {table}: [")).ok_or(table)?;
+        let line = edited[start..]
+            .lines()
+            .find(|l| l.contains(&format!("(slug: \"{copied}\"")))
+            .ok_or(copied)?
+            .replace("folded_rag", "new_rag")
+            .replace("relay_stage_4", "new_stage");
+        edited = edited.replacen(
+            &format!("\n    {table}: ["),
+            &format!("\n    {table}: [\n{line}"),
+            1,
+        );
+    }
+    let from = edited.find("slug: \"storage_crate\",\n").ok_or("crate")?;
+    let start = edited[..from].rfind('(').ok_or("crate start")?;
+    let end = start + edited[start..].find("\n        ),").ok_or("crate end")? + 11;
+    let machine = edited[start..end].replacen("storage_crate", "new_crate", 1);
+    edited = edited.replacen(
+        "\n    machines: [",
+        &format!("\n    machines: [\n{machine}"),
+        1,
+    );
+
+    let catalog = Catalog::from_ron(&edited).map_err(|e| e.0)?;
+    assert_ne!(catalog.item_id("stone"), sim.catalog.item_id("stone"));
+    let mut restored = FactorySim::restore_base64(&saved, catalog).map_err(|e| e.to_string())?;
+
+    let names = |s: &FactorySim| {
+        let cat = &s.catalog;
+        let project = s.world.macro_project.as_ref();
+        (
+            s.world
+                .machines
+                .values()
+                .map(|m| {
+                    let held: std::collections::BTreeMap<_, _> = m
+                        .inputs
+                        .iter()
+                        .map(|(&i, &q)| (cat.item(i).slug.clone(), q))
+                        .collect();
+                    (
+                        cat.machine(m.kind).slug.clone(),
+                        m.recipe.map(|r| cat.recipe(r).slug.clone()),
+                        held,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            s.world
+                .living_props
+                .values()
+                .map(|&p| cat.prop(p).slug.clone())
+                .collect::<Vec<_>>(),
+            project.map(|p| cat.milestone(p.milestone).slug.clone()),
+        )
+    };
+    assert_eq!(names(&restored), names(&sim));
+    restored.assert_conservation().map_err(|e| e.to_string())?;
+    restored
+        .world
+        .assert_footprint_integrity(&restored.catalog)?;
+    for _ in 0..2_000 {
+        restored.step_one_tick(&chat);
+        restored.assert_conservation().map_err(|e| e.to_string())?;
+    }
+
+    // Something the workshop uses is gone: that can't be loaded.
+    let gone =
+        crate::factory::catalog::DEFAULT_CATALOG_RON.replace("\"cogwheel\"", "\"gearwheel\"");
+    let gone = Catalog::from_ron(&gone).map_err(|e| e.0)?;
+    match FactorySim::restore_base64(&saved, gone) {
+        Err(crate::factory::PersistError::CatalogChanged { missing }) => {
+            assert!(missing.contains("cogwheel"), "{missing}");
+            Ok(())
+        }
+        other => Err(format!("expected CatalogChanged, got {:?}", other.err())),
+    }
+}
+
 #[test]
 fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<(), String> {
     use crate::factory::persist::{
@@ -3616,7 +3722,7 @@ fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<()
     // 1. Pre-DSF1 legacy postcard save -> IncompatibleLegacy, MUST NOT preserve on disk!
     let legacy_b64 =
         base64::engine::general_purpose::STANDARD.encode(b"\x07\x00legacy_postcard_blob");
-    let Err(err_legacy) = FactorySaveEnvelope::decode_base64(&legacy_b64, cat.hash) else {
+    let Err(err_legacy) = FactorySaveEnvelope::decode_base64(&legacy_b64, &cat) else {
         return Err("legacy blob must fail decode".to_string());
     };
     assert!(
@@ -3629,9 +3735,8 @@ fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<()
     let mut old_hdr = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
     old_hdr.extend_from_slice(&FACTORY_SAVE_MAGIC);
     old_hdr.extend_from_slice(&(FACTORY_SAVE_VERSION - 1).to_le_bytes());
-    old_hdr.extend_from_slice(&cat.hash.to_le_bytes());
     let old_b64 = base64::engine::general_purpose::STANDARD.encode(&old_hdr);
-    let Err(err_old) = FactorySaveEnvelope::decode_base64(&old_b64, cat.hash) else {
+    let Err(err_old) = FactorySaveEnvelope::decode_base64(&old_b64, &cat) else {
         return Err("older version must fail decode".to_string());
     };
     assert!(matches!(err_old, PersistError::IncompatibleLegacy { .. }));
@@ -3641,9 +3746,8 @@ fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<()
     let mut newer_hdr = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
     newer_hdr.extend_from_slice(&FACTORY_SAVE_MAGIC);
     newer_hdr.extend_from_slice(&(FACTORY_SAVE_VERSION + 1).to_le_bytes());
-    newer_hdr.extend_from_slice(&cat.hash.to_le_bytes());
     let newer_b64 = base64::engine::general_purpose::STANDARD.encode(&newer_hdr);
-    let Err(err_newer) = FactorySaveEnvelope::decode_base64(&newer_b64, cat.hash) else {
+    let Err(err_newer) = FactorySaveEnvelope::decode_base64(&newer_b64, &cat) else {
         return Err("future version must fail decode".to_string());
     };
     assert_eq!(
@@ -3655,26 +3759,13 @@ fn save_header_classifies_legacy_newer_catalog_and_corrupt_errors() -> Result<()
     );
     assert!(err_newer.should_preserve_existing_save());
 
-    // 4. Matching version, mismatched catalog hash -> CatalogChanged, NOT preserved!
-    let mut bad_hash = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN);
-    bad_hash.extend_from_slice(&FACTORY_SAVE_MAGIC);
-    bad_hash.extend_from_slice(&FACTORY_SAVE_VERSION.to_le_bytes());
-    bad_hash.extend_from_slice(&(cat.hash ^ 0x1234).to_le_bytes());
-    let bad_hash_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_hash);
-    let Err(err_cat) = FactorySaveEnvelope::decode_base64(&bad_hash_b64, cat.hash) else {
-        return Err("mismatched catalog hash must fail decode".to_string());
-    };
-    assert!(matches!(err_cat, PersistError::CatalogChanged { .. }));
-    assert!(!err_cat.should_preserve_existing_save());
-
-    // 5. Matching header, garbage deflate body -> Corrupt, NOT preserved!
+    // 4. Matching header, garbage deflate body -> Corrupt, NOT preserved!
     let mut corrupt = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN + 4);
     corrupt.extend_from_slice(&FACTORY_SAVE_MAGIC);
     corrupt.extend_from_slice(&FACTORY_SAVE_VERSION.to_le_bytes());
-    corrupt.extend_from_slice(&cat.hash.to_le_bytes());
     corrupt.extend_from_slice(b"\xff\xfe\xfd\xfc");
     let corrupt_b64 = base64::engine::general_purpose::STANDARD.encode(&corrupt);
-    let Err(err_corrupt) = FactorySaveEnvelope::decode_base64(&corrupt_b64, cat.hash) else {
+    let Err(err_corrupt) = FactorySaveEnvelope::decode_base64(&corrupt_b64, &cat) else {
         return Err("corrupt body must fail decode".to_string());
     };
     assert!(matches!(err_corrupt, PersistError::Corrupt(_)));

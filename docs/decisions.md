@@ -6866,3 +6866,18 @@ Rule: the v2 proposal, §4.
   workshop stood still.
 - **Isako still lights a furnace in the end**, or two distracted Mojos could stop
   the workshop.
+
+## Workshop saves name what their numbers mean (2026-12-24)
+
+Rule: the v2 proposal, §4, "Saves outlive catalog changes".
+
+- **Was:** a save was refused unless a hash of the catalog's names matched, so any
+  new item sent everybody back to Day 1.
+- **Names once per save, translated on reading**, inside the identifiers' own
+  `Deserialize`. No list of fields to keep up to date, and nothing to forget.
+- **Rejected: "only ever append".** Order means something in several tables (the
+  milestones, the first affordable prop).
+- **Traces keep the hash check**: they are short-lived, and a mismatch only loses
+  old recordings.
+- **One reset** (save version 9), agreed with the user: "barely anything's happened
+  yet".

@@ -1,4 +1,4 @@
-//! Versioned local SQLite persistence (16-byte `b"DSF1"` header + deflate-compressed
+//! Versioned local SQLite persistence (8-byte `b"DSF1"` header + deflate-compressed
 //! RON + base64, `< 15 KiB`) and the [`DepotBridge`] trait abstracting Phase 1 local
 //! off-screen Vault storage from Phase 2's CRDT `FactoryDepotManifest`.
 
@@ -15,16 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::factory::brain::Brain;
 use crate::factory::catalog::{Catalog, ItemId};
 use crate::factory::chat_mine::ChatQuarry;
-use crate::factory::world::World;
+use crate::factory::ids::CatalogNames;
+use crate::factory::world::{World, default_t1_machines};
 
 /// 4-byte magic prefix for versioned self-describing factory saves (`DSF1`).
 pub const FACTORY_SAVE_MAGIC: [u8; 4] = *b"DSF1";
 
-/// Fixed binary header length (`4B magic + 4B LE version + 8B LE catalog_hash`).
-pub const FACTORY_SAVE_HEADER_LEN: usize = 16;
+/// Fixed binary header length (`4B magic + 4B LE version`).
+pub const FACTORY_SAVE_HEADER_LEN: usize = 8;
 
 /// Current binary save format version stored in SQLite KV `"factory_state"`.
-pub const FACTORY_SAVE_VERSION: u32 = 8;
+pub const FACTORY_SAVE_VERSION: u32 = 9;
 
 /// Personal monotonic PN-counter for one item slug in the off-screen Vault.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -127,12 +128,10 @@ pub enum PersistError {
         /// Highest version supported by this binary.
         supported: u32,
     },
-    /// Structural catalog slug/footprint schema hash mismatch.
+    /// The save uses something the catalog no longer has, or whose shape changed.
     CatalogChanged {
-        /// Structural hash stored in the save header.
-        found: u64,
-        /// Structural hash of the current catalog.
-        expected: u64,
+        /// What is missing.
+        missing: String,
     },
     /// Base64, deflate, or RON payload encoding/decoding error.
     Corrupt(String),
@@ -156,10 +155,12 @@ impl fmt::Display for PersistError {
                 f,
                 "factory save version {found} is newer than supported version {supported}"
             ),
-            Self::CatalogChanged { found, expected } => write!(
-                f,
-                "catalog schema hash mismatch: save={found:#x} current={expected:#x}"
-            ),
+            Self::CatalogChanged { missing } => {
+                write!(
+                    f,
+                    "the catalog no longer has {missing}, which the save uses"
+                )
+            }
             Self::Corrupt(msg) => write!(f, "corrupt factory save: {msg}"),
         }
     }
@@ -167,7 +168,8 @@ impl fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
-/// Schema-tolerant RON payload stored deflated after the 16-byte `DSF1` header.
+/// Schema-tolerant RON payload stored deflated after the `DSF1` header and
+/// a line with the [`CatalogNames`] its identifiers refer to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FactorySavePayload {
     rng_state: u64,
@@ -182,8 +184,6 @@ struct FactorySavePayload {
 pub struct FactorySaveEnvelope {
     /// Save format version (`FACTORY_SAVE_VERSION`).
     pub version: u32,
-    /// Structural slug/footprint FNV-1a fingerprint of the `catalog.ron` that produced this save.
-    pub catalog_hash: u64,
     /// Deterministic RNG seed state.
     pub rng_state: u64,
     /// Full factory world state.
@@ -197,9 +197,9 @@ pub struct FactorySaveEnvelope {
 }
 
 impl FactorySaveEnvelope {
-    /// Encode to a compact base64 string: 16-byte `DSF1` header + deflate-compressed RON
+    /// Encode to a compact base64 string: `DSF1` header + deflate-compressed RON
     /// (schema-tolerant for additive `#[serde(default)]` fields!).
-    pub fn encode_base64(&self) -> Result<String, PersistError> {
+    pub fn encode_base64(&self, catalog: &Catalog) -> Result<String, PersistError> {
         let payload = FactorySavePayload {
             rng_state: self.rng_state,
             world: self.world.clone(),
@@ -207,12 +207,13 @@ impl FactorySaveEnvelope {
             depot: self.depot.clone(),
             brain: self.brain.clone(),
         };
-        let ron_text = ron::to_string(&payload)
-            .map_err(|e| PersistError::Corrupt(format!("RON encode error: {e}")))?;
+        let encode_error = |e: ron::Error| PersistError::Corrupt(format!("RON encode error: {e}"));
+        let mut ron_text = ron::to_string(&CatalogNames::of(catalog)).map_err(encode_error)?;
+        ron_text.push('\n');
+        ron_text.push_str(&ron::to_string(&payload).map_err(encode_error)?);
         let mut raw = Vec::with_capacity(FACTORY_SAVE_HEADER_LEN + ron_text.len() / 3);
         raw.extend_from_slice(&FACTORY_SAVE_MAGIC);
         raw.extend_from_slice(&self.version.to_le_bytes());
-        raw.extend_from_slice(&self.catalog_hash.to_le_bytes());
 
         let mut enc = DeflateEncoder::new(raw, Compression::default());
         enc.write_all(ron_text.as_bytes())
@@ -223,9 +224,10 @@ impl FactorySaveEnvelope {
         Ok(base64::engine::general_purpose::STANDARD.encode(finished))
     }
 
-    /// Decode from a base64 string, validating the 16-byte `DSF1` header (magic,
-    /// version, structural catalog hash) BEFORE inflating/parsing the RON payload.
-    pub fn decode_base64(encoded: &str, expected_catalog_hash: u64) -> Result<Self, PersistError> {
+    /// Decode from a base64 string, validating the `DSF1` header (magic, version)
+    /// BEFORE inflating/parsing the RON payload. The save may come from an older
+    /// `catalog`, as long as this one still has everything it uses.
+    pub fn decode_base64(encoded: &str, catalog: &Catalog) -> Result<Self, PersistError> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(encoded.trim())
             .map_err(|e| PersistError::Corrupt(format!("base64 decode error: {e}")))?;
@@ -235,9 +237,6 @@ impl FactorySaveEnvelope {
             });
         }
         let found_version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        let found_hash = u64::from_le_bytes([
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        ]);
         if found_version < FACTORY_SAVE_VERSION {
             return Err(PersistError::IncompatibleLegacy {
                 detail: format!(
@@ -251,22 +250,27 @@ impl FactorySaveEnvelope {
                 supported: FACTORY_SAVE_VERSION,
             });
         }
-        if found_hash != expected_catalog_hash {
-            return Err(PersistError::CatalogChanged {
-                found: found_hash,
-                expected: expected_catalog_hash,
-            });
-        }
 
         let mut dec = DeflateDecoder::new(&raw[FACTORY_SAVE_HEADER_LEN..]);
         let mut ron_text = String::new();
         dec.read_to_string(&mut ron_text)
             .map_err(|e| PersistError::Corrupt(format!("deflate decode error: {e}")))?;
-        let payload: FactorySavePayload = ron::from_str(&ron_text)
-            .map_err(|e| PersistError::Corrupt(format!("RON decode error: {e}")))?;
+        let decode_error = |e| PersistError::Corrupt(format!("RON decode error: {e}"));
+        let (names, body) = ron_text
+            .split_once('\n')
+            .ok_or_else(|| PersistError::Corrupt("no catalog names".to_string()))?;
+        let names: CatalogNames = ron::from_str(names).map_err(decode_error)?;
+        let mut payload: FactorySavePayload = names
+            .translating(&CatalogNames::of(catalog), || ron::from_str(body))
+            .map_err(|missing| PersistError::CatalogChanged { missing })?
+            .map_err(decode_error)?;
+        // Basic machines added since.
+        payload
+            .world
+            .unlocked_machines
+            .extend(default_t1_machines(catalog));
         Ok(Self {
             version: found_version,
-            catalog_hash: found_hash,
             rng_state: payload.rng_state,
             world: payload.world,
             quarry: payload.quarry,

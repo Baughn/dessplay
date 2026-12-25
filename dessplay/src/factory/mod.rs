@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod chat_mine;
 pub mod chores;
 pub mod depot;
+pub mod ids;
 pub mod layout;
 pub mod persist;
 pub mod trace;
@@ -474,24 +475,23 @@ impl FactorySim {
         self.world.assert_conservation(&self.catalog, &extra)
     }
 
-    /// Serialize full state to a compact base64 string (16-byte `DSF1` header +
+    /// Serialize full state to a compact base64 string (`DSF1` header +
     /// deflate-compressed RON, `< 15 KiB` steady state).
     pub fn save_base64(&self) -> Result<String, PersistError> {
         let env = FactorySaveEnvelope {
             version: FACTORY_SAVE_VERSION,
-            catalog_hash: self.catalog.hash,
             rng_state: self.rng_seed ^ self.world.tick,
             world: self.world.clone(),
             quarry: self.quarry.clone(),
             depot: self.depot.clone(),
             brain: self.brain.clone(),
         };
-        env.encode_base64()
+        env.encode_base64(&self.catalog)
     }
 
     /// Restore full state from a base64 save string produced by [`Self::save_base64`].
     pub fn restore_base64(encoded: &str, catalog: Catalog) -> Result<Self, PersistError> {
-        let env = FactorySaveEnvelope::decode_base64(encoded, catalog.hash)?;
+        let env = FactorySaveEnvelope::decode_base64(encoded, &catalog)?;
         Ok(Self {
             catalog,
             world: env.world,
