@@ -5441,7 +5441,7 @@ fn idle_multi_recipe_processors_retarget_and_craft_requested_items() -> Result<(
     let mut smelter_crafted_cu_ingot = false;
 
     let chat = scan_lines(SAMPLE_WATCH_CHAT);
-    for _ in 0..2_400 {
+    for _ in 0..4_800 {
         sim.step_one_tick(&chat);
         if let Some(m) = sim.world.machines.get(&asm_uid)
             && let Some(ac) = &m.active_craft
@@ -5467,13 +5467,19 @@ fn idle_multi_recipe_processors_retarget_and_craft_requested_items() -> Result<(
     }
 
     sim.assert_conservation().map_err(|e| e.to_string())?;
-    assert!(
-        asm_crafted_cog,
-        "idle Assembler (initially craft_belt_synthetic) must retarget to assemble_cogwheel"
-    );
     let press_m = sim.world.machines.get(&press_uid);
     let smelter_m = sim.world.machines.get(&smelter_uid);
     let asm_m = sim.world.machines.get(&asm_uid);
+    assert!(
+        asm_crafted_cog,
+        "idle Assembler (initially craft_belt_synthetic) must retarget to assemble_cogwheel (press_cu={press_crafted_cu_sheet}, smelter_cu={smelter_crafted_cu_ingot}, goal={:?}, doing={:?}, ghosts={}, asm={:?}, isako={:?}, alcove={:?})",
+        sim.brain.active_goal_label,
+        sim.brain.whims.doing,
+        sim.world.total_ghosts(),
+        asm_m.map(|m| (m.recipe.map(|r| &cat.recipe(r).slug), &m.inputs, &m.outputs)),
+        (&sim.brain.workers[0].inventory, &sim.brain.workers[0].stack),
+        sim.world.machines.get(&wb_uid).map(|m| &m.inputs),
+    );
     assert!(
         press_crafted_cu_sheet,
         "idle Mechanical Press (initially press_iron_sheet) must retarget to press_copper_sheet (smelter_cu={smelter_crafted_cu_ingot}, goal={:?}, doing={:?}, ghosts={}, press={:?}, smelter={:?}, asm={:?}, nets={:?})",
@@ -5595,6 +5601,826 @@ fn tend_chore_does_not_speculatively_mass_produce_one_off_machines() -> Result<(
     assert_eq!(
         crates_after, crates_before,
         "Chore::Tend must not speculatively craft extra storage_crates in an idle Assembler"
+    );
+    Ok(())
+}
+
+/// Regression (from Baughn's 2026-12-26 trace): `andesite_alloy`, `cured_belt_strip`,
+/// and `wood_plank` must have slow Assembler fallback recipes so Isako repurposes an
+/// idle Assembler on the floor instead of walking across the map to hand-craft them,
+/// while dedicated machines (Sawmill, Bulk Washer, Heated Mixer) beat the slow
+/// Assembler fallback once built.
+#[test]
+fn assembler_crafts_missing_tier_ingredients_slowly_and_dedicated_machine_beats_it()
+-> Result<(), String> {
+    use crate::factory::world::KineticTile;
+
+    let mut sim = FactorySim::new(29, 82, 33).map_err(|e| e.to_string())?;
+    let cat = sim.catalog.clone();
+    let windmill = cat.machine_id("windmill").ok_or("windmill")?;
+    let asm_id = cat.machine_id("deployer_assembler").ok_or("assembler")?;
+    let press_id = cat.machine_id("mechanical_press").ok_or("press")?;
+    let smelter_id = cat.machine_id("burner_smelter").ok_or("smelter")?;
+    let trade_id = cat.machine_id("trade_post").ok_or("trade_post")?;
+    let crate_id = cat.machine_id("storage_crate").ok_or("storage_crate")?;
+    let cog_rec = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "assemble_cogwheel")
+        .map(|r| r.id)
+        .ok_or("assemble_cogwheel")?;
+    let press_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "press_iron_sheet")
+        .map(|r| r.id);
+    let smelt_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "smelt_iron_raw")
+        .map(|r| r.id);
+
+    for y in 3..14 {
+        for x in 9..36 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    let grant = |sim: &mut FactorySim, item: ItemId, qty: u32| {
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += u64::from(qty);
+    };
+    for &(mid, pos, rec) in &[
+        (windmill, Pos::new(10, 4), None),
+        (windmill, Pos::new(16, 4), None),
+        (asm_id, Pos::new(10, 8), Some(cog_rec)),
+        (press_id, Pos::new(16, 8), press_iron),
+        (smelter_id, Pos::new(22, 8), smelt_iron),
+        (crate_id, Pos::new(28, 8), None),
+        (trade_id, Pos::new(77, 11), None),
+    ] {
+        grant(&mut sim, cat.machine(mid).item, 1);
+        let uid = sim
+            .world
+            .place_machine_raw(&cat, mid, pos, rec, None)
+            .ok_or_else(|| format!("place {}", cat.machine(mid).slug))?;
+        if mid == smelter_id {
+            grant(&mut sim, cat.coal_item, 16);
+            if let Some(m) = sim.world.machines.get_mut(&uid) {
+                m.fuel_item = Some(cat.coal_item);
+                m.fuel_qty = 16;
+            }
+        }
+    }
+    grant(&mut sim, cat.belt_t1_item, 1);
+    if let Some(c) = sim.world.cell_mut(Pos::new(10, 12)) {
+        c.surface = SurfaceTile::Belt {
+            dir: crate::factory::catalog::Dir::East,
+            tier: 1,
+            backing_item: cat.belt_t1_item,
+            item: None,
+        };
+    }
+    for (x, y, horiz, vert) in [
+        (12, 7, true, true),
+        (13, 7, true, false),
+        (14, 7, true, false),
+        (15, 7, true, false),
+        (16, 7, true, false),
+        (17, 7, true, false),
+        (18, 7, true, true),
+    ] {
+        grant(&mut sim, cat.shaft_item, 1);
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+            c.kinetic = KineticTile::Shaft {
+                horiz,
+                vert,
+                backing_item: cat.shaft_item,
+            };
+        }
+    }
+    sim.world.recompute_kinetics(&cat);
+
+    // Put stone + iron_ingot right inside the nearby floor Storage Crate.
+    let stone = cat.stone_item;
+    let ingot = cat.item_id("iron_ingot").ok_or("iron_ingot")?;
+    let alloy = cat.item_id("andesite_alloy").ok_or("andesite_alloy")?;
+    let crate_uid = sim
+        .world
+        .machines
+        .values()
+        .find(|m| m.kind == crate_id)
+        .ok_or("crate")?
+        .uid;
+    grant(&mut sim, stone, 24);
+    grant(&mut sim, ingot, 12);
+    if let Some(c) = sim.world.machines.get_mut(&crate_uid) {
+        *c.inputs.entry(stone).or_insert(0) += 24;
+        *c.inputs.entry(ingot).or_insert(0) += 12;
+    }
+
+    // Mark Night-1 living basics & floorboards already done (mirroring a settled T1
+    // workshop like Baughn's) so Isako goes straight to `Project(andesite_alloy)`!
+    for slug in [
+        "crate_planning_table",
+        "bedroll_pallet",
+        "coal_oil_lamp",
+        "corner_provision_stack",
+        "plank_bookshelf",
+    ] {
+        if let Some(pid) = cat.prop_id(slug) {
+            let item = cat.prop(pid).item;
+            grant(&mut sim, item, 1);
+            let _ = sim.world.install_living_prop(&cat, pid, None);
+        }
+    }
+    while let Some(tile) = sim.world.next_unplanked_living_tile() {
+        grant(&mut sim, cat.wood_plank_item, 1);
+        sim.world.living_planks.insert(tile, cat.wood_plank_item);
+    }
+
+    let mut required = std::collections::BTreeMap::new();
+    required.insert(alloy, 12);
+    sim.world.macro_project = Some(crate::factory::world::ProjectEscrow {
+        milestone: cat.milestones[0].id,
+        required,
+        delivered: std::collections::BTreeMap::new(),
+        site_pos: sim.world.workbench_pos(&cat),
+    });
+
+    let asm_uid = sim
+        .world
+        .machines
+        .values()
+        .find(|m| m.kind == asm_id)
+        .ok_or("asm")?
+        .uid;
+
+    let mut asm_crafted_alloy = 0u32;
+    let mut hand_crafted_alloy = 0u32;
+    let mut prev_asm_active = false;
+    let mut prev_hand_active = false;
+    let mut took_break_while_running = false;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..4_800 {
+        sim.step_one_tick(&chat);
+        let asm_now = sim.world.machines.get(&asm_uid).is_some_and(|m| {
+            m.active_craft.as_ref().is_some_and(|ac| {
+                cat.recipe(ac.recipe)
+                    .outputs
+                    .iter()
+                    .any(|&(o, _)| o == alloy)
+            })
+        });
+        if asm_now && !prev_asm_active {
+            asm_crafted_alloy += 1;
+        }
+        if asm_now && sim.brain.whims.doing.is_some_and(|c| c.is_leisure()) {
+            took_break_while_running = true;
+        }
+        prev_asm_active = asm_now;
+
+        let hand_now = sim.brain.workers[0]
+            .active_craft
+            .as_ref()
+            .is_some_and(|ac| {
+                cat.recipe(ac.recipe)
+                    .outputs
+                    .iter()
+                    .any(|&(o, _)| o == alloy)
+            });
+        if hand_now && !prev_hand_active {
+            hand_crafted_alloy += 1;
+        }
+        prev_hand_active = hand_now;
+    }
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    assert!(
+        asm_crafted_alloy >= 2,
+        "Assembler must be repurposed to craft andesite_alloy (asm={asm_crafted_alloy}, hand={hand_crafted_alloy}, doing={:?}, goal={:?}, ghosts={}, isako={:?}, asm={:?})",
+        sim.brain.whims.doing,
+        sim.brain.active_goal_label,
+        sim.world.total_ghosts(),
+        (&sim.brain.workers[0].inventory, &sim.brain.workers[0].stack),
+        sim.world.machines.get(&asm_uid).map(|m| (
+            m.recipe.map(|r| &cat.recipe(r).slug),
+            &m.inputs,
+            &m.outputs,
+            m.disabled,
+            m.network_id
+        )),
+    );
+    assert_eq!(
+        hand_crafted_alloy, 0,
+        "Isako must not walk home to hand-craft andesite_alloy while an Assembler is available"
+    );
+    let _ = took_break_while_running;
+
+    // Now verify that when a dedicated faster `heated_mixer` (6t) is placed & powered,
+    // `alloy_hand_or_mix` (6t) beats the slow `assemble_andesite_alloy` (16t)!
+    let mixer_id = cat.machine_id("heated_mixer").ok_or("heated_mixer")?;
+    let mixer_pos = Pos::new(22, 12);
+    for y in 11..16 {
+        for x in 18..28 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    grant(&mut sim, cat.machine(mixer_id).item, 1);
+    let mixer_uid = sim
+        .world
+        .place_machine_raw(&cat, mixer_id, mixer_pos, None, None)
+        .ok_or("place heated_mixer")?;
+    grant(&mut sim, cat.coal_item, 16);
+    if let Some(m) = sim.world.machines.get_mut(&mixer_uid) {
+        m.fuel_item = Some(cat.coal_item);
+        m.fuel_qty = 16;
+    }
+    // Power mixer from existing shaft network at (18, 7) -> (24, 12) north port.
+    for (x, y, horiz, vert) in [
+        (19, 7, true, false),
+        (20, 7, true, false),
+        (21, 7, true, false),
+        (22, 7, true, false),
+        (23, 7, true, false),
+        (24, 7, true, true),
+        (24, 8, false, true),
+        (24, 9, false, true),
+        (24, 10, false, true),
+        (24, 11, false, true),
+    ] {
+        grant(&mut sim, cat.shaft_item, 1);
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+            c.kinetic = KineticTile::Shaft {
+                horiz,
+                vert,
+                backing_item: cat.shaft_item,
+            };
+        }
+    }
+    sim.world.recompute_kinetics(&cat);
+    // Restock crate + set a fresh escrow requiring only `andesite_alloy` (preserving
+    // conservation of any prior delivered escrow items!) so Isako goes straight to alloy.
+    if let Some(prev) = sim.world.macro_project.take() {
+        for (id, qty) in prev.delivered {
+            *sim.world.ledger.recipe_in.entry(id).or_insert(0) += u64::from(qty);
+        }
+    }
+    sim.world.ghosts.clear();
+    sim.world.kinetic_ghosts.clear();
+    grant(&mut sim, stone, 16);
+    grant(&mut sim, ingot, 8);
+    if let Some(c) = sim.world.machines.get_mut(&crate_uid) {
+        *c.inputs.entry(stone).or_insert(0) += 16;
+        *c.inputs.entry(ingot).or_insert(0) += 8;
+    }
+    let mut req2 = std::collections::BTreeMap::new();
+    req2.insert(alloy, 12);
+    sim.world.macro_project = Some(crate::factory::world::ProjectEscrow {
+        milestone: cat.milestones[0].id,
+        required: req2,
+        delivered: std::collections::BTreeMap::new(),
+        site_pos: sim.world.workbench_pos(&cat),
+    });
+    let mut mixer_crafted_alloy = false;
+    for _ in 0..800 {
+        sim.step_one_tick(&chat);
+        if sim.world.machines.get(&mixer_uid).is_some_and(|m| {
+            m.active_craft
+                .as_ref()
+                .is_some_and(|ac| cat.recipe(ac.recipe).slug == "alloy_hand_or_mix")
+        }) {
+            mixer_crafted_alloy = true;
+            break;
+        }
+    }
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    assert!(
+        mixer_crafted_alloy,
+        "Dedicated Heated Mixer (6t) must be chosen over slow Assembler fallback (16t) once built (doing={:?}, goal={:?}, ghosts={}, mixer={:?}, asm={:?}, nets={:?})",
+        sim.brain.whims.doing,
+        sim.brain.active_goal_label,
+        sim.world.total_ghosts(),
+        sim.world.machines.get(&mixer_uid),
+        sim.world.machines.get(&asm_uid),
+        sim.world.networks,
+    );
+    Ok(())
+}
+
+/// Regression: final craft of a hand-craftable machine (like a `storage_crate` or
+/// `sawmill`) stays handmade at the alcove workbench instead of retargeting the
+/// Assembler away from ingredient production.
+#[test]
+fn handcraftable_one_off_machine_is_crafted_at_workbench_not_assembler() -> Result<(), String> {
+    use crate::factory::world::{GhostOp, KineticTile};
+
+    let mut sim = FactorySim::new(31, 78, 34).map_err(|e| e.to_string())?;
+    let cat = sim.catalog.clone();
+    let windmill = cat.machine_id("windmill").ok_or("windmill")?;
+    let asm_id = cat.machine_id("deployer_assembler").ok_or("assembler")?;
+    let crate_id = cat.machine_id("storage_crate").ok_or("storage_crate")?;
+    let cog_rec = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "assemble_cogwheel")
+        .map(|r| r.id)
+        .ok_or("assemble_cogwheel")?;
+
+    for y in 3..14 {
+        for x in 9..28 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    let grant = |sim: &mut FactorySim, item: ItemId, qty: u32| {
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += u64::from(qty);
+    };
+    grant(&mut sim, cat.machine(windmill).item, 1);
+    sim.world
+        .place_machine_raw(&cat, windmill, Pos::new(10, 4), None, None)
+        .ok_or("windmill")?;
+    grant(&mut sim, cat.machine(asm_id).item, 1);
+    let asm_uid = sim
+        .world
+        .place_machine_raw(&cat, asm_id, Pos::new(10, 8), Some(cog_rec), None)
+        .ok_or("asm")?;
+    grant(&mut sim, cat.shaft_item, 1);
+    if let Some(c) = sim.world.cell_mut(Pos::new(12, 7)) {
+        c.kinetic = KineticTile::Shaft {
+            horiz: false,
+            vert: true,
+            backing_item: cat.shaft_item,
+        };
+    }
+    sim.world.recompute_kinetics(&cat);
+
+    // Stock exact ingredients for a storage_crate in the alcove + queue one ghost.
+    let plank = cat.wood_plank_item;
+    let alloy = cat.item_id("andesite_alloy").ok_or("andesite_alloy")?;
+    let wb_uid = sim.world.alcove_storage(&cat).ok_or("wb")?.0;
+    grant(&mut sim, plank, 8);
+    grant(&mut sim, alloy, 4);
+    if let Some(wb) = sim.world.machines.get_mut(&wb_uid) {
+        *wb.inputs.entry(plank).or_insert(0) += 8;
+        *wb.inputs.entry(alloy).or_insert(0) += 4;
+    }
+
+    let ghost_pos = Pos::new(18, 8);
+    sim.world.ghosts.clear();
+    sim.world.kinetic_ghosts.clear();
+    sim.world.ghosts.insert(
+        ghost_pos,
+        GhostOp::BuildMachine {
+            kind: crate_id,
+            recipe: None,
+            target_ore: None,
+        },
+    );
+    sim.world.record_ghost_pos(ghost_pos);
+
+    let mut hand_crafted_crate = false;
+    let mut asm_retargeted_to_crate = false;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..400 {
+        sim.step_one_tick(&chat);
+        if sim.brain.workers[0]
+            .active_craft
+            .as_ref()
+            .is_some_and(|ac| cat.recipe(ac.recipe).slug == "craft_storage_crate")
+        {
+            hand_crafted_crate = true;
+        }
+        if sim.world.machines.get(&asm_uid).is_some_and(|m| {
+            m.recipe
+                .is_some_and(|r| cat.recipe(r).slug == "craft_storage_crate")
+        }) {
+            asm_retargeted_to_crate = true;
+        }
+        if sim.world.machine_count(crate_id) > 0 {
+            break;
+        }
+    }
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    assert!(
+        hand_crafted_crate,
+        "Isako should hand-craft one-off storage_crate at her workbench"
+    );
+    assert!(
+        !asm_retargeted_to_crate,
+        "Assembler must not be retargeted to craft a hand-craftable one-off machine"
+    );
+    Ok(())
+}
+
+/// Regression (from Baughn's 2026-12-26 trace): a powered Sawmill holding
+/// passively harvested `wood_log` + `tree_seed` in its outputs must convert
+/// its own logs into `wood_plank` instead of permanently deadlocking with
+/// `starved_ticks` climbing while Isako hand-crafts planks across the map.
+#[test]
+fn sawmill_saws_harvested_logs_without_self_blocking() -> Result<(), String> {
+    use crate::factory::world::KineticTile;
+
+    let mut sim = FactorySim::new(37, 78, 34).map_err(|e| e.to_string())?;
+    let cat = sim.catalog.clone();
+    let windmill = cat.machine_id("windmill").ok_or("windmill")?;
+    let saw_id = cat.machine_id("sawmill").ok_or("sawmill")?;
+    let saw_rec = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "saw_wood_planks")
+        .map(|r| r.id)
+        .ok_or("saw_wood_planks")?;
+
+    for y in 3..13 {
+        for x in 9..20 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    let grant = |sim: &mut FactorySim, item: ItemId, qty: u32| {
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += u64::from(qty);
+    };
+    grant(&mut sim, cat.machine(windmill).item, 1);
+    sim.world
+        .place_machine_raw(&cat, windmill, Pos::new(10, 4), None, None)
+        .ok_or("windmill")?;
+    grant(&mut sim, cat.machine(saw_id).item, 1);
+    let saw_uid = sim
+        .world
+        .place_machine_raw(&cat, saw_id, Pos::new(10, 8), Some(saw_rec), None)
+        .ok_or("sawmill")?;
+    grant(&mut sim, cat.shaft_item, 1);
+    if let Some(c) = sim.world.cell_mut(Pos::new(12, 7)) {
+        c.kinetic = KineticTile::Shaft {
+            horiz: false,
+            vert: true,
+            backing_item: cat.shaft_item,
+        };
+    }
+    sim.world.recompute_kinetics(&cat);
+
+    // Mirror Baughn's live M#09 state: 5 tree_seed + 20 wood_log sitting in outputs!
+    grant(&mut sim, cat.tree_seed_item, 5);
+    grant(&mut sim, cat.wood_log_item, 20);
+    if let Some(m) = sim.world.machines.get_mut(&saw_uid) {
+        m.outputs.insert(cat.tree_seed_item, 5);
+        m.outputs.insert(cat.wood_log_item, 20);
+    }
+
+    for _ in 0..80 {
+        sim.world.step_machines_and_belts(&cat);
+    }
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    let planks = sim
+        .world
+        .machines
+        .get(&saw_uid)
+        .and_then(|m| m.outputs.get(&cat.wood_plank_item).copied())
+        .unwrap_or(0);
+    assert!(
+        planks >= 4,
+        "Sawmill must saw its own harvested wood_logs into wood_planks (got {planks}, m={:?})",
+        sim.world.machines.get(&saw_uid)
+    );
+    Ok(())
+}
+
+/// Regression: when the Assembler is placed and the only existing Storage Crate is
+/// far away in EastDock (as in Baughn's wide-terminal save), the Director must plan
+/// a workshop floor Storage Crate close to the Assembler so Isako has a box nearby.
+#[test]
+fn director_places_floor_storage_crate_near_assembler() -> Result<(), String> {
+    use crate::factory::world::{GhostOp, KineticTile};
+
+    let mut sim = FactorySim::new(41, 82, 33).map_err(|e| e.to_string())?;
+    let cat = sim.catalog.clone();
+    let windmill = cat.machine_id("windmill").ok_or("windmill")?;
+    let asm_id = cat.machine_id("deployer_assembler").ok_or("assembler")?;
+    let press_id = cat.machine_id("mechanical_press").ok_or("press")?;
+    let smelter_id = cat.machine_id("burner_smelter").ok_or("smelter")?;
+    let trade_id = cat.machine_id("trade_post").ok_or("trade_post")?;
+    let crate_id = cat.machine_id("storage_crate").ok_or("storage_crate")?;
+    let cog_rec = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "assemble_cogwheel")
+        .map(|r| r.id);
+    let press_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "press_iron_sheet")
+        .map(|r| r.id);
+    let smelt_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "smelt_iron_raw")
+        .map(|r| r.id);
+
+    for y in 1..15 {
+        for x in 5..30 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    let grant = |sim: &mut FactorySim, item: ItemId, qty: u32| {
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += u64::from(qty);
+    };
+    let asm_pos = Pos::new(16, 6);
+    for &(mid, pos, rec) in &[
+        (windmill, Pos::new(5, 1), None),
+        (windmill, Pos::new(12, 1), None),
+        (smelter_id, Pos::new(7, 6), smelt_iron),
+        (asm_id, asm_pos, cog_rec),
+        (press_id, Pos::new(7, 11), press_iron),
+        (trade_id, Pos::new(77, 11), None),
+        (crate_id, Pos::new(71, 9), None),
+    ] {
+        grant(&mut sim, cat.machine(mid).item, 1);
+        sim.world
+            .place_machine_raw(&cat, mid, pos, rec, None)
+            .ok_or_else(|| format!("place {}", cat.machine(mid).slug))?;
+    }
+    grant(&mut sim, cat.belt_t1_item, 1);
+    if let Some(c) = sim.world.cell_mut(Pos::new(12, 8)) {
+        c.surface = SurfaceTile::Belt {
+            dir: crate::factory::catalog::Dir::South,
+            tier: 1,
+            backing_item: cat.belt_t1_item,
+            item: None,
+        };
+    }
+    // Connect Windmills (5,1 -> south port 7,3; 12,1 -> south port 14,3) to
+    // Assembler (16,6 -> north port 18,6) and Press (7,11 -> north port 9,11).
+    let shafts = [
+        (7, 4, false, true),
+        (7, 5, true, true),
+        (8, 5, true, false),
+        (9, 5, true, true),
+        (9, 6, false, true),
+        (9, 7, false, true),
+        (9, 8, false, true),
+        (9, 9, false, true),
+        (9, 10, false, true),
+        (10, 5, true, false),
+        (11, 5, true, false),
+        (12, 5, true, false),
+        (13, 5, true, false),
+        (14, 4, false, true),
+        (14, 5, true, true),
+        (15, 5, true, false),
+        (16, 5, true, false),
+        (17, 5, true, false),
+        (18, 5, true, true),
+    ];
+    for (x, y, horiz, vert) in shafts {
+        grant(&mut sim, cat.shaft_item, 1);
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+            c.kinetic = KineticTile::Shaft {
+                horiz,
+                vert,
+                backing_item: cat.shaft_item,
+            };
+        }
+    }
+    sim.world.recompute_kinetics(&cat);
+
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..80 {
+        sim.step_one_tick(&chat);
+        if sim
+            .world
+            .ghosts
+            .values()
+            .any(|g| matches!(g, GhostOp::BuildMachine { kind, .. } if *kind == crate_id))
+        {
+            break;
+        }
+    }
+
+    let crate_ghost_pos = sim.world.ghosts.iter().find_map(|(&p, g)| match g {
+        GhostOp::BuildMachine { kind, .. } if *kind == crate_id => Some(p),
+        _ => None,
+    });
+    let pos = crate_ghost_pos.ok_or("Director must queue a nearby floor storage_crate ghost")?;
+    let dist = pos.manhattan(asm_pos);
+    assert!(
+        dist <= 24,
+        "floor storage_crate ghost at {pos:?} should be near Assembler {asm_pos:?} (dist={dist})"
+    );
+    Ok(())
+}
+
+/// Regression: once Isako repurposes and feeds the Assembler a batch for an active
+/// project part, she releases the chore to go laze (swim/fish/daydream) while the
+/// Assembler runs and Mojos haul finished goods to the nearby floor Storage Crate.
+#[test]
+fn isako_feeds_assembler_and_laxes_while_mojos_haul_to_nearby_crate() -> Result<(), String> {
+    use crate::factory::world::KineticTile;
+
+    let mut sim = FactorySim::new(43, 82, 33).map_err(|e| e.to_string())?;
+    let cat = sim.catalog.clone();
+    let windmill = cat.machine_id("windmill").ok_or("windmill")?;
+    let asm_id = cat.machine_id("deployer_assembler").ok_or("assembler")?;
+    let press_id = cat.machine_id("mechanical_press").ok_or("press")?;
+    let smelter_id = cat.machine_id("burner_smelter").ok_or("smelter")?;
+    let trade_id = cat.machine_id("trade_post").ok_or("trade_post")?;
+    let crate_id = cat.machine_id("storage_crate").ok_or("storage_crate")?;
+    let cog_rec = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "assemble_cogwheel")
+        .map(|r| r.id);
+    let press_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "press_iron_sheet")
+        .map(|r| r.id);
+    let smelt_iron = cat
+        .recipes
+        .iter()
+        .find(|r| r.slug == "smelt_iron_raw")
+        .map(|r| r.id);
+
+    for y in 3..14 {
+        for x in 9..34 {
+            if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+                c.surface = SurfaceTile::Empty;
+                c.kinetic = KineticTile::None;
+            }
+        }
+    }
+    let grant = |sim: &mut FactorySim, item: ItemId, qty: u32| {
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += u64::from(qty);
+    };
+    for &(mid, pos, rec) in &[
+        (windmill, Pos::new(10, 4), None),
+        (windmill, Pos::new(16, 4), None),
+        (asm_id, Pos::new(10, 8), cog_rec),
+        (press_id, Pos::new(16, 8), press_iron),
+        (smelter_id, Pos::new(22, 8), smelt_iron),
+        (crate_id, Pos::new(28, 8), None),
+        (trade_id, Pos::new(77, 11), None),
+    ] {
+        grant(&mut sim, cat.machine(mid).item, 1);
+        let uid = sim
+            .world
+            .place_machine_raw(&cat, mid, pos, rec, None)
+            .ok_or("place")?;
+        if mid == smelter_id {
+            grant(&mut sim, cat.coal_item, 16);
+            if let Some(m) = sim.world.machines.get_mut(&uid) {
+                m.fuel_item = Some(cat.coal_item);
+                m.fuel_qty = 16;
+            }
+        }
+    }
+    grant(&mut sim, cat.belt_t1_item, 1);
+    if let Some(c) = sim.world.cell_mut(Pos::new(10, 12)) {
+        c.surface = SurfaceTile::Belt {
+            dir: crate::factory::catalog::Dir::East,
+            tier: 1,
+            backing_item: cat.belt_t1_item,
+            item: None,
+        };
+    }
+    for (x, y, horiz, vert) in [
+        (12, 7, true, true),
+        (13, 7, true, false),
+        (14, 7, true, false),
+        (15, 7, true, false),
+        (16, 7, true, false),
+        (17, 7, true, false),
+        (18, 7, true, true),
+    ] {
+        grant(&mut sim, cat.shaft_item, 1);
+        if let Some(c) = sim.world.cell_mut(Pos::new(x, y)) {
+            c.kinetic = KineticTile::Shaft {
+                horiz,
+                vert,
+                backing_item: cat.shaft_item,
+            };
+        }
+    }
+    sim.world.recompute_kinetics(&cat);
+
+    // Settled Night-1 living space so she focuses on the project + leisure.
+    for slug in [
+        "crate_planning_table",
+        "bedroll_pallet",
+        "coal_oil_lamp",
+        "corner_provision_stack",
+        "plank_bookshelf",
+    ] {
+        if let Some(pid) = cat.prop_id(slug) {
+            grant(&mut sim, cat.prop(pid).item, 1);
+            let _ = sim.world.install_living_prop(&cat, pid, None);
+        }
+    }
+    while let Some(tile) = sim.world.next_unplanked_living_tile() {
+        grant(&mut sim, cat.wood_plank_item, 1);
+        sim.world.living_planks.insert(tile, cat.wood_plank_item);
+    }
+
+    let stone = cat.stone_item;
+    let ingot = cat.item_id("iron_ingot").ok_or("iron_ingot")?;
+    let alloy = cat.item_id("andesite_alloy").ok_or("andesite_alloy")?;
+    let crate_uid = sim
+        .world
+        .machines
+        .values()
+        .find(|m| m.kind == crate_id)
+        .ok_or("crate")?
+        .uid;
+    let asm_uid = sim
+        .world
+        .machines
+        .values()
+        .find(|m| m.kind == asm_id)
+        .ok_or("asm")?
+        .uid;
+    // Pre-fill reserve (8 alloys) in the nearby crate plus plenty of stone & iron_ingot
+    // so every newly assembled alloy sweeps straight into ProjectEscrow.
+    grant(&mut sim, alloy, 8);
+    grant(&mut sim, stone, 40);
+    grant(&mut sim, ingot, 20);
+    if let Some(c) = sim.world.machines.get_mut(&crate_uid) {
+        *c.inputs.entry(alloy).or_insert(0) += 8;
+        *c.inputs.entry(stone).or_insert(0) += 40;
+        *c.inputs.entry(ingot).or_insert(0) += 20;
+    }
+
+    let mut required = std::collections::BTreeMap::new();
+    required.insert(alloy, 24);
+    sim.world.macro_project = Some(crate::factory::world::ProjectEscrow {
+        milestone: cat.milestones[0].id,
+        required,
+        delivered: std::collections::BTreeMap::new(),
+        site_pos: sim.world.workbench_pos(&cat),
+    });
+
+    let mut asm_alloy_crafts = 0u32;
+    let mut prev_asm_active = false;
+    let mut leisure_ticks = 0u32;
+    let mut hand_alloy_crafts = 0u32;
+    let chat = scan_lines(SAMPLE_WATCH_CHAT);
+    for _ in 0..1_200 {
+        sim.step_one_tick(&chat);
+        let asm_now = sim.world.machines.get(&asm_uid).is_some_and(|m| {
+            m.active_craft
+                .as_ref()
+                .is_some_and(|ac| cat.recipe(ac.recipe).slug == "assemble_andesite_alloy")
+        });
+        if asm_now && !prev_asm_active {
+            asm_alloy_crafts += 1;
+        }
+        prev_asm_active = asm_now;
+        if sim.brain.whims.doing.is_some_and(|c| c.is_leisure()) {
+            leisure_ticks += 1;
+        }
+        if sim.brain.workers[0]
+            .active_craft
+            .as_ref()
+            .is_some_and(|ac| cat.recipe(ac.recipe).slug == "alloy_hand_or_mix")
+        {
+            hand_alloy_crafts += 1;
+        }
+    }
+
+    sim.assert_conservation().map_err(|e| e.to_string())?;
+    let delivered = sim
+        .world
+        .macro_project
+        .as_ref()
+        .and_then(|e| e.delivered.get(&alloy).copied())
+        .unwrap_or(24);
+    assert!(
+        asm_alloy_crafts >= 4,
+        "Assembler should run at least 4 alloy crafts (got {asm_alloy_crafts})"
+    );
+    assert_eq!(
+        hand_alloy_crafts, 0,
+        "Isako must not hand-craft andesite_alloy when Assembler is available"
+    );
+    assert!(
+        delivered >= 4,
+        "Mojos + nearby floor crate must deliver alloys into ProjectEscrow (delivered={delivered})"
+    );
+    assert!(
+        leisure_ticks >= 40,
+        "Isako should release the project chore to take breaks after feeding the Assembler (leisure_ticks={leisure_ticks})"
     );
     Ok(())
 }

@@ -618,6 +618,7 @@
 
         // --- Forestry, Wood, Charcoal & Early Trade ---
         (slug: "saw_wood_planks", craft_tag: "saw", inputs: [("wood_log", 1)], outputs: [("wood_plank", 2)], hand_ticks: Some(12), machine_ticks: 4, tier: 1),
+        (slug: "assemble_wood_planks", craft_tag: "assemble", inputs: [("wood_log", 1)], outputs: [("wood_plank", 2)], hand_ticks: None, machine_ticks: 10, tier: 1),
         (slug: "smelt_charcoal", craft_tag: "smelt", inputs: [("wood_log", 2)], outputs: [("coal", 1)], hand_ticks: None, machine_ticks: 8, tier: 1),
         (slug: "buy_leather", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("leather", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
         (slug: "buy_sail_cloth", craft_tag: "trade", inputs: [("credit_scrip", 16)], outputs: [("sail_cloth", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
@@ -632,9 +633,11 @@
         (slug: "smelt_copper_crushed", craft_tag: "smelt", inputs: [("crushed_copper", 2)], outputs: [("copper_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
         (slug: "wash_copper_crushed", craft_tag: "wash", inputs: [("crushed_copper", 2)], outputs: [("copper_ingot", 1)], hand_ticks: None, machine_ticks: 6, tier: 2),
 
-        // --- Intermediates (Slow hand-craft vs fast machine-craft) ---
+        // --- Intermediates (Slow hand-craft vs fast machine-craft; slow Assembler fallback when dedicated machine is higher tier) ---
         (slug: "alloy_hand_or_mix", craft_tag: "mix", inputs: [("stone", 2), ("iron_ingot", 1)], outputs: [("andesite_alloy", 2)], hand_ticks: Some(24), machine_ticks: 6, tier: 1),
+        (slug: "assemble_andesite_alloy", craft_tag: "assemble", inputs: [("stone", 2), ("iron_ingot", 1)], outputs: [("andesite_alloy", 2)], hand_ticks: None, machine_ticks: 16, tier: 1),
         (slug: "belt_strip_wash", craft_tag: "wash", inputs: [("coal", 2), ("stone", 1)], outputs: [("cured_belt_strip", 2)], hand_ticks: Some(28), machine_ticks: 6, tier: 1),
+        (slug: "assemble_belt_strip", craft_tag: "assemble", inputs: [("coal", 2), ("stone", 1)], outputs: [("cured_belt_strip", 2)], hand_ticks: None, machine_ticks: 18, tier: 1),
         (slug: "press_iron_sheet", craft_tag: "press", inputs: [("iron_ingot", 2)], outputs: [("iron_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 1),
         (slug: "press_copper_sheet", craft_tag: "press", inputs: [("copper_ingot", 2)], outputs: [("copper_sheet", 1)], hand_ticks: Some(44), machine_ticks: 4, tier: 2),
         (slug: "assemble_cogwheel", craft_tag: "assemble", inputs: [("wood_plank", 1), ("andesite_alloy", 1)], outputs: [("cogwheel", 1)], hand_ticks: Some(28), machine_ticks: 4, tier: 1),

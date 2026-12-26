@@ -16,6 +16,17 @@ Add new days at the top. Add new entries at the bottom of existing days.
   leaving them sitting idle while hand-crafting at her workbench, and Day 1
   builds the Mechanical Press before the Assembler rather than locking the
   Assembler onto a Tier-2 synthetic belt recipe.
+- Changed: Isako's Assembler can now slowly craft ingredients whose dedicated
+  machines unlock later (andesite alloy, belt strips, wood planks), while
+  dedicated machines take over once built and one-off buildings, tools, and
+  benches stay handmade at her workbench.
+- Changed: Isako keeps a Storage Crate near her production floor, loads real
+  batches into her Assembler, and heads off to relax while her machines run and
+  Mojos haul finished parts into the nearby box instead of ferrying items across
+  the whole map.
+- Fixed: Mechanical Saws now saw the logs they harvest from the grove instead of
+  blocking themselves on their own output buffer, and Isako intercepts moving
+  belt items downstream instead of chasing them from behind.
 
 ## 2026-12-25
 

@@ -329,7 +329,7 @@ impl MachineInstance {
                 r.inputs.iter().any(|&(req, qty)| {
                     req == item
                         && self.inputs.get(&item).copied().unwrap_or(0)
-                            < qty.saturating_mul(2).max(4)
+                            < qty.saturating_mul(4).max(8)
                 })
             }
             MachineBehavior::Storage { slots, stack_limit } => {
@@ -2617,7 +2617,8 @@ impl World {
             }
         }
 
-        // 0b. Powered Mechanical Saws passively harvest & replant mature grove trees!
+        // 0b. Powered Mechanical Saws passively harvest & replant mature grove trees,
+        //     feeding harvested logs straight into their own input hopper so they saw planks!
         if self.tick.is_multiple_of(20) {
             let saw_uids: Vec<u32> = self
                 .machines
@@ -2636,10 +2637,29 @@ impl World {
                 .map(|m| m.uid)
                 .collect();
             for uid in saw_uids {
-                let has_room = self
-                    .machines
-                    .get(&uid)
-                    .is_some_and(|m| m.outputs.values().copied().sum::<u32>() < 24);
+                // Pull any previously harvested logs sitting in `outputs` into `inputs`
+                // so existing workshops never stay self-jammed on raw logs.
+                if let Some(m) = self.machines.get_mut(&uid)
+                    && m.accepts_input(catalog, catalog.wood_log_item)
+                {
+                    let log_id = catalog.wood_log_item;
+                    let avail = m.outputs.get(&log_id).copied().unwrap_or(0);
+                    let cur_in = m.inputs.get(&log_id).copied().unwrap_or(0);
+                    let move_qty = avail.min(8u32.saturating_sub(cur_in));
+                    if move_qty > 0 {
+                        if let Some(slot) = m.outputs.get_mut(&log_id) {
+                            *slot -= move_qty;
+                            if *slot == 0 {
+                                m.outputs.remove(&log_id);
+                            }
+                        }
+                        *m.inputs.entry(log_id).or_insert(0) += move_qty;
+                    }
+                }
+                let has_room = self.machines.get(&uid).is_some_and(|m| {
+                    m.accepts_input(catalog, catalog.wood_log_item)
+                        || m.outputs.values().copied().sum::<u32>() < 24
+                });
                 if !has_room {
                     continue;
                 }
@@ -2656,7 +2676,19 @@ impl World {
                                 qty
                             };
                             if add > 0 {
-                                *m.outputs.entry(id).or_insert(0) += add;
+                                if id == catalog.wood_log_item && m.accepts_input(catalog, id) {
+                                    let cur_in = m.inputs.get(&id).copied().unwrap_or(0);
+                                    let to_in = add.min(8u32.saturating_sub(cur_in));
+                                    if to_in > 0 {
+                                        *m.inputs.entry(id).or_insert(0) += to_in;
+                                    }
+                                    let rem = add - to_in;
+                                    if rem > 0 {
+                                        *m.outputs.entry(id).or_insert(0) += rem;
+                                    }
+                                } else {
+                                    *m.outputs.entry(id).or_insert(0) += add;
+                                }
                             }
                         }
                     }
@@ -3605,22 +3637,23 @@ impl World {
             )
     }
 
-    /// A Storage crate with room for `item`.
-    pub fn crate_for(&self, catalog: &Catalog, item: ItemId) -> Option<(u32, Pos)> {
+    /// Nearest Storage crate to `near` with room for `item`.
+    pub fn crate_for(&self, catalog: &Catalog, item: ItemId, near: Pos) -> Option<(u32, Pos)> {
         self.machines
             .values()
-            .find(|m| {
+            .filter(|m| {
                 matches!(
                     catalog.machine(m.kind).behavior,
                     MachineBehavior::Storage { .. }
                 ) && m.accepts_input(catalog, item)
             })
+            .min_by_key(|m| (m.pos.manhattan(near), m.uid))
             .map(|m| (m.uid, m.pos))
     }
 
-    /// Somewhere to put `item` away: a crate with room for it, or else the alcove.
-    pub fn storage_for(&self, catalog: &Catalog, item: ItemId) -> Option<(u32, Pos)> {
-        self.crate_for(catalog, item)
+    /// Nearest place to `near` to put `item` away: a crate with room for it, or else the alcove.
+    pub fn storage_for(&self, catalog: &Catalog, item: ItemId, near: Pos) -> Option<(u32, Pos)> {
+        self.crate_for(catalog, item, near)
             .or_else(|| self.alcove_storage(catalog))
     }
 

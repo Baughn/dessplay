@@ -6908,3 +6908,35 @@ Rule: the v2 proposal, §3 and §4.
   not items in the alcove: there they'd be tidied, hauled and count as spares.
 - **`TRACE_FORMAT_VERSION` 9.** Saves needed nothing: the new fields have defaults and
   the new catalog entries are matched by name.
+
+## Slow Assembler fallbacks, handmade final builds, and a box by the floor (2026-12-26)
+
+Rule: the v2 proposal, §4 ("What Isako can carry" & processor batching).
+
+- **Slow Assembler fallback for higher-tier ingredients** (user's design). In Baughn's
+  live trace, 74% of an 11-minute session was walking across the map to hand-craft
+  `andesite_alloy` (whose dedicated Heated Mixer is Tier 3) and `wood_plank` (while the
+  Sawmill was self-blocked on its own harvested logs). `deployer_assembler` now has slow
+  T1 fallback recipes (`assemble_andesite_alloy` 16t, `assemble_belt_strip` 18t,
+  `assemble_wood_planks` 10t), and `find_processor_for_item` ranks by `machine_ticks`
+  so dedicated fast machines (`sawmill` 4t, `bulk_washer` 6t, `heated_mixer` 6t) take
+  over automatically once built.
+- **Final hand-craftable machines/props/benches stay handmade** (user's design): one-off
+  items with `hand_ticks: Some(_)` are crafted at the alcove workbench rather than
+  retargeting the Assembler (only T3/T4 `hand_ticks: None` factory builds use it).
+- **A Storage Crate sits beside the production floor** (user's design). Previously the
+  only crate went to `EastDock` (55+ tiles away), and `storage_for`/`crate_for`/Step A
+  picked by lowest UID rather than proximity. The Director now keeps a `layer: 1` box
+  near the Assembler (even on older saves with a distant dock crate), `ProjectEscrow`
+  holds one workshop-wide reserve rather than per-crate reserves, and Isako/Mojos always
+  use the nearest crate.
+- **Fire-and-forget project batches + atomic retargeting.** `SetRecipe` is stacked
+  atomically with `Transfer` only once an input is in hand (making shared-Assembler
+  recipe ping-pong unrepresentable) and ejects unused inputs cleanly; once a processor
+  is fed and running for a `Need::Produce` project batch, Isako releases the chore to go
+  swim/laze while Mojos haul finished goods to the nearby crate.
+- **Sawmill self-feeding & belt intercept.** Powered Sawmills feed passively harvested
+  logs straight into their own input hopper (draining any stuck logs in `outputs` on old
+  saves) and `machine_is_backed_up` checks the active recipe's outputs rather than
+  `tree_seed` byproducts. Belt scooping leads moving items downstream instead of chasing
+  them from behind.

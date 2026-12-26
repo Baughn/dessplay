@@ -4287,6 +4287,24 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   (Assembler, Press, Smelter, Crusher, Washer, Mixer) with exact batch sizing
   and outgoing-belt safety; `Chore::Tend` skips speculative mass-production of
   one-off machines/props/tools; Step F guards against duplicate processor spam.
+- **Slow Assembler fallbacks, nearby floor crate & fire-and-forget batching (2026-12-26, 0 protocol bump):**
+  Follow-up on Baughn's live trace (`74%` walking, `M#05` only 4 crafts, `M#09` Sawmill
+  0 crafts with `out=[tree_seed:5, wood_log:20]`, `M#06` crate 58 tiles away in EastDock):
+  - Added slow T1 Assembler fallback recipes (`assemble_andesite_alloy` 16t,
+    `assemble_belt_strip` 18t, `assemble_wood_planks` 10t) so the Assembler handles
+    ingredients whose dedicated machines are higher tier, while dedicated fast machines
+    strictly beat the slow fallbacks once placed; final hand-craftable machines, tools,
+    props, and benches stay handmade at her workbench.
+  - Sawmill feeds passively harvested `wood_log` straight into its own inputs (draining
+    any legacy logs sitting in `outputs`), and `machine_is_backed_up` checks the active
+    recipe's output items rather than `tree_seed` byproducts.
+  - Director places a floor `storage_crate` (`layer: 1`) beside the Assembler (including
+    when an existing save's only crate is far away in EastDock), with nearest-crate
+    selection across Isako and Mojos and a single workshop-wide `operational_reserve`.
+  - Atomic `[Transfer, SetRecipe, MoveTo]` retargeting (with leftover input ejection),
+    `Need::Produce` fire-and-forget project batches so Isako can head to the river while
+    the Assembler runs and Mojos haul to the nearby box, and downstream belt-intercept
+    scooping.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).

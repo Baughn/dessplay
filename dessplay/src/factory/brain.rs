@@ -253,6 +253,8 @@ enum Need {
     InHand,
     /// At the workbench, which draws on her pockets and the alcove's storage alike.
     AtBench,
+    /// A fresh batch produced for `ProjectEscrow` (never pulled out of existing storage).
+    Produce,
 }
 
 impl Worker {
@@ -809,7 +811,9 @@ impl Brain {
 
             for (item, mut rem) in needed_items {
                 let staged = self.wanted.get(&item).copied().unwrap_or(0);
-                let reserve = operational_reserve(catalog, item).max(staged);
+                // Keep one workshop-wide operational reserve (not duplicated per crate)
+                // so surplus dropped into a floor Storage Crate sweeps cleanly into escrow.
+                let mut keep = operational_reserve(catalog, item).max(staged);
                 // Sweep surplus from the alcove and Storage crates (keeps belts moving!).
                 for m in world.machines.values_mut() {
                     if rem == 0 {
@@ -823,8 +827,9 @@ impl Brain {
                         continue;
                     }
                     let have = m.inputs.get(&item).copied().unwrap_or(0);
-                    let surplus = have.saturating_sub(reserve);
-                    let take = surplus.min(rem);
+                    let held_back = have.min(keep);
+                    keep -= held_back;
+                    let take = (have - held_back).min(rem);
                     if take > 0 {
                         if let Some(slot) = m.inputs.get_mut(&item) {
                             *slot -= take;
@@ -1355,20 +1360,38 @@ impl Brain {
             return Some(("Add 2nd Smelter (Crusher 1:2)".to_string(), nodes, nets));
         }
 
-        // Add storage crate once Assembler is up (Mall operational reserve!).
+        // Keep a workshop Storage Crate close to the Assembler/production floor so Isako
+        // and Mojos don't ferry ingredients across the map (also handles existing saves
+        // whose only crate sits far away in EastDock, or when the nearby crate fills up).
         if let Some(crate_id) = catalog.machine_id("storage_crate")
-            && world.machine_count(crate_id) == 0
-            && catalog
+            && let Some(asm_pos) = catalog
                 .machine_id("deployer_assembler")
-                .is_some_and(|a| world.machine_count(a) > 0)
+                .and_then(|aid| world.machines.values().find(|m| m.kind == aid))
+                .map(|m| m.pos)
         {
-            nodes.push(PlannedNode {
-                kind: crate_id,
-                recipe: None,
-                target_ore: None,
-                layer: 2,
-            });
-            return Some(("Build Mall Storage Crate".to_string(), nodes, nets));
+            let crate_slots = match catalog.machine(crate_id).behavior {
+                MachineBehavior::Storage { slots, .. } => usize::from(slots),
+                _ => 8,
+            };
+            let nearby_crates: Vec<_> = world
+                .machines
+                .values()
+                .filter(|m| m.kind == crate_id && m.pos.manhattan(asm_pos) <= 30)
+                .collect();
+            let need_nearby_crate = nearby_crates.is_empty()
+                || (nearby_crates.len() < 2
+                    && nearby_crates
+                        .iter()
+                        .all(|m| m.inputs.values().filter(|&&q| q > 0).count() + 1 >= crate_slots));
+            if need_nearby_crate && world.machine_count(crate_id) < 3 {
+                nodes.push(PlannedNode {
+                    kind: crate_id,
+                    recipe: None,
+                    target_ore: None,
+                    layer: 1,
+                });
+                return Some(("Build Workshop Storage Crate".to_string(), nodes, nets));
+            }
         }
 
         // Add autonomous ChatMiner / DepotPort as soon as unlocked.
@@ -1974,21 +1997,43 @@ impl Brain {
         false
     }
 
-    /// Make a batch of `item` for the project, and bring it to the alcove, which is
-    /// where projects are supplied from.
+    /// Make a batch of `item` for the project, and drop it in the nearest storage
+    /// (a nearby floor crate if one has room, else the alcove); `ProjectEscrow` sweeps
+    /// surplus from crates and alcove alike.
     fn start_project_part(&mut self, catalog: &Catalog, world: &mut World, item: ItemId) -> bool {
         let Some(remaining) = world.macro_project.as_ref().map(|p| p.remaining(item)) else {
             return false;
         };
-        let batch = remaining.min(4);
+        let is_raw_ore = catalog.ores.iter().any(|o| o.item == item);
+        let batch = if is_raw_ore {
+            remaining.min(12)
+        } else {
+            remaining.min(6)
+        };
         let carried = self.workers[0].count(item);
-        if carried >= batch {
-            self.push_store_in_alcove(catalog, world, &[(item, carried)]);
+        let here = self.workers[0].pos;
+        if carried >= batch || (carried >= 4 && self.workers[0].room_for(catalog, item) == 0) {
+            if let Some((uid, pos)) = world.storage_for(catalog, item, here) {
+                self.push_put_down(Some(uid), pos, &[(item, carried)]);
+            } else {
+                self.push_store_in_alcove(catalog, world, &[(item, carried)]);
+            }
             self.whims.under_way = false;
             return true;
         }
-        let more = world.alcove_stock(catalog, item) + batch;
-        self.resolve(catalog, world, item, more, Need::AtBench)
+        if self.resolve(catalog, world, item, batch, Need::Produce) {
+            return true;
+        }
+        if carried > 0 {
+            if let Some((uid, pos)) = world.storage_for(catalog, item, here) {
+                self.push_put_down(Some(uid), pos, &[(item, carried)]);
+            } else {
+                self.push_store_in_alcove(catalog, world, &[(item, carried)]);
+            }
+            self.whims.under_way = false;
+            return true;
+        }
+        false
     }
 
     /// Mine coal and leave it on the heap by the chat.
@@ -2029,7 +2074,7 @@ impl Brain {
         else {
             return false;
         };
-        let Some((uid, pos)) = world.storage_for(catalog, item) else {
+        let Some((uid, pos)) = world.storage_for(catalog, item, pile_pos) else {
             return false;
         };
         let take = qty.min(POCKET_ITEMS);
@@ -2208,9 +2253,12 @@ impl Brain {
         visited: &mut BTreeSet<ItemId>,
     ) -> bool {
         self.wanted.entry(item).or_insert(0);
-        let have = self.at_bench(catalog, world, item);
+        let have = match need {
+            Need::AtBench => self.at_bench(catalog, world, item),
+            Need::InHand | Need::Produce => self.workers[0].count(item),
+        };
         if have >= qty {
-            return need == Need::AtBench || self.push_fetch_from_alcove(catalog, world, item, qty);
+            return true;
         }
         if !visited.insert(item) {
             return false;
@@ -2219,8 +2267,10 @@ impl Brain {
             self.active_dep_chain.push(item);
         }
         let missing = qty - have;
+        let here = self.workers[0].pos;
 
-        // A. Pull from any placed machine's output buffer or Storage crate (or dead-end partial belt!).
+        // A. Pull from the NEAREST placed machine's output buffer, Storage crate (unless
+        //    producing a fresh ProjectEscrow batch), or alcove storage (for `Need::InHand`).
         if let Some((uid, pos, avail)) = world
             .machines
             .values()
@@ -2229,10 +2279,18 @@ impl Brain {
                 if out > 0 {
                     return Some((m.uid, m.pos, out));
                 }
-                if matches!(
-                    catalog.machine(m.kind).behavior,
-                    MachineBehavior::Storage { .. }
-                ) {
+                if need != Need::Produce
+                    && matches!(
+                        catalog.machine(m.kind).behavior,
+                        MachineBehavior::Storage { .. }
+                    )
+                {
+                    let stored = m.inputs.get(&item).copied().unwrap_or(0);
+                    if stored > 0 {
+                        return Some((m.uid, m.pos, stored));
+                    }
+                }
+                if need == Need::InHand && m.kind == catalog.starter_kit.workbench_machine {
                     let stored = m.inputs.get(&item).copied().unwrap_or(0);
                     if stored > 0 {
                         return Some((m.uid, m.pos, stored));
@@ -2240,7 +2298,7 @@ impl Brain {
                 }
                 None
             })
-            .next()
+            .min_by_key(|&(uid, pos, _)| (pos.manhattan(here), uid))
         {
             if self.make_room(catalog, world, item, avail.min(missing)) {
                 return true;
@@ -2438,54 +2496,58 @@ impl Brain {
         }
 
         // C. If a placed, powered Processor produces `item` (or can be retargeted to), gofer-feed it!
-        if let Some(need) = find_processor_for_item(catalog, world, item) {
-            if world.machines.get(&need.uid).and_then(|m| m.recipe) != Some(need.recipe) {
-                self.workers[0].stack.push(Task::SetRecipe {
-                    machine_uid: need.uid,
-                    recipe: need.recipe,
-                });
-                self.workers[0].stack.push(Task::MoveTo(need.pos));
-                return true;
-            }
+        if let Some(pneed) = find_processor_for_item(catalog, world, item, missing, need, here) {
+            let needs_retarget =
+                world.machines.get(&pneed.uid).and_then(|m| m.recipe) != Some(pneed.recipe);
             // Coal must be there to be had, but carrying it is the Mojos' job.
-            let leave_it = need.needs_fuel && self.mojos_will_stoke(world, need.uid);
+            let leave_it = pneed.needs_fuel && self.mojos_will_stoke(world, pneed.uid);
             if leave_it && self.coal_lying_about(catalog, world) == 0 {
                 return self.start_coal(catalog, world);
             }
-            if need.needs_fuel && !leave_it {
+            if pneed.needs_fuel && !leave_it {
                 let burst = 4u32;
-                if self.workers[0].count(need.fuel_item) >= 1 {
-                    let dep = self.workers[0].count(need.fuel_item).min(burst) as i32;
+                if self.workers[0].count(pneed.fuel_item) >= 1 {
+                    let dep = self.workers[0].count(pneed.fuel_item).min(burst) as i32;
                     let w = &mut self.workers[0];
                     w.stack.push(Task::Transfer {
-                        machine_uid: Some(need.uid),
-                        item: need.fuel_item,
+                        machine_uid: Some(pneed.uid),
+                        item: pneed.fuel_item,
                         delta: dep,
                         as_fuel: true,
                     });
-                    w.stack.push(Task::MoveTo(need.pos));
+                    w.stack.push(Task::MoveTo(pneed.pos));
                     return true;
                 }
                 return self.push_resolve_need(
                     catalog,
                     world,
-                    need.fuel_item,
+                    pneed.fuel_item,
                     burst,
                     Need::InHand,
                     visited,
                 );
             }
-            if let Some((in_item, burst_qty)) = need.missing_input {
+            // Only retarget a processor once we actually hold an input to drop in
+            // (atomic `[Transfer, SetRecipe, MoveTo]`), structurally preventing
+            // recipe ping-pong when one shared Assembler makes both a sub-ingredient
+            // and the final ingredient!
+            if let Some((in_item, burst_qty)) = pneed.missing_input {
                 if self.workers[0].count(in_item) >= 1 {
                     let dep = self.workers[0].count(in_item).min(burst_qty) as i32;
                     let w = &mut self.workers[0];
                     w.stack.push(Task::Transfer {
-                        machine_uid: Some(need.uid),
+                        machine_uid: Some(pneed.uid),
                         item: in_item,
                         delta: dep,
                         as_fuel: false,
                     });
-                    w.stack.push(Task::MoveTo(need.pos));
+                    if needs_retarget {
+                        w.stack.push(Task::SetRecipe {
+                            machine_uid: pneed.uid,
+                            recipe: pneed.recipe,
+                        });
+                    }
+                    w.stack.push(Task::MoveTo(pneed.pos));
                     return true;
                 }
                 return self.push_resolve_need(
@@ -2497,13 +2559,46 @@ impl Brain {
                     visited,
                 );
             }
-            if need.cold {
+            if needs_retarget {
+                let w = &mut self.workers[0];
+                w.stack.push(Task::SetRecipe {
+                    machine_uid: pneed.uid,
+                    recipe: pneed.recipe,
+                });
+                w.stack.push(Task::MoveTo(pneed.pos));
+                return true;
+            }
+            if pneed.cold {
                 // She'll find something better to do than wait for a Mojo.
+                return false;
+            }
+            // For ProjectEscrow batches, once the processor is fed and running (and Mojos
+            // will haul finished goods to the nearby crate), release the chore so Isako
+            // can wander off to swim or laze at the river instead of hovering!
+            if need == Need::Produce && self.workers.len() > 1 {
+                self.whims.under_way = false;
                 return false;
             }
             // Machine is already fed & actively crafting: brief wait nearby.
             self.workers[0].stack.push(Task::Rest {
-                pos: need.pos,
+                pos: pneed.pos,
+                bark: None,
+                ticks_left: 4,
+            });
+            return true;
+        }
+        // If a compatible powered processor exists for a non-one-off ingredient and is
+        // actively busy running another recipe, don't trek across the map to hand-craft!
+        if need != Need::AtBench
+            && !is_one_off_item(catalog, item)
+            && let Some(busy_pos) = busy_processor_for_item(catalog, world, item)
+        {
+            if need == Need::Produce && self.workers.len() > 1 {
+                self.whims.under_way = false;
+                return false;
+            }
+            self.workers[0].stack.push(Task::Rest {
+                pos: busy_pos,
                 bark: None,
                 ticks_left: 4,
             });
@@ -2523,17 +2618,29 @@ impl Brain {
                 })
                 .min_by_key(|r| r.tier)
         {
+            let out_per_craft = r
+                .outputs
+                .iter()
+                .find(|&&(oid, _)| oid == item)
+                .map_or(1, |&(_, q)| q.max(1));
+            let crafts = if is_one_off_item(catalog, item) {
+                1
+            } else {
+                missing.div_ceil(out_per_craft).clamp(1, 4)
+            };
             for &(in_id, in_qty) in &r.inputs {
+                let want_in = in_qty.saturating_mul(crafts).min(POCKET_ITEMS);
                 let staged = self.wanted.entry(in_id).or_insert(0);
-                *staged = (*staged).max(in_qty);
+                *staged = (*staged).max(want_in);
             }
             for &(in_id, in_qty) in &r.inputs {
-                if self.at_bench(catalog, world, in_id) < in_qty {
+                let want_in = in_qty.saturating_mul(crafts).min(POCKET_ITEMS);
+                if self.at_bench(catalog, world, in_id) < want_in {
                     return self.push_resolve_need(
                         catalog,
                         world,
                         in_id,
-                        in_qty,
+                        want_in,
                         Need::AtBench,
                         visited,
                     );
@@ -2655,7 +2762,7 @@ impl Brain {
                 ) && m.accepts_input(catalog, out_item)
             });
             let Some((store_uid, store_pos)) = world
-                .crate_for(catalog, out_item)
+                .crate_for(catalog, out_item, pos)
                 .or_else(|| port.map(|m| (m.uid, m.pos)))
                 .or_else(|| world.alcove_storage(catalog))
             else {
@@ -2802,8 +2909,8 @@ impl Brain {
                 self.workers[wid].stack.push(Task::MoveTo(pos));
                 return;
             }
-            // Otherwise put it in a Storage crate or the alcove.
-            if let Some((uid, pos)) = world.storage_for(catalog, held_item) {
+            // Otherwise put it in the nearest Storage crate or the alcove.
+            if let Some((uid, pos)) = world.storage_for(catalog, held_item, mojo_pos) {
                 self.workers[wid].stack.push(Task::Transfer {
                     machine_uid: Some(uid),
                     item: held_item,
@@ -3069,6 +3176,10 @@ impl Brain {
         let useful = |item: ItemId| {
             self.whims.doing == Some(Chore::Project(item))
                 || world
+                    .macro_project
+                    .as_ref()
+                    .is_some_and(|p| p.remaining(item) > 0)
+                || world
                     .machines
                     .values()
                     .filter(|m| world.is_storage(catalog, m))
@@ -3098,7 +3209,7 @@ impl Brain {
             .filter(|&(_, item, qty)| qty > 0 && useful(item))
             .min_by_key(|&(m, item, _)| (here.manhattan(m.pos), m.uid, item));
         if let Some((m, item, qty)) = finished
-            && let Some(to) = world.storage_for(catalog, item)
+            && let Some(to) = world.storage_for(catalog, item, m.pos)
         {
             return Some(((Some(m.uid), m.pos), to, item, qty.min(carry_cap), false));
         }
@@ -3108,7 +3219,7 @@ impl Brain {
             .filter(|&(p, _, _)| world.coal_heap != Some(p))
             .min_by_key(|&(p, _, _)| (here.manhattan(p), p))
             .and_then(|(p, item, qty)| {
-                let to = world.storage_for(catalog, item)?;
+                let to = world.storage_for(catalog, item, p)?;
                 Some(((None, p), to, item, qty.min(carry_cap), false))
             })
     }
@@ -3784,9 +3895,25 @@ impl Brain {
                 machine_uid,
                 recipe,
             } => {
-                if let Some(m) = world.machines.get_mut(&machine_uid) {
+                let mut ejected: Vec<(ItemId, u32)> = Vec::new();
+                if let Some(m) = world.machines.get_mut(&machine_uid)
+                    && m.active_craft.is_none()
+                {
+                    let r = catalog.recipe(recipe);
+                    ejected = m
+                        .inputs
+                        .iter()
+                        .filter(|&(id, &q)| q > 0 && !r.inputs.iter().any(|&(req, _)| req == *id))
+                        .map(|(&id, &q)| (id, q))
+                        .collect();
+                    for &(id, _) in &ejected {
+                        m.inputs.remove(&id);
+                    }
                     m.recipe = Some(recipe);
                     m.starved_ticks = 0;
+                }
+                for (id, qty) in ejected {
+                    self.give(wid, catalog, world, id, qty);
                 }
                 self.workers[wid].stack.pop();
             }
@@ -4683,9 +4810,20 @@ fn machine_is_backed_up(catalog: &Catalog, world: &World, uid: u32) -> bool {
     if m.blocked_ticks > 0 {
         return true;
     }
-    let out_total: u32 = m.outputs.values().copied().sum();
-    if out_total >= 4 {
-        return true;
+    // Check the active recipe's own output buffer (not passive byproducts like
+    // Sawmill `tree_seed`s or leftover outputs from a prior recipe!).
+    if let Some(rid) = m.recipe {
+        let r = catalog.recipe(rid);
+        if r.outputs.iter().any(|&(oid, oq)| {
+            m.outputs.get(&oid).copied().unwrap_or(0) >= oq.saturating_mul(3).max(6)
+        }) {
+            return true;
+        }
+    } else {
+        let out_total: u32 = m.outputs.values().copied().sum();
+        if out_total >= 6 {
+            return true;
+        }
     }
     // Trace outgoing belt chains from every `Out` port: if the very first belt
     // tile holds an item AND >= 2 tiles along the chain hold items, the downstream
@@ -4789,7 +4927,44 @@ fn find_belt_item_to_scoop(world: &World, item: ItemId, near: Pos) -> Option<Pos
                                 }
                         )
                     });
-            let key = (!stalled, pos.manhattan(near), pos);
+            let target = if stalled {
+                pos
+            } else {
+                // Lead moving belt items downstream so Isako walks to an intercept tile
+                // ahead of the item instead of chasing it from behind!
+                let lead = (pos.manhattan(near) / 2).clamp(1, 6);
+                let mut cur = pos;
+                let mut cur_dir = dir;
+                for _ in 0..lead {
+                    let Some(np) = cur.step(cur_dir, world.width, world.height) else {
+                        break;
+                    };
+                    if cut_off.contains(np) {
+                        break;
+                    }
+                    let Some(nc) = world.cell(np) else { break };
+                    match nc.surface {
+                        SurfaceTile::Belt {
+                            dir: nd, item: ni, ..
+                        }
+                        | SurfaceTile::Splitter {
+                            dir: nd, item: ni, ..
+                        }
+                        | SurfaceTile::Tunnel {
+                            dir: nd, item: ni, ..
+                        } => {
+                            cur = np;
+                            cur_dir = nd;
+                            if ni.is_some() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                cur
+            };
+            let key = (!stalled, target.manhattan(near), target);
             if best.is_none_or(|b| key < b) {
                 best = Some(key);
             }
@@ -4798,36 +4973,52 @@ fn find_belt_item_to_scoop(world: &World, item: ItemId, near: Pos) -> Option<Pos
     best.map(|(_, _, p)| p)
 }
 
-/// Scoop 1 unit of `item` from a belt/splitter/tunnel at `pos` or an immediately
-/// adjacent cell (handles items that slid 1 tile along a live belt during walk).
+/// Scoop 1 unit of `item` from a belt/splitter/tunnel at `pos` or within 2 tiles
+/// (handles items that slid along a live belt while walking to intercept).
 fn scoop_belt_item_near(world: &mut World, pos: Pos, item: ItemId) -> bool {
-    let mut candidates = [Some(pos), None, None, None, None];
-    for (i, &d) in crate::factory::catalog::Dir::ALL.iter().enumerate() {
-        candidates[i + 1] = pos.step(d, world.width, world.height);
-    }
-    for cand in candidates.into_iter().flatten() {
-        if let Some(c) = world.cell_mut(cand) {
-            let taken = match &mut c.surface {
+    let mut best: Option<(u16, Pos)> = None;
+    let y0 = pos.y.saturating_sub(2);
+    let y1 = (pos.y + 2).min(world.height.saturating_sub(1));
+    let x0 = pos.x.saturating_sub(2);
+    let x1 = (pos.x + 2).min(world.width.saturating_sub(1));
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let cand = Pos::new(x, y);
+            let d = pos.manhattan(cand);
+            if d > 2 {
+                continue;
+            }
+            let has_item = world.cell(cand).is_some_and(|c| match c.surface {
                 SurfaceTile::Belt {
-                    item: slot @ Some(_),
+                    item: Some((it, _)),
                     ..
                 }
                 | SurfaceTile::Splitter {
-                    item: slot @ Some(_),
+                    item: Some((it, _)),
                     ..
                 }
                 | SurfaceTile::Tunnel {
-                    item: slot @ Some(_),
+                    item: Some((it, _)),
                     ..
-                } if slot.is_some_and(|(it, _)| it == item) => {
-                    *slot = None;
-                    true
-                }
+                } => it == item,
                 _ => false,
-            };
-            if taken {
+            });
+            if has_item && best.is_none_or(|(bd, bp)| (d, cand) < (bd, bp)) {
+                best = Some((d, cand));
+            }
+        }
+    }
+    if let Some((_, cand)) = best
+        && let Some(c) = world.cell_mut(cand)
+    {
+        match &mut c.surface {
+            SurfaceTile::Belt { item: slot, .. }
+            | SurfaceTile::Splitter { item: slot, .. }
+            | SurfaceTile::Tunnel { item: slot, .. } => {
+                *slot = None;
                 return true;
             }
+            _ => {}
         }
     }
     false
@@ -4843,14 +5034,19 @@ struct ProcessorNeed {
     missing_input: Option<(ItemId, u32)>,
 }
 
-/// True for one-off buildable machines, Living Space props, hand tools, and
-/// provisions (items that should be crafted on demand in exact quantities rather
-/// than speculatively mass-produced or chosen as a processor's default recipe).
+/// True for one-off buildable machines, Living Space props, bridges/benches, hand
+/// tools, and provisions (items that should be crafted on demand in exact quantities
+/// rather than speculatively mass-produced or chosen as a processor's default recipe).
 fn is_one_off_item(catalog: &Catalog, item: ItemId) -> bool {
     let def = catalog.item(item);
     matches!(
         def.placeable,
-        Some(PlaceableKind::Machine(_) | PlaceableKind::LivingProp(_))
+        Some(
+            PlaceableKind::Machine(_)
+                | PlaceableKind::LivingProp(_)
+                | PlaceableKind::Bridge
+                | PlaceableKind::Bench
+        )
     ) || def.provision.is_some()
         || catalog.tools.iter().any(|t| t.item == item)
 }
@@ -4859,18 +5055,35 @@ fn find_processor_for_item(
     catalog: &Catalog,
     world: &World,
     item: ItemId,
+    want_qty: u32,
+    need: Need,
+    here: Pos,
 ) -> Option<ProcessorNeed> {
     let producible = world.producible_items(catalog);
     let is_raw_ore = catalog.ores.iter().any(|o| o.item == item);
-    let has_hand_alt = !is_raw_ore
-        && catalog.recipes_producing(item).any(|alt| {
-            alt.hand_ticks.is_some()
-                && alt.craft_tag != catalog.trade_tag
-                && alt.craft_tag != catalog.depot_order_tag
-        });
+    let best_hand_ticks = if is_raw_ore {
+        None
+    } else {
+        catalog
+            .recipes_producing(item)
+            .filter(|alt| {
+                alt.craft_tag != catalog.trade_tag && alt.craft_tag != catalog.depot_order_tag
+            })
+            .filter_map(|alt| alt.hand_ticks)
+            .min()
+    };
+    let has_hand_alt = best_hand_ticks.is_some();
+    let one_off = is_one_off_item(catalog, item);
+    // Keep final crafts of hand-craftable machines/props/benches/tools handmade at the
+    // workbench (only T3/T4 factory-only one-offs with `hand_ticks: None` use the Assembler).
+    if one_off && has_hand_alt {
+        return None;
+    }
+    let wb_pos = world.workbench_pos(catalog);
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct ProcessorRank {
+        machine_ticks: u16,
         priority: u8,
         has_out_belt: bool,
         has_in_belt: bool,
@@ -4881,6 +5094,8 @@ fn find_processor_for_item(
     }
 
     // Rank every compatible, powered, non-backed-up `(recipe, machine)` pair:
+    // - Fastest dedicated processor first (`machine_ticks`: e.g. Sawmill 4t beats slow
+    //   Assembler fallback 10t; Heated Mixer 6t beats slow Assembler fallback 16t)
     // - Priority 0: already configured to `r.id` (zero retarget cost)
     // - Priority 1: unassigned (`m.recipe.is_none()`)
     // - Priority 2: idle multi-recipe processor that can safely retarget to `r.id`
@@ -4962,7 +5177,37 @@ fn find_processor_for_item(
                 continue;
             }
 
+            // When gathering a hand-craftable ingredient for a workbench or nearby-hand
+            // job (e.g. `Furnish` or `Flooring` while already inside her alcove), don't
+            // hike across the map to a slow fallback machine if crafting at the bench
+            // right beside her is faster overall. (`Need::Produce` project batches always
+            // prefer processors so she can load a batch and laze at the river!)
+            if need != Need::Produce
+                && let Some(ht) = best_hand_ticks
+            {
+                let out_q = r
+                    .outputs
+                    .iter()
+                    .find(|&&(oid, _)| oid == item)
+                    .map_or(1, |&(_, q)| q.max(1));
+                let est_crafts = want_qty.div_ceil(out_q).clamp(1, 4);
+                let return_to_wb = if need == Need::AtBench {
+                    u32::from(m.pos.manhattan(wb_pos))
+                } else {
+                    0
+                };
+                let proc_ticks = u32::from(here.manhattan(m.pos))
+                    + return_to_wb
+                    + u32::from(r.machine_ticks).saturating_mul(est_crafts);
+                let hand_ticks_total =
+                    u32::from(here.manhattan(wb_pos)) + u32::from(ht).saturating_mul(est_crafts);
+                if proc_ticks > hand_ticks_total {
+                    continue;
+                }
+            }
+
             let key = ProcessorRank {
+                machine_ticks: r.machine_ticks,
                 priority,
                 has_out_belt,
                 has_in_belt,
@@ -4980,15 +5225,27 @@ fn find_processor_for_item(
     let (_, r, m) = best?;
     let def = catalog.machine(m.kind);
     let needs_fuel = def.fuel_tag && m.fuel_qty < 2 && m.fuel_ticks_left < 8;
-    let one_off = is_one_off_item(catalog, item);
+    let out_per_craft = r
+        .outputs
+        .iter()
+        .find(|&&(oid, _)| oid == item)
+        .map_or(1, |&(_, q)| q.max(1));
+    let min_crafts = if need == Need::Produce { 2 } else { 1 };
+    let crafts = if one_off {
+        1
+    } else {
+        want_qty.div_ceil(out_per_craft).clamp(min_crafts, 4)
+    };
     let missing_input = r.inputs.iter().find_map(|&(in_id, iq)| {
         let cur = m.inputs.get(&in_id).copied().unwrap_or(0);
+        let input_cap = iq.saturating_mul(4).max(8);
+        let target_in = if one_off {
+            iq
+        } else {
+            iq.saturating_mul(crafts).min(input_cap).min(POCKET_ITEMS)
+        };
         if cur < iq {
-            let want = if one_off {
-                iq.saturating_sub(cur).clamp(1, POCKET_ITEMS)
-            } else {
-                iq.saturating_mul(2).clamp(4, POCKET_ITEMS)
-            };
+            let want = target_in.saturating_sub(cur).max(iq).min(POCKET_ITEMS);
             Some((in_id, want))
         } else {
             None
@@ -5003,6 +5260,50 @@ fn find_processor_for_item(
         fuel_item: catalog.coal_item,
         missing_input,
     })
+}
+
+/// If a compatible powered, non-cold, non-backed-up processor exists for `item` and
+/// is currently busy running another recipe, return its position so Isako waits or
+/// takes a break instead of trekking across the map to hand-craft!
+fn busy_processor_for_item(catalog: &Catalog, world: &World, item: ItemId) -> Option<Pos> {
+    let producible = world.producible_items(catalog);
+    for r in catalog.recipes_producing(item) {
+        if !r.inputs.iter().all(|(id, _)| producible.contains(id)) {
+            continue;
+        }
+        for m in world.machines.values() {
+            if m.disabled || machine_is_backed_up(catalog, world, m.uid) || is_cold(catalog, m) {
+                continue;
+            }
+            if !matches!(
+                catalog.machine(m.kind).behavior,
+                MachineBehavior::Processor { craft_tag, .. } if craft_tag == r.craft_tag
+            ) {
+                continue;
+            }
+            let def = catalog.machine(m.kind);
+            if def.power_draw_su > 0 {
+                let net = world
+                    .networks
+                    .get(usize::from(m.network_id))
+                    .copied()
+                    .unwrap_or_default();
+                if net.overstressed || net.rpm_tier == 0 || net.supply_su < def.power_draw_su {
+                    continue;
+                }
+            }
+            let ready_for_current = m.recipe.is_some_and(|cur_rid| {
+                let cur = catalog.recipe(cur_rid);
+                cur.inputs
+                    .iter()
+                    .all(|&(iid, iq)| m.inputs.get(&iid).copied().unwrap_or(0) >= iq)
+            });
+            if m.active_craft.is_some() || ready_for_current {
+                return Some(m.pos);
+            }
+        }
+    }
+    None
 }
 
 /// The next piece of furniture (or slot upgrade) for Isako to craft & install:

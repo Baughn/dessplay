@@ -534,8 +534,17 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         let zone = match def.behavior {
             MachineBehavior::Generator { .. } => world.zones.power_spine,
             MachineBehavior::ChatMiner { .. } => world.zones.west_frontier,
-            MachineBehavior::DepotPort { .. } | MachineBehavior::Storage { .. } => {
+            MachineBehavior::DepotPort { .. } => {
                 if world.zones.east_dock.h >= fh && world.zones.east_dock.w >= fw {
+                    world.zones.east_dock
+                } else {
+                    world.zones.production
+                }
+            }
+            MachineBehavior::Storage { .. } => {
+                if node.layer == 1 {
+                    world.zones.production
+                } else if world.zones.east_dock.h >= fh && world.zones.east_dock.w >= fw {
                     world.zones.east_dock
                 } else {
                     world.zones.production
@@ -554,17 +563,44 @@ fn place_nodes(catalog: &Catalog, world: &World, nodes: &[PlannedNode]) -> Vec<O
         } else {
             8
         };
-        let pref_x = if matches!(def.behavior, MachineBehavior::Processor { .. }) {
-            let max_x = zone.right().saturating_sub(fw + 1).max(zone.x);
-            zone.x
-                .saturating_add(1)
-                .saturating_add(u16::from(node.layer.saturating_sub(1)) * layer_stride)
-                .min(max_x)
-        } else {
-            zone.x
-        };
+        let (pref_x, pref_y) =
+            if matches!(def.behavior, MachineBehavior::Storage { .. }) && node.layer == 1 {
+                // Place workshop floor boxes right beside the Assembler (or placed processors)
+                // so Isako and Mojos don't trek across the map for ingredients.
+                let anchor = catalog
+                    .machine_id("deployer_assembler")
+                    .and_then(|aid| world.machines.values().find(|m| m.kind == aid))
+                    .or_else(|| {
+                        world.machines.values().find(|m| {
+                            matches!(
+                                catalog.machine(m.kind).behavior,
+                                MachineBehavior::Processor { .. }
+                            )
+                        })
+                    })
+                    .map(|m| m.pos);
+                if let Some(ap) = anchor {
+                    (
+                        ap.x.saturating_add(6)
+                            .min(zone.right().saturating_sub(fw + 1).max(zone.x)),
+                        ap.y.max(zone.y + 1),
+                    )
+                } else {
+                    (zone.x.saturating_add(layer_stride), zone.y + 1)
+                }
+            } else if matches!(def.behavior, MachineBehavior::Processor { .. }) {
+                let max_x = zone.right().saturating_sub(fw + 1).max(zone.x);
+                (
+                    zone.x
+                        .saturating_add(1)
+                        .saturating_add(u16::from(node.layer.saturating_sub(1)) * layer_stride)
+                        .min(max_x),
+                    zone.y + 1,
+                )
+            } else {
+                (zone.x, zone.y + 1)
+            };
         let _ = max_layer;
-        let pref_y = zone.y + 1;
 
         let cut_off = world.cut_off();
         let mut best: Option<(u32, Pos)> = None;
