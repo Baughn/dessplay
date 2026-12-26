@@ -1204,9 +1204,15 @@ impl Brain {
             if world.machine_count(m.id) > 0 {
                 continue;
             }
-            // Pick highest-ROI recipe served by this processor tag whose inputs are producible.
+            // Pick highest-ROI continuous recipe served by this processor tag whose
+            // inputs are producible (skip one-off buildings/tools/props so newly
+            // built Assemblers start on a steady intermediate like cogwheels).
             for r in catalog.recipes.iter().filter(|r| {
-                r.craft_tag == craft_tag && r.inputs.iter().all(|(id, _)| producible.contains(id))
+                r.craft_tag == craft_tag
+                    && r.inputs.iter().all(|(id, _)| producible.contains(id))
+                    && r.outputs
+                        .iter()
+                        .any(|&(oid, _)| !is_one_off_item(catalog, oid))
             }) {
                 // Only consider charcoal kiln (`2 wood_log -> 1 coal`) when coal's marginal
                 // scarcity actually justifies burning wood (`mv(coal) > 2 * mv(wood_log)`).
@@ -1215,13 +1221,31 @@ impl Brain {
                 {
                     continue;
                 }
-                let hand = u64::from(r.hand_ticks.unwrap_or(999));
+                // Only treat `hand_ticks: None` as a 999-tick machine-only unlock when
+                // the output item has NO non-market hand-craftable alternative (so T2
+                // `craft_belt_synthetic` doesn't masquerade as a must-have unlock over
+                // `press_iron_sheet` while T1 `craft_belt_segment` exists!).
+                let hand = if let Some(ht) = r.hand_ticks {
+                    u64::from(ht)
+                } else {
+                    let out_item = r.outputs[0].0;
+                    catalog
+                        .recipes_producing(out_item)
+                        .filter(|alt| {
+                            alt.craft_tag != catalog.trade_tag
+                                && alt.craft_tag != catalog.depot_order_tag
+                                && alt.slug != "hand_pan_iron"
+                        })
+                        .filter_map(|alt| alt.hand_ticks)
+                        .min()
+                        .map_or(999, u64::from)
+                };
                 let gain = hand.saturating_sub(u64::from(r.machine_ticks));
                 let rolling = self.recent_hand_crafts.get(&r.id).copied().unwrap_or(0) + 1;
                 let machine_cost = self.estimate_hand_ticks(catalog, m.item, 1).max(1);
                 let mut roi = gain.saturating_mul(rolling).saturating_mul(100) / machine_cost;
                 // Machine-only T1 recipes (smelting) get strong natural dominance without hardcoding.
-                if r.hand_ticks.is_none() && r.tier <= 1 {
+                if hand == 999 && r.tier <= 1 {
                     roi = roi.saturating_mul(4);
                 }
                 // Favor T1 bootstrap before T2/T3 while floor is small.
@@ -1251,6 +1275,32 @@ impl Brain {
                 layer: 2,
             });
             return Some(("Build Trade Post".to_string(), nodes, nets));
+        }
+
+        // Route the initial `Smelter -> Press` conveyor belt once the core T1 trio
+        // (`Smelter + Press + Assembler`) is up — before expanding to a 2nd Windmill —
+        // so the Assembler immediately stamps out the belts!
+        if world.belt_count() == 0
+            && catalog
+                .machine_id("deployer_assembler")
+                .is_some_and(|a| world.machine_count(a) > 0)
+        {
+            let smelter_node = nodes
+                .iter()
+                .position(|n| catalog.machine(n.kind).slug == "burner_smelter");
+            let press_node = nodes
+                .iter()
+                .position(|n| catalog.machine(n.kind).slug == "mechanical_press");
+            if let (Some(sn), Some(pn)) = (smelter_node, press_node)
+                && let Some(ingot) = catalog.item_id("iron_ingot")
+            {
+                nets.push(PlannedNet {
+                    src: sn,
+                    dst: pn,
+                    item: ingot,
+                });
+                return Some(("Route Smelter -> Press Belt".to_string(), nodes, nets));
+            }
         }
 
         // Multi-machine scaling: add a 2nd Windmill when kinetic SU headroom gets tight!
@@ -1305,27 +1355,6 @@ impl Brain {
             return Some(("Add 2nd Smelter (Crusher 1:2)".to_string(), nodes, nets));
         }
 
-        // Route belts along existing upstream -> downstream pairs (`Smelter -> Press`,
-        // `Gantry -> Crusher`, `Crusher -> Smelter`, `Press -> Assembler`)!
-        if world.belt_count() == 0 {
-            let smelter_node = nodes
-                .iter()
-                .position(|n| catalog.machine(n.kind).slug == "burner_smelter");
-            let press_node = nodes
-                .iter()
-                .position(|n| catalog.machine(n.kind).slug == "mechanical_press");
-            if let (Some(sn), Some(pn)) = (smelter_node, press_node)
-                && let Some(ingot) = catalog.item_id("iron_ingot")
-            {
-                nets.push(PlannedNet {
-                    src: sn,
-                    dst: pn,
-                    item: ingot,
-                });
-                return Some(("Route Smelter -> Press Belt".to_string(), nodes, nets));
-            }
-        }
-
         // Add storage crate once Assembler is up (Mall operational reserve!).
         if let Some(crate_id) = catalog.machine_id("storage_crate")
             && world.machine_count(crate_id) == 0
@@ -1372,23 +1401,30 @@ impl Brain {
                 target_ore: None,
                 layer,
             });
-            // Connect any existing upstream producer matching an input of `rid`.
-            let rdef = catalog.recipe(rid);
-            for &(in_item, _) in &rdef.inputs {
-                if let Some(src_idx) = nodes.iter().position(|n| {
-                    n.recipe.is_some_and(|sr| {
-                        catalog
-                            .recipe(sr)
-                            .outputs
-                            .iter()
-                            .any(|&(o, _)| o == in_item)
-                    })
-                }) {
-                    nets.push(PlannedNet {
-                        src: src_idx,
-                        dst: new_idx,
-                        item: in_item,
-                    });
+            // Connect any existing upstream producer matching an input of `rid` once
+            // the Assembler is up (so Day-1 Mechanical Press can feed the Assembler
+            // build before laying 12+ belt segments across the floor).
+            if catalog
+                .machine_id("deployer_assembler")
+                .is_some_and(|a| world.machine_count(a) > 0)
+            {
+                let rdef = catalog.recipe(rid);
+                for &(in_item, _) in &rdef.inputs {
+                    if let Some(src_idx) = nodes.iter().position(|n| {
+                        n.recipe.is_some_and(|sr| {
+                            catalog
+                                .recipe(sr)
+                                .outputs
+                                .iter()
+                                .any(|&(o, _)| o == in_item)
+                        })
+                    }) {
+                        nets.push(PlannedNet {
+                            src: src_idx,
+                            dst: new_idx,
+                            item: in_item,
+                        });
+                    }
                 }
             }
             let _ = machine_to_node;
@@ -1478,7 +1514,15 @@ impl Brain {
             let new = ghosts().any(|g| {
                 matches!(g, GhostOp::BuildMachine { kind, .. } if world.machine_count(*kind) == 0)
             });
-            let worth = if priority <= 4 { 1_000 } else { 600 };
+            let first_belt =
+                world.belt_count() == 0 && ghosts().any(|g| matches!(g, GhostOp::BuildBelt { .. }));
+            let worth = if priority <= 4 {
+                1_000
+            } else if first_belt {
+                800
+            } else {
+                600
+            };
             chores.push((Chore::Build, if new { worth * 3 / 2 } else { worth }));
         }
         if has("mechanical_press") && next_living_prop(catalog, world, &self.workers).is_some() {
@@ -1488,7 +1532,7 @@ impl Brain {
             chores.push((Chore::Rearrange, 620));
         }
         let unplanked = world.unplanked_living_count();
-        if has("mechanical_press") && unplanked > 0 {
+        if has("mechanical_press") && has("deployer_assembler") && unplanked > 0 {
             let planks =
                 total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item);
             let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
@@ -2393,7 +2437,7 @@ impl Brain {
             return true;
         }
 
-        // C. If a placed, powered Processor produces `item` (or can be configured to), gofer-feed it!
+        // C. If a placed, powered Processor produces `item` (or can be retargeted to), gofer-feed it!
         if let Some(need) = find_processor_for_item(catalog, world, item) {
             if world.machines.get(&need.uid).and_then(|m| m.recipe) != Some(need.recipe) {
                 self.workers[0].stack.push(Task::SetRecipe {
@@ -2543,6 +2587,7 @@ impl Brain {
         if let Some(r) = catalog.recipes_producing(item).min_by_key(|r| r.tier)
             && let Some(proc_def) = catalog.processor_for_tag(r.craft_tag)
             && world.unlocked_machines.contains(&proc_def.id)
+            && world.machine_count(proc_def.id) == 0
         {
             let mut nodes = vec![PlannedNode {
                 kind: proc_def.id,
@@ -2686,6 +2731,15 @@ impl Brain {
                     continue;
                 }
                 let r = catalog.recipe(rid);
+                // Never speculatively mass-produce one-off buildings, furniture props,
+                // hand tools, or provisions during idle `Chore::Tend` — those are only
+                // crafted on demand via `push_resolve_need`.
+                if r.outputs
+                    .iter()
+                    .all(|&(oid, _)| is_one_off_item(catalog, oid))
+                {
+                    continue;
+                }
                 for &(in_id, iq) in &r.inputs {
                     let have_in = world
                         .machines
@@ -3732,6 +3786,7 @@ impl Brain {
             } => {
                 if let Some(m) = world.machines.get_mut(&machine_uid) {
                     m.recipe = Some(recipe);
+                    m.starved_ticks = 0;
                 }
                 self.workers[wid].stack.pop();
             }
@@ -4788,58 +4843,166 @@ struct ProcessorNeed {
     missing_input: Option<(ItemId, u32)>,
 }
 
+/// True for one-off buildable machines, Living Space props, hand tools, and
+/// provisions (items that should be crafted on demand in exact quantities rather
+/// than speculatively mass-produced or chosen as a processor's default recipe).
+fn is_one_off_item(catalog: &Catalog, item: ItemId) -> bool {
+    let def = catalog.item(item);
+    matches!(
+        def.placeable,
+        Some(PlaceableKind::Machine(_) | PlaceableKind::LivingProp(_))
+    ) || def.provision.is_some()
+        || catalog.tools.iter().any(|t| t.item == item)
+}
+
 fn find_processor_for_item(
     catalog: &Catalog,
     world: &World,
     item: ItemId,
 ) -> Option<ProcessorNeed> {
-    // Prefer a recipe whose processor is already placed on the grid.
+    let producible = world.producible_items(catalog);
+    let is_raw_ore = catalog.ores.iter().any(|o| o.item == item);
+    let has_hand_alt = !is_raw_ore
+        && catalog.recipes_producing(item).any(|alt| {
+            alt.hand_ticks.is_some()
+                && alt.craft_tag != catalog.trade_tag
+                && alt.craft_tag != catalog.depot_order_tag
+        });
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct ProcessorRank {
+        priority: u8,
+        has_out_belt: bool,
+        has_in_belt: bool,
+        has_inputs: bool,
+        recipe_tier: u8,
+        rev_starved: std::cmp::Reverse<u32>,
+        uid: u32,
+    }
+
+    // Rank every compatible, powered, non-backed-up `(recipe, machine)` pair:
+    // - Priority 0: already configured to `r.id` (zero retarget cost)
+    // - Priority 1: unassigned (`m.recipe.is_none()`)
+    // - Priority 2: idle multi-recipe processor that can safely retarget to `r.id`
+    //   (preferring unbelted machines, empty inputs, lower recipe tier, and longest idle).
+    let mut best: Option<(
+        ProcessorRank,
+        &crate::factory::catalog::RecipeDef,
+        &crate::factory::world::MachineInstance,
+    )> = None;
+
     for r in catalog.recipes_producing(item) {
-        let Some(m) = world.machines.values().find(|m| {
-            !m.disabled
-                && matches!(
-                    catalog.machine(m.kind).behavior,
-                    MachineBehavior::Processor { craft_tag, .. } if craft_tag == r.craft_tag
-                )
-                && (m.recipe == Some(r.id) || m.recipe.is_none())
-        }) else {
-            continue;
-        };
-        if machine_is_backed_up(catalog, world, m.uid) {
+        if !r.inputs.iter().all(|(id, _)| producible.contains(id)) {
             continue;
         }
-        let def = catalog.machine(m.kind);
-        // Check kinetic power if required.
-        if def.power_draw_su > 0 {
-            let net = world
-                .networks
-                .get(usize::from(m.network_id))
-                .copied()
-                .unwrap_or_default();
-            if net.overstressed || net.rpm_tier == 0 || net.supply_su < def.power_draw_su {
+        for m in world.machines.values() {
+            if m.disabled {
                 continue;
             }
-        }
-        let needs_fuel = def.fuel_tag && m.fuel_qty < 2 && m.fuel_ticks_left < 8;
-        let missing_input = r.inputs.iter().find_map(|&(in_id, iq)| {
-            let cur = m.inputs.get(&in_id).copied().unwrap_or(0);
-            if cur < iq {
-                Some((in_id, iq.saturating_mul(2).max(4)))
-            } else {
-                None
+            if !matches!(
+                catalog.machine(m.kind).behavior,
+                MachineBehavior::Processor { craft_tag, .. } if craft_tag == r.craft_tag
+            ) {
+                continue;
             }
-        });
-        return Some(ProcessorNeed {
-            uid: m.uid,
-            pos: m.pos,
-            recipe: r.id,
-            needs_fuel,
-            cold: is_cold(catalog, m),
-            fuel_item: catalog.coal_item,
-            missing_input,
-        });
+            if machine_is_backed_up(catalog, world, m.uid) {
+                continue;
+            }
+            let def = catalog.machine(m.kind);
+            if def.power_draw_su > 0 {
+                let net = world
+                    .networks
+                    .get(usize::from(m.network_id))
+                    .copied()
+                    .unwrap_or_default();
+                if net.overstressed || net.rpm_tier == 0 || net.supply_su < def.power_draw_su {
+                    continue;
+                }
+            }
+
+            let priority = if m.recipe == Some(r.id) {
+                0u8
+            } else if m.recipe.is_none() {
+                1u8
+            } else {
+                // Only retarget an idle processor (never interrupt an active craft
+                // or yank a recipe out from under a freshly-loaded ready input batch).
+                if m.active_craft.is_some() {
+                    continue;
+                }
+                let ready_for_current = m.recipe.is_some_and(|cur_rid| {
+                    let cur = catalog.recipe(cur_rid);
+                    cur.inputs
+                        .iter()
+                        .all(|&(iid, iq)| m.inputs.get(&iid).copied().unwrap_or(0) >= iq)
+                });
+                if ready_for_current {
+                    continue;
+                }
+                // Don't hijack a smelter/crusher into charcoal-burning or stone-sifting
+                // when the user just asked for raw mineable ore/coal.
+                if r.slug == "smelt_charcoal" || (is_raw_ore && r.slug.starts_with("sift_")) {
+                    continue;
+                }
+                2u8
+            };
+
+            let ports = m.world_ports(catalog, world.scale, world.width, world.height);
+            let has_out_belt = ports.iter().any(|&(cell, _, dir, io)| {
+                io == PortIo::Out && world.port_is_belted(cell, dir, io)
+            });
+            let has_in_belt = ports
+                .iter()
+                .any(|&(cell, _, dir, io)| io == PortIo::In && world.port_is_belted(cell, dir, io));
+
+            // Avoid retargeting a machine whose outgoing belt feeds another line if
+            // a hand-craftable alternative exists (machine-only items like copper_ingot
+            // can still retarget when no unbelted processor is available).
+            if priority == 2 && has_out_belt && has_hand_alt {
+                continue;
+            }
+
+            let key = ProcessorRank {
+                priority,
+                has_out_belt,
+                has_in_belt,
+                has_inputs: m.inputs.values().any(|&q| q > 0),
+                recipe_tier: r.tier,
+                rev_starved: std::cmp::Reverse(m.starved_ticks),
+                uid: m.uid,
+            };
+            if best.as_ref().is_none_or(|(bk, _, _)| key < *bk) {
+                best = Some((key, r, m));
+            }
+        }
     }
-    None
+
+    let (_, r, m) = best?;
+    let def = catalog.machine(m.kind);
+    let needs_fuel = def.fuel_tag && m.fuel_qty < 2 && m.fuel_ticks_left < 8;
+    let one_off = is_one_off_item(catalog, item);
+    let missing_input = r.inputs.iter().find_map(|&(in_id, iq)| {
+        let cur = m.inputs.get(&in_id).copied().unwrap_or(0);
+        if cur < iq {
+            let want = if one_off {
+                iq.saturating_sub(cur).clamp(1, POCKET_ITEMS)
+            } else {
+                iq.saturating_mul(2).clamp(4, POCKET_ITEMS)
+            };
+            Some((in_id, want))
+        } else {
+            None
+        }
+    });
+    Some(ProcessorNeed {
+        uid: m.uid,
+        pos: m.pos,
+        recipe: r.id,
+        needs_fuel,
+        cold: is_cold(catalog, m),
+        fuel_item: catalog.coal_item,
+        missing_input,
+    })
 }
 
 /// The next piece of furniture (or slot upgrade) for Isako to craft & install:

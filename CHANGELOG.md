@@ -9,6 +9,14 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-26
+
+- Fixed: Isako now retargets idle multi-recipe machines (Assembler, Mechanical
+  Press, Smelter, Crusher, Washer, Mixer) to craft what she needs instead of
+  leaving them sitting idle while hand-crafting at her workbench, and Day 1
+  builds the Mechanical Press before the Assembler rather than locking the
+  Assembler onto a Tier-2 synthetic belt recipe.
+
 ## 2026-12-25
 
 - Added: Isako reads. She builds a cheap plank bookshelf on her first evening,

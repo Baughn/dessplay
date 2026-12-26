@@ -329,7 +329,7 @@ impl MachineInstance {
                 r.inputs.iter().any(|&(req, qty)| {
                     req == item
                         && self.inputs.get(&item).copied().unwrap_or(0)
-                            < qty.saturating_mul(4).max(8)
+                            < qty.saturating_mul(2).max(4)
                 })
             }
             MachineBehavior::Storage { slots, stack_limit } => {
@@ -2728,7 +2728,7 @@ impl World {
                             let r = catalog.recipe(rid);
                             let out_room = r.outputs.iter().all(|&(oid, oq)| {
                                 m.outputs.get(&oid).copied().unwrap_or(0)
-                                    <= oq.saturating_mul(8).max(16)
+                                    <= oq.saturating_mul(4).max(8)
                             });
                             let has_in = r
                                 .inputs

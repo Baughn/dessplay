@@ -4274,6 +4274,19 @@ to `FactoryOnPlay` is staged for after v2 is battle-tested.
   Kitty image rect when pixel graphics are active), blueprint ghosts, belts,
   shafts, trees (including overhanging Spacious canopies), pond, river, and all
   ground tiles while respecting `focus_punch`.
+- **Multi-recipe processor retargeting & Day-1 Pain-ROI fix (2026-12-26, 0
+  protocol bump):**
+  Diagnosed from Baughn's live trace (`M#05 deployer_assembler` built before
+  `mechanical_press` and locked onto T2 `craft_belt_synthetic` with `stv`
+  climbing indefinitely while Isako hand-crafted crates, cogwheels, shafts, and
+  presses). Fixed the whole class in `dessplay/src/factory/brain.rs`:
+  `select_next_automation_blueprint` uses the best hand-craft alternative's
+  `hand_ticks` instead of `999` for `hand_ticks: None` alternate recipes and
+  skips one-off buildings/tools/props for initial continuous automation;
+  `find_processor_for_item` now retargets idle, powered multi-recipe processors
+  (Assembler, Press, Smelter, Crusher, Washer, Mixer) with exact batch sizing
+  and outgoing-belt safety; `Chore::Tend` skips speculative mass-production of
+  one-off machines/props/tools; Step F guards against duplicate processor spam.
 - **Phase 4+ (Future hook):** Off-screen endgame destinations via the same
   `ProjectEscrow` + `catalog.ron` + `Away` mechanism (e.g., theme park parts
   to visit with Yasako, hiking-trail benches).
