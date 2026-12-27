@@ -1157,14 +1157,16 @@ impl World {
     }
 
     /// Score a candidate top-left interior cell `pos` for a `3×2` prop in `slot`
-    /// (lower is better; `None` if out of bounds, overlapping the workbench, blocking
-    /// the hatch doorway cell, or colliding with another prop other than `exclude`).
-    pub fn score_prop_pos(
+    /// against an arbitrary `placed` map (lower is better; `None` if out of bounds,
+    /// overlapping the workbench, blocking the hatch doorway cell, or colliding with
+    /// another placed prop other than `exclude`).
+    fn score_prop_pos_against(
         &self,
         catalog: &Catalog,
         slot: LivingSlot,
         pos: Pos,
         exclude: Option<LivingSlot>,
+        placed: &BTreeMap<LivingSlot, Pos>,
     ) -> Option<i32> {
         const PROP_W: u16 = 3;
         const PROP_H: u16 = 2;
@@ -1200,7 +1202,7 @@ impl World {
             }
         }
         // Check overlap against other already-placed props.
-        for (&other_slot, &opos) in &self.living_prop_pos {
+        for (&other_slot, &opos) in placed {
             if Some(other_slot) == exclude || !self.living_props.contains_key(&other_slot) {
                 continue;
             }
@@ -1215,16 +1217,18 @@ impl World {
         }
 
         // Architectural preferences per slot (normalized `(fx_pct, fy_pct)` in `0..=100`
-        // + whether the slot strongly prefers hugging the back wall).
+        // + whether the slot strongly prefers hugging the back wall). Spaced so all 7
+        // Mezzanine Alcove props (14×5 inner) and all 8 Studio/Sanctum props fit cleanly
+        // with zero overlap and an unobstructed doorway.
         let (fx, fy, wall_slot): (i32, i32, bool) = match slot {
-            LivingSlot::Wall => (24, 0, true),
-            LivingSlot::Light => (48, 0, true),
-            LivingSlot::Books => (70, 0, true),
-            LivingSlot::Media => (90, 0, true),
-            LivingSlot::Desk => (34, 62, false),
-            LivingSlot::Bed => (74, 72, false),
-            LivingSlot::Pantry => (96, 56, false),
-            LivingSlot::Pet => (14, 92, false),
+            LivingSlot::Wall => (32, 0, true),
+            LivingSlot::Light => (60, 0, true),
+            LivingSlot::Books => (82, 0, true),
+            LivingSlot::Media => (100, 0, true),
+            LivingSlot::Pet => (0, 100, false),
+            LivingSlot::Desk => (28, 100, false),
+            LivingSlot::Bed => (72, 100, false),
+            LivingSlot::Pantry => (100, 100, false),
         };
         let span_x = i32::from(inner.w.saturating_sub(PROP_W));
         let span_y = i32::from(inner.h.saturating_sub(PROP_H));
@@ -1249,12 +1253,27 @@ impl World {
         Some(score)
     }
 
-    /// Best interior position and score for `slot` inside `zones.living`.
-    pub fn preferred_prop_pos(
+    /// Score a candidate top-left interior cell `pos` for a `3×2` prop in `slot`
+    /// (lower is better; `None` if out of bounds, overlapping the workbench, blocking
+    /// the hatch doorway cell, or colliding with another prop other than `exclude`).
+    pub fn score_prop_pos(
+        &self,
+        catalog: &Catalog,
+        slot: LivingSlot,
+        pos: Pos,
+        exclude: Option<LivingSlot>,
+    ) -> Option<i32> {
+        self.score_prop_pos_against(catalog, slot, pos, exclude, &self.living_prop_pos)
+    }
+
+    /// Best interior position and score for `slot` inside `zones.living`, evaluated
+    /// against `placed`.
+    fn preferred_prop_pos_against(
         &self,
         catalog: &Catalog,
         slot: LivingSlot,
         exclude: Option<LivingSlot>,
+        placed: &BTreeMap<LivingSlot, Pos>,
     ) -> Option<(Pos, i32)> {
         let inner = self.living_inner_rect();
         if inner.w < 3 || inner.h < 2 {
@@ -1264,7 +1283,7 @@ impl World {
         for y in inner.y..=inner.bottom().saturating_sub(2) {
             for x in inner.x..=inner.right().saturating_sub(3) {
                 let p = Pos::new(x, y);
-                if let Some(score) = self.score_prop_pos(catalog, slot, p, exclude)
+                if let Some(score) = self.score_prop_pos_against(catalog, slot, p, exclude, placed)
                     && best.is_none_or(|(bs, bp)| (score, p) < (bs, bp))
                 {
                     best = Some((score, p));
@@ -1274,31 +1293,134 @@ impl World {
         best.map(|(score, pos)| (pos, score))
     }
 
-    /// Find an installed prop that is out of place (invalid spot after resize/carve-out,
-    /// or a substantially better preferred spot is now open) so Isako can move it.
-    pub fn find_prop_to_rearrange(&self, catalog: &Catalog) -> Option<(LivingSlot, Pos, Pos)> {
-        let mut best_move: Option<(i32, LivingSlot, Pos, Pos)> = None;
-        for &slot in self.living_props.keys() {
-            let Some((target, best_score)) = self.preferred_prop_pos(catalog, slot, Some(slot))
-            else {
+    /// Best interior position and score for `slot` inside `zones.living`.
+    pub fn preferred_prop_pos(
+        &self,
+        catalog: &Catalog,
+        slot: LivingSlot,
+        exclude: Option<LivingSlot>,
+    ) -> Option<(Pos, i32)> {
+        self.preferred_prop_pos_against(catalog, slot, exclude, &self.living_prop_pos)
+    }
+
+    /// Compute a clean, globally non-overlapping target layout for all currently owned
+    /// Living Space props, independent of their current (possibly piled-up) positions.
+    pub fn ideal_living_layout(&self, catalog: &Catalog) -> BTreeMap<LivingSlot, Pos> {
+        const ORDER: [LivingSlot; 8] = [
+            LivingSlot::Wall,
+            LivingSlot::Light,
+            LivingSlot::Books,
+            LivingSlot::Media,
+            LivingSlot::Pet,
+            LivingSlot::Desk,
+            LivingSlot::Bed,
+            LivingSlot::Pantry,
+        ];
+        let mut layout = BTreeMap::new();
+        for slot in ORDER {
+            if !self.living_props.contains_key(&slot) {
                 continue;
-            };
+            }
+            if let Some((pos, _)) =
+                self.preferred_prop_pos_against(catalog, slot, Some(slot), &layout)
+            {
+                layout.insert(slot, pos);
+            }
+        }
+        layout
+    }
+
+    /// Count owned props currently sitting in an invalid/overlapping spot (e.g., stacked
+    /// on top of the workbench or another prop, blocking the hatch, or out of bounds).
+    pub fn invalid_living_prop_count(&self, catalog: &Catalog) -> usize {
+        self.living_props
+            .keys()
+            .filter(|&&slot| {
+                self.living_prop_pos.get(&slot).is_none_or(|&pos| {
+                    self.score_prop_pos(catalog, slot, pos, Some(slot))
+                        .is_none()
+                })
+            })
+            .count()
+    }
+
+    /// Find an installed prop that is out of place (invalid/overlapping spot, or away
+    /// from the clean [`Self::ideal_living_layout`]) so Isako can physically move it,
+    /// including unblocking two props that sit in each other's ideal spots.
+    pub fn find_prop_to_rearrange(&self, catalog: &Catalog) -> Option<(LivingSlot, Pos, Pos)> {
+        let ideal = self.ideal_living_layout(catalog);
+
+        // Pass 1: Move a prop directly to its ideal spot (invalid/overlapping props first,
+        // then props that are out of place or blocking another prop's ideal spot).
+        let mut best_direct: Option<(u8, i32, LivingSlot, Pos, Pos)> = None;
+        for (&slot, &target) in &ideal {
             let Some(&cur) = self.living_prop_pos.get(&slot) else {
-                return Some((slot, target, target));
+                if self
+                    .score_prop_pos(catalog, slot, target, Some(slot))
+                    .is_some()
+                {
+                    return Some((slot, target, target));
+                }
+                continue;
             };
             if cur == target {
                 continue;
             }
-            let cur_score = self.score_prop_pos(catalog, slot, cur, Some(slot));
-            let gain = match cur_score {
-                None => 10_000,
-                Some(cs) => cs - best_score,
+            let Some(target_score) = self.score_prop_pos(catalog, slot, target, Some(slot)) else {
+                continue;
             };
-            if gain >= 6 && best_move.is_none_or(|(bg, bs, _, _)| (gain, slot) > (bg, bs)) {
-                best_move = Some((gain, slot, cur, target));
+            let cur_score = self.score_prop_pos(catalog, slot, cur, Some(slot));
+            let (tier, gain) = match cur_score {
+                None => (2u8, 10_000),
+                Some(cs) => {
+                    // Check if `cur` overlaps another prop's ideal spot (making room!).
+                    let cur_rect = Rect::new(cur.x, cur.y, 3, 2);
+                    let blocking_other = ideal.iter().any(|(&os, &op)| {
+                        os != slot
+                            && cur_rect.x < op.x + 3
+                            && op.x < cur_rect.right()
+                            && cur_rect.y < op.y + 2
+                            && op.y < cur_rect.bottom()
+                    });
+                    let g = cs - target_score;
+                    if blocking_other {
+                        (1u8, g.max(100))
+                    } else if g >= 2 {
+                        (0u8, g)
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            if best_direct.is_none_or(|(bt, bg, bs, _, _)| (tier, gain, slot) > (bt, bg, bs)) {
+                best_direct = Some((tier, gain, slot, cur, target));
             }
         }
-        best_move.map(|(_, slot, from, to)| (slot, from, to))
+        if let Some((_, _, slot, from, to)) = best_direct {
+            return Some((slot, from, to));
+        }
+
+        // Pass 2: If a prop is invalid/overlapping or two props are deadlocked blocking
+        // each other's ideal spots, move one misplaced prop to any valid open tile so
+        // the next step can seat everything cleanly.
+        for (&slot, &target) in &ideal {
+            let cur = self.living_prop_pos.get(&slot).copied();
+            if cur == Some(target) {
+                continue;
+            }
+            let is_invalid =
+                cur.is_none_or(|p| self.score_prop_pos(catalog, slot, p, Some(slot)).is_none());
+            if let Some((alt, alt_score)) = self.preferred_prop_pos(catalog, slot, Some(slot))
+                && Some(alt) != cur
+            {
+                let cur_score = cur.and_then(|p| self.score_prop_pos(catalog, slot, p, Some(slot)));
+                if is_invalid || cur_score.is_none_or(|cs| cs - alt_score >= 2) {
+                    let from = cur.unwrap_or(alt);
+                    return Some((slot, from, alt));
+                }
+            }
+        }
+        None
     }
 
     /// Install `prop_id` into its `LivingSlot` at `pos` (or its preferred spot),
@@ -1994,24 +2116,55 @@ impl World {
 
     /// Environmental beauty score (`0..=100`) of Isako's Living Space based on
     /// installed props, wooden flooring coverage, and tidy arrangement.
+    ///
+    /// A messy room (bare dirt floor, piled-up/overlapping or misplaced furniture)
+    /// scores low (`< 20`) so stepping inside does not soothe her beauty drive before
+    /// she actually organises it.
     pub fn living_beauty(&self, catalog: &Catalog) -> u32 {
         let comfort: u32 = self
             .living_props
             .values()
             .map(|&p| u32::from(catalog.prop(p).comfort_pts))
             .sum();
-        let prop_pts = (comfort * 50 / 40).min(50);
+        let prop_pts = (comfort * 45 / 40).min(45);
         let planked = self.living_planks.len() as u32;
         let total_floor = planked + self.unplanked_living_count() as u32;
-        let plank_pts = (planked * 30).checked_div(total_floor).unwrap_or(0);
-        let order_pts = if self.living_props.is_empty() {
+        let plank_pts = (planked * 35).checked_div(total_floor).unwrap_or(0);
+        let plank_pct = (planked * 100).checked_div(total_floor).unwrap_or(0);
+
+        let invalid_props = self.invalid_living_prop_count(catalog) as u32;
+        let ideal = self.ideal_living_layout(catalog);
+        let misplaced_props = ideal
+            .iter()
+            .filter(|&(&slot, &target)| {
+                self.living_prop_pos.get(&slot).copied() != Some(target)
+                    && self.living_prop_pos.get(&slot).is_some_and(|&p| {
+                        self.score_prop_pos(catalog, slot, p, Some(slot)).is_some()
+                    })
+            })
+            .count() as u32;
+        let order_pts = if self.living_props.is_empty()
+            || invalid_props > 0
+            || misplaced_props > 0
+            || self.find_prop_to_rearrange(catalog).is_some()
+        {
             0
-        } else if self.find_prop_to_rearrange(catalog).is_some() {
-            5
         } else {
             20
         };
-        (prop_pts + plank_pts + order_pts).min(100)
+
+        let dirt_penalty = if total_floor > 0 && plank_pct < 50 {
+            20
+        } else if total_floor > 0 && plank_pct < 90 {
+            10
+        } else {
+            0
+        };
+        let penalty =
+            invalid_props.saturating_mul(25) + misplaced_props.saturating_mul(10) + dirt_penalty;
+        (prop_pts + plank_pts + order_pts)
+            .saturating_sub(penalty)
+            .min(100)
     }
 
     /// Whether the straight grid segment between `a` and `b` crosses any river water

@@ -16,9 +16,11 @@ Add new days at the top. Add new entries at the bottom of existing days.
   marigolds, bellflowers, and daisies. Left untended, flowers slowly spread
   onto the surrounding grass and vigorous varieties crowd out delicate ones.
 - Added: Isako has an environmental beauty drive, soothed by spending time in
-  her organised living space or beside her blooming flowerbed; working on the
-  bed and organising her alcove help directly, and when everything is already
-  in order she knows reading a book on her riverside bench will do the trick.
+  her organised living space or beside her blooming flowerbed; a messy alcove
+  (piled-up/misplaced furniture or bare dirt) no longer counts as beautiful,
+  pushing her to unstack furniture, lay floorboards, and tend the flowerbed
+  first, and once everything is in order she knows reading a book on her
+  riverside bench will do the trick.
 
 ## 2026-12-26
 

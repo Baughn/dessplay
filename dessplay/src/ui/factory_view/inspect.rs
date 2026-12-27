@@ -806,11 +806,13 @@ fn inspect_living(
         .map_or("Mezzanine Alcove", |r| r.name.as_str());
     let total_tiles = usize::from(inner.w) * usize::from(inner.h);
     let planked = sim.world.living_planks.len();
+    let living_beauty = sim.world.living_beauty(&sim.catalog);
+    let needs_rearrange = sim.world.find_prop_to_rearrange(&sim.catalog).is_some();
     if inner.contains(p) {
         if sim.world.living_planks.contains_key(&p) {
             InspectCard {
                 title: "Wooden Floorboards".to_string(),
-                badge: Some(format!("{planked}/{total_tiles}")),
+                badge: Some(format!("{planked}/{total_tiles} · {living_beauty}%")),
                 lines: vec![
                     "Warm cedar planks laid by Isako.".to_string(),
                     format!("{room_name} · Much nicer than bare dirt."),
@@ -823,20 +825,28 @@ fn inspect_living(
                 title: "Alcove Dirt Floor".to_string(),
                 badge: Some(format!("{planked}/{total_tiles} planked")),
                 lines: vec![
-                    "Bare earth floor inside her alcove.".to_string(),
-                    "She'll replace it with wooden planks once lumber flows.".to_string(),
+                    format!("Bare earth floor inside her alcove (room beauty {living_beauty}%)."),
+                    "She'll replace it with wooden planks as her beauty drive nudges her."
+                        .to_string(),
                 ],
                 anchor,
                 in_living: true,
             }
         }
     } else {
+        let state = if needs_rearrange {
+            "messy · needs rearranging"
+        } else if planked < total_tiles {
+            "unfinished floor"
+        } else {
+            "in order"
+        };
         InspectCard {
             title: room_name.to_string(),
-            badge: Some(format!("Tier {}", out.telemetry.room_tier)),
+            badge: Some(format!("T{} · {living_beauty}%", out.telemetry.room_tier)),
             lines: vec![
                 format!(
-                    "Props: {} installed · Floor: {planked}/{total_tiles} planked",
+                    "Props: {} installed · Floor: {planked}/{total_tiles} ({state})",
                     out.living_props.len()
                 ),
                 "Isako's private corner above the workshop floor.".to_string(),

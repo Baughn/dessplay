@@ -6958,9 +6958,14 @@ Rule: the v2 proposal, §4 ("The flowerbed & beauty drive").
   organic spreading, outcompeting, and weeding never violate `u64` conservation of mass.
 - **Environmental beauty drive (`Whims::beauty_need`).** Rises slowly on the plain
   factory floor and drains automatically while Isako is inside her organised living space
-  (scored by props, wooden planks, and tidy placement) or beside her blooming flowerbed
-  on the same bank (line-of-sight water check keeps the factory bank at 0). Actively
-  tending the bed (`Chore::Garden`) and organising her alcove (`Furnish`, `Flooring`,
-  `Rearrange`) also give direct relief; when the bed is already in order, `Chore::Read`
+  (scored by props, wooden planks, and tidy placement — with heavy penalties for
+  overlapping/stacked props, misplaced furniture, and bare dirt so a messy alcove scores
+  `< 20` and never prematurely soothes beauty) or beside her blooming flowerbed on the
+  same bank (line-of-sight water check keeps the factory bank at 0). `ideal_living_layout`
+  and deadlock-free `find_prop_to_rearrange` ensure all 7 Mezzanine Alcove props and all
+  8 Studio/Sanctum props fit with zero overlaps and can unstack/unblock any cluttered
+  existing save. Actively tending the bed (`Chore::Garden`) and organising her alcove
+  (`Furnish`, `Flooring`, `Rearrange`, plus `Tidy` for floor litter) get strong beauty
+  urgency and direct relief; once her alcove and flowerbed are in order, `Chore::Read`
   (and `pick_seat`) knows that sitting on the bench beside the blooming bed with a book
   will fulfill her beauty drive.

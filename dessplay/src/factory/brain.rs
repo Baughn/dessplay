@@ -1568,24 +1568,37 @@ impl Brain {
         let bed_work = world.flowerbed_work();
         let bed_in_order = world.has_flowerbed() && bed_work.is_none() && bed_beauty >= 30;
         let has_market = has("trade_post") || has("slipstream_depot");
+        let mut has_beauty_work = false;
 
         if has("mechanical_press") && next_living_prop(catalog, world, &self.workers).is_some() {
-            chores.push((Chore::Furnish, 700 + beauty / 2));
+            chores.push((Chore::Furnish, 700 + (beauty * 3) / 4));
+            has_beauty_work = true;
         }
         if world.find_prop_to_rearrange(catalog).is_some() {
-            chores.push((Chore::Rearrange, 620 + beauty / 2));
+            let invalid_bonus = if world.invalid_living_prop_count(catalog) > 0 {
+                300
+            } else {
+                0
+            };
+            chores.push((Chore::Rearrange, 620 + invalid_bonus + (beauty * 3) / 4));
+            has_beauty_work = true;
         }
         let unplanked = world.unplanked_living_count();
-        if has("mechanical_press") && has("deployer_assembler") && unplanked > 0 {
+        if has("mechanical_press") && unplanked > 0 {
             let planks =
                 total_available_stock(catalog, world, &self.workers, catalog.wood_plank_item);
             let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
-            if planks >= 4 || (has("sawmill") && logs >= 4) || logs >= 8 {
+            let ready_normally = has("deployer_assembler")
+                && (planks >= 4 || (has("sawmill") && logs >= 4) || logs >= 8);
+            let ready_for_beauty =
+                beauty >= 300 && (planks >= 1 || logs >= 2 || world.find_mature_tree().is_some());
+            if ready_normally || ready_for_beauty {
                 let laid = world.living_planks.len() as u64;
                 chores.push((
                     Chore::Flooring,
-                    diminishing(640, 32, laid).max(240) + beauty / 2,
+                    diminishing(640, 32, laid).max(300) + (beauty * 3) / 4,
                 ));
+                has_beauty_work = true;
             }
         }
         if let Some(work) = bed_work {
@@ -1598,6 +1611,7 @@ impl Brain {
             if can_do {
                 let messiness = 100u64.saturating_sub(bed_beauty) * 2;
                 chores.push((Chore::Garden, 220 + messiness + (beauty * 3) / 4));
+                has_beauty_work = true;
             }
         }
         let trees = world.tree_count() as u64;
@@ -1638,7 +1652,12 @@ impl Brain {
             .unwrap_or(0);
         let nagging = cold.saturating_sub(PATIENCE_TICKS).min(8_000);
         chores.push((Chore::Tend, 250 + nagging));
-        chores.push((Chore::Tidy, 100));
+        let tidy_bonus = if world.litter().next().is_some() {
+            beauty / 2
+        } else {
+            0
+        };
+        chores.push((Chore::Tidy, 100 + tidy_bonus));
         if world.find_swim_water_tile().is_some() {
             chores.push((Chore::Swim, 320));
         }
@@ -1667,10 +1686,11 @@ impl Brain {
         if let Some(seat_beauty) = best_seat_beauty {
             if space > 0 && (unread || full) {
                 // A new one is more fun than one she knows; reading beside a tidy
-                // blooming flowerbed also fulfills her beauty drive.
+                // blooming flowerbed also fulfills her beauty drive once her living
+                // space and flowerbed are already in order.
                 let base = if unread { 420 } else { 280 };
                 let beauty_bonus = if seat_beauty >= 30 {
-                    if bed_in_order {
+                    if bed_in_order && !has_beauty_work {
                         (beauty * seat_beauty) / 90
                     } else {
                         (beauty * seat_beauty) / 250
@@ -1680,14 +1700,14 @@ impl Brain {
                 };
                 chores.push((Chore::Read, base + beauty_bonus));
             }
-            let daydream_bonus = if seat_beauty >= 30 && bed_in_order {
+            let daydream_bonus = if seat_beauty >= 30 && bed_in_order && !has_beauty_work {
                 (beauty * seat_beauty) / 220
             } else {
                 0
             };
             chores.push((Chore::Daydream, 270 + daydream_bonus));
         }
-        let loaf_bonus = if living_beauty >= 30 && world.find_prop_to_rearrange(catalog).is_none() {
+        let loaf_bonus = if living_beauty >= 30 && !has_beauty_work {
             (beauty * living_beauty) / 200
         } else {
             0
@@ -1983,7 +2003,6 @@ impl Brain {
             ticks_left: 3,
         });
         w.stack.push(Task::MoveTo(walk_from));
-        self.whims.under_way = false;
         true
     }
 

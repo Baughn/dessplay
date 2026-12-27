@@ -6862,3 +6862,169 @@ fn flowerbed_and_beauty_drive_persist_across_save_roundtrip() -> Result<(), Stri
     assert_eq!(restored.brain.whims.beauty_need, 642);
     Ok(())
 }
+
+/// A messy Living Space (piled-up overlapping props on the workbench + bare dirt floor)
+/// scores low beauty (does NOT soothe her beauty drive just by walking inside!), and the
+/// beauty drive pushes Isako to actually rearrange every overlapping prop into a clean
+/// non-overlapping layout and lay wooden floorboards — even if her flowerbed outside is
+/// already blooming and in order!
+#[test]
+fn beauty_drive_fixes_giant_mess_in_living_space() -> Result<(), String> {
+    use crate::factory::catalog::LivingSlot;
+    use crate::factory::terrain::GroundTile;
+    use crate::factory::world::{FlowerSpecies, Pos, SurfaceTile};
+
+    let mut sim = riverside(78, 34)?;
+    // Give her a running T1 workshop so she's not in Day-1 zero-machine bootstrap.
+    for (idx, slug) in [
+        "trade_post",
+        "burner_smelter",
+        "storage_crate",
+        "windmill",
+        "mechanical_press",
+        "deployer_assembler",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = sim.catalog.machine_id(slug).ok_or(slug)?;
+        let item = sim.catalog.machine(mid).item;
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += 1;
+        let pos = Pos::new(
+            sim.world.zones.production.x + 1 + (idx as u16 % 3) * 7,
+            sim.world.zones.production.y + 1 + (idx as u16 / 3) * 5,
+        );
+        sim.world
+            .place_machine_raw(&sim.catalog, mid, pos, None, None)
+            .ok_or_else(|| format!("place {slug}"))?;
+    }
+    sim.world.ghosts.clear();
+    sim.world.kinetic_ghosts.clear();
+
+    // Put a neat blooming flowerbed + bench + book outside too — her messy alcove must
+    // still take priority over wandering off to read!
+    let bench = sim.catalog.bench_item;
+    *sim.world.ledger.recipe_out.entry(bench).or_insert(0) += 1;
+    let spot = *sim
+        .world
+        .bench_spots()
+        .first()
+        .ok_or("no room for a bench")?;
+    assert!(sim.world.place_bench(spot, bench));
+    sim.world.ensure_flowerbed();
+    for y in 1..sim.world.height {
+        for x in 0..sim.world.width {
+            let p = Pos::new(x, y);
+            if sim.world.cell(p).map(|c| c.ground) == Some(GroundTile::Flowerbed)
+                && let Some(c) = sim.world.cell_mut(p)
+            {
+                c.surface = SurfaceTile::Flower {
+                    species: FlowerSpecies::ALL[usize::from(x + y) % FlowerSpecies::ALL.len()],
+                    stage: 2,
+                    grow_ticks: 0,
+                };
+            }
+        }
+    }
+
+    // Create a genuine giant mess in her 16×7 Mezzanine Alcove:
+    // 7 props installed, several piled right on top of the workbench `(inner.x, inner.y)`,
+    // others blocking each other's ideal spots, and 100% bare dirt floor!
+    let inner = sim.world.living_inner_rect();
+    for slug in [
+        "crate_planning_table",
+        "bedroll_pallet",
+        "coal_oil_lamp",
+        "corner_provision_stack",
+        "chalk_wallboard",
+        "plank_bookshelf",
+        "folded_rag",
+    ] {
+        let pid = sim.catalog.prop_id(slug).ok_or(slug)?;
+        let prop = sim.catalog.prop(pid);
+        *sim.world.ledger.recipe_out.entry(prop.item).or_insert(0) += 1;
+        sim.world.living_props.insert(prop.slot, pid);
+    }
+    // Pile Desk, Pantry, Wall, and Light onto `(inner.x, inner.y)` (overlapping the workbench!),
+    // and stick Bed/Books/Pet in awkward blocking spots.
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Desk, Pos::new(inner.x, inner.y));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Pantry, Pos::new(inner.x, inner.y));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Wall, Pos::new(inner.x, inner.y));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Light, Pos::new(inner.x + 6, inner.y));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Books, Pos::new(inner.x + 9, inner.y));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Bed, Pos::new(inner.x + 9, inner.y + 3));
+    sim.world
+        .living_prop_pos
+        .insert(LivingSlot::Pet, Pos::new(inner.x + 1, inner.y + 3));
+
+    // A giant mess must NOT be considered beautiful!
+    assert!(
+        sim.world.living_beauty(&sim.catalog) < 20,
+        "a piled-up bare-dirt living space must not soothe beauty (got {})",
+        sim.world.living_beauty(&sim.catalog)
+    );
+    assert!(
+        sim.world.invalid_living_prop_count(&sim.catalog) >= 3,
+        "expected stacked props to be flagged invalid"
+    );
+    // All 7 props must fit in the clean ideal layout with zero overlaps.
+    let ideal = sim.world.ideal_living_layout(&sim.catalog);
+    assert_eq!(
+        ideal.len(),
+        7,
+        "all 7 Mezzanine Alcove props must have valid non-overlapping ideal spots: {ideal:?}"
+    );
+
+    // Give her planks + an unread book + high beauty need.
+    let plank = sim.catalog.wood_plank_item;
+    let book = sim.catalog.book_item;
+    hand(&mut sim, plank, 80);
+    hand(&mut sim, book, 1);
+    sim.brain.whims.beauty_need = 950;
+
+    for _ in 0..4_000 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.world.invalid_living_prop_count(&sim.catalog) == 0
+            && sim.world.find_prop_to_rearrange(&sim.catalog).is_none()
+            && sim.world.living_planks.len() >= 20
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        sim.world.invalid_living_prop_count(&sim.catalog),
+        0,
+        "Isako must unstack every overlapping/invalid prop in her alcove (pos={:?})",
+        sim.world.living_prop_pos
+    );
+    assert!(
+        sim.world.find_prop_to_rearrange(&sim.catalog).is_none(),
+        "Isako must finish rearranging all misplaced props (pos={:?})",
+        sim.world.living_prop_pos
+    );
+    assert!(
+        sim.world.living_planks.len() >= 20,
+        "beauty drive should push Isako to lay wooden floorboards over bare dirt (laid={})",
+        sim.world.living_planks.len()
+    );
+    assert!(
+        sim.world.living_beauty(&sim.catalog) >= 40,
+        "cleaning up the alcove must substantially raise living_beauty (got {})",
+        sim.world.living_beauty(&sim.catalog)
+    );
+    Ok(())
+}
