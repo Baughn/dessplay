@@ -227,19 +227,21 @@ pub fn plan_blueprint(
     if let Some(bl) = world.zones.hud {
         mark_rect(&mut blocked, w, h, bl);
     }
-    // Natural unbuildable surface obstacles (river water, rocks, bridges) block surface belts.
+    // Natural unbuildable surface obstacles (river water, rocks, bridges, flowerbed) block surface belts.
     for y in 0..h {
         for x in 0..w {
-            if matches!(
-                world.cell(Pos::new(x, y)).map(|c| c.surface),
-                Some(
-                    SurfaceTile::Water
-                        | SurfaceTile::Pond { .. }
-                        | SurfaceTile::Rock { .. }
-                        | SurfaceTile::Bench { .. }
-                        | SurfaceTile::Bridge { .. }
-                )
-            ) {
+            if let Some(cell) = world.cell(Pos::new(x, y))
+                && (cell.ground == crate::factory::terrain::GroundTile::Flowerbed
+                    || matches!(
+                        cell.surface,
+                        SurfaceTile::Water
+                            | SurfaceTile::Pond { .. }
+                            | SurfaceTile::Rock { .. }
+                            | SurfaceTile::Bench { .. }
+                            | SurfaceTile::Bridge { .. }
+                            | SurfaceTile::Flower { .. }
+                    ))
+            {
                 blocked[usize::from(y) * usize::from(w) + usize::from(x)] = true;
             }
         }

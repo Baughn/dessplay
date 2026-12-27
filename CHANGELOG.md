@@ -9,6 +9,17 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2026-12-27
+
+- Added: Isako now tends a flowerbed on the southwest side of the river across
+  her bridge, buying cheap flower seeds at the Trade Post to plant cosmos,
+  marigolds, bellflowers, and daisies. Left untended, flowers slowly spread
+  onto the surrounding grass and vigorous varieties crowd out delicate ones.
+- Added: Isako has an environmental beauty drive, soothed by spending time in
+  her organised living space or beside her blooming flowerbed; working on the
+  bed and organising her alcove help directly, and when everything is already
+  in order she knows reading a book on her riverside bench will do the trick.
+
 ## 2026-12-26
 
 - Fixed: Isako now retargets idle multi-recipe machines (Assembler, Mechanical

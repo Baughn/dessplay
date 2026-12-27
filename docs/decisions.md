@@ -6940,3 +6940,27 @@ Rule: the v2 proposal, §4 ("What Isako can carry" & processor batching).
   saves) and `machine_is_backed_up` checks the active recipe's outputs rather than
   `tree_seed` byproducts. Belt scooping leads moving items downstream instead of chasing
   them from behind.
+
+## Isako's riverside flowerbed and environmental beauty drive (2026-12-27)
+
+Rule: the v2 proposal, §4 ("The flowerbed & beauty drive").
+
+- **Southwest-bank flowerbed + slow competition ecology.** Once Isako bridges the river,
+  `World::ensure_flowerbed` lays out a tilled `GroundTile::Flowerbed` patch on the far
+  (southwest) bank beside her bench without blocking the bench, its seat, or the path.
+  Four species (`Cosmos`, `Marigold`, `Bellflower`, `Daisy`) grow through sprout -> bud
+  -> bloom and, when left untended, slowly spread into bare bed tiles, spill strays up
+  to 2 tiles onto adjacent far-bank grass (never across water), and let vigorous varieties
+  (`Daisy`, `Cosmos`, `Marigold`) gradually crowd out delicate `Bellflower`s.
+- **Single cheap `flower_seed` item (`4 scrip -> 4 seeds`, `tradeable: false`).** Keeps
+  Isako's 4-kind pocket limit and 8-slot crates clean while sowing whichever variety is
+  rarest/missing in the bed; consumed into `ledger.consumed_provisions` on planting so
+  organic spreading, outcompeting, and weeding never violate `u64` conservation of mass.
+- **Environmental beauty drive (`Whims::beauty_need`).** Rises slowly on the plain
+  factory floor and drains automatically while Isako is inside her organised living space
+  (scored by props, wooden planks, and tidy placement) or beside her blooming flowerbed
+  on the same bank (line-of-sight water check keeps the factory bank at 0). Actively
+  tending the bed (`Chore::Garden`) and organising her alcove (`Furnish`, `Flooring`,
+  `Rearrange`) also give direct relief; when the bed is already in order, `Chore::Read`
+  (and `pick_seat`) knows that sitting on the bench beside the blooming bed with a book
+  will fulfill her beauty drive.

@@ -142,6 +142,7 @@
         (slug: "credit_scrip", name: "Slipstream Scrip", glyph: 'c', code: 'e', color: "bright_gold", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         // Kept off the market: she would sell her library.
         (slug: "book", name: "Book", glyph: '=', code: 'B', color: "rust", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
+        (slug: "flower_seed", name: "Flower Seeds", glyph: ',', code: 's', color: "mint", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         (slug: "fishing_rod", name: "Fishing Rod", glyph: '/', code: 'r', color: "ochre", tier: 1, export_value: 0, fuel_ticks: 0, placeable: None, provision: None, tradeable: false),
         (slug: "canned_coffee", name: "Canned Coffee", glyph: '▄', code: 'k', color: "ember", tier: 2, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 38, duration_ticks: 1200, mojo_boost: false, req_prop: None)), tradeable: false),
         (slug: "pour_over_tea", name: "Pour-Over Tea", glyph: '▄', code: 'y', color: "teal", tier: 3, export_value: 0, fuel_ticks: 0, placeable: None, provision: Some((focus_bonus_q8: 64, duration_ticks: 1920, mojo_boost: false, req_prop: Some("brass_kettle_bar"))), tradeable: false),
@@ -623,6 +624,7 @@
         (slug: "buy_leather", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("leather", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
         (slug: "buy_sail_cloth", craft_tag: "trade", inputs: [("credit_scrip", 16)], outputs: [("sail_cloth", 2)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
         (slug: "buy_book", craft_tag: "trade", inputs: [("credit_scrip", 20)], outputs: [("book", 1)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
+        (slug: "buy_flower_seeds", craft_tag: "trade", inputs: [("credit_scrip", 4)], outputs: [("flower_seed", 4)], hand_ticks: Some(4), machine_ticks: 4, tier: 1),
         (slug: "buy_wood_emergency", craft_tag: "trade", inputs: [("credit_scrip", 12)], outputs: [("wood_log", 4)], hand_ticks: Some(6), machine_ticks: 4, tier: 1),
 
         // --- Smelting & Washing (Machine-only -> forces Burner Smelter #1) ---
@@ -918,6 +920,12 @@
             "Better in the corner.",
             "More room now. Moving this over here.",
             "That fits the alcove much better.",
+        ]),
+        (event: Gardening, lines: [
+            "Tucked some flower seeds into the bed.",
+            "Pulled the strays back off the grass.",
+            "Thinning the daisies before they take over everything.",
+            "Nice and tidy. Worth crossing the bridge for.",
         ]),
     ],
 )

@@ -108,8 +108,104 @@ pub const MAX_FLOOR_PILES: usize = 8;
 /// Growth ticks per Timber Grove tree stage (`0 -> 1 -> 2` = `120` ticks = `30s`).
 pub const TREE_STAGE_TICKS: u16 = 60;
 
+/// Growth ticks per flower stage (`0` sprout -> `1` bud -> `2` bloom = `240` ticks = `1 min`).
+pub const FLOWER_STAGE_TICKS: u16 = 120;
+
+/// How often mature flowers roll to slowly spread or outcompete neighbours (`60` ticks = `15s`).
+pub const FLOWER_ECOLOGY_INTERVAL: u64 = 60;
+
 /// How many cells wide a bench is.
 pub const BENCH_WIDTH: u16 = 4;
+
+/// Cultivated flower varieties growing in (and occasionally escaping) Isako's flowerbed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FlowerSpecies {
+    /// Rose-pink cosmos: lively spreader that loves to spill over the bed edge.
+    Cosmos,
+    /// Warm amber marigold: hardy, steady garden bloom.
+    Marigold,
+    /// Delicate periwinkle bellflower: slow grower, easily crowded out if unmaintained.
+    Bellflower,
+    /// Ivory-white daisy: vigorous spreader that slowly outcompetes neighbours if untended.
+    Daisy,
+}
+
+impl FlowerSpecies {
+    /// Every flower variety in canonical order.
+    pub const ALL: [Self; 4] = [Self::Cosmos, Self::Marigold, Self::Bellflower, Self::Daisy];
+
+    /// Display name for inspection cards and logs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cosmos => "Cosmos",
+            Self::Marigold => "Marigold",
+            Self::Bellflower => "Bellflower",
+            Self::Daisy => "Daisy",
+        }
+    }
+
+    /// Competitive vigor (`1` = delicate, `3` = vigorous spreader).
+    pub const fn vigor(self) -> u8 {
+        match self {
+            Self::Bellflower => 1,
+            Self::Marigold | Self::Cosmos => 2,
+            Self::Daisy => 3,
+        }
+    }
+
+    /// Expected number of [`FLOWER_ECOLOGY_INTERVAL`] checks between spread attempts
+    /// for one mature bloom (lower = spreads faster; tuned for slow watch-party drift).
+    pub const fn spread_period(self) -> u64 {
+        match self {
+            Self::Daisy => 54,
+            Self::Cosmos => 72,
+            Self::Marigold => 84,
+            Self::Bellflower => 144,
+        }
+    }
+
+    /// Dense array index (`0..4`).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Cosmos => 0,
+            Self::Marigold => 1,
+            Self::Bellflower => 2,
+            Self::Daisy => 3,
+        }
+    }
+}
+
+/// Next maintenance step needed to bring the riverside flowerbed into order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowerbedAction {
+    /// Pull a stray flower that escaped outside the tilled flowerbed.
+    Weed(Pos),
+    /// Sow a seed of `FlowerSpecies` into bare tilled flowerbed soil.
+    Plant(Pos, FlowerSpecies),
+    /// Thin out an overcrowded dominant species inside the bed to make room for variety.
+    Thin(Pos),
+}
+
+/// Summary of the riverside flowerbed's current state (for beauty scoring & inspection).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowerbedSummary {
+    /// Total tilled `GroundTile::Flowerbed` cells.
+    pub bed_tiles: u16,
+    /// Tilled bed cells currently occupied by a flower.
+    pub planted: u16,
+    /// Tilled bed cells currently in full bloom (`stage == 2`).
+    pub blooming: u16,
+    /// Distinct [`FlowerSpecies`] present inside the bed (`0..=4`).
+    pub species_count: u8,
+    /// Per-species counts inside the bed (indexed by [`FlowerSpecies::index`]).
+    pub by_species: [u16; 4],
+    /// Escaped stray flowers growing outside the tilled bed.
+    pub strays: u16,
+    /// True when one species crowds out more than 55% of a `>= 4`-tile bed.
+    pub overcrowded: bool,
+    /// Overall environmental beauty score (`0..=100`).
+    pub beauty: u32,
+}
 
 /// Surface layer tile (machines, belts, splitters, tunnels, floor piles, trees).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +309,16 @@ pub enum SurfaceTile {
     Bridge {
         /// Backing item ID (`wood_bridge`) for exact 1:1 conservation.
         backing_item: ItemId,
+    },
+    /// Cultivated flower (walkable; sown from consumed `flower_seed`s, slowly spreads
+    /// and outcompetes neighbours when unmaintained).
+    Flower {
+        /// Botanical variety.
+        species: FlowerSpecies,
+        /// Growth stage (`0` = sprout, `1` = bud, `2` = full bloom).
+        stage: u8,
+        /// Ticks accumulated toward next growth stage (`0..FLOWER_STAGE_TICKS`).
+        grow_ticks: u16,
     },
 }
 
@@ -1484,6 +1590,7 @@ impl World {
                                     | SurfaceTile::Path
                                     | SurfaceTile::Bench { .. }
                                     | SurfaceTile::Bridge { .. }
+                                    | SurfaceTile::Flower { .. }
                             )
                         ) && self.zones.hud.is_none_or(|bl| !bl.contains(adj))
                     })
@@ -1593,6 +1700,7 @@ impl World {
     fn may_landscape(&self, p: Pos) -> bool {
         let (w, h) = self.active_bounds();
         self.is_open(p)
+            && self.cell(p).map(|c| c.ground) != Some(GroundTile::Flowerbed)
             && p.x < w
             && (1..h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H)).contains(&p.y)
             && !self.zones.living.contains(p)
@@ -1662,6 +1770,7 @@ impl World {
                         | SurfaceTile::Path
                         | SurfaceTile::Bush
                         | SurfaceTile::Bench { .. }
+                        | SurfaceTile::Flower { .. }
                 )
             )
     }
@@ -1712,6 +1821,521 @@ impl World {
             .values()
             .map(|&p| u32::from(catalog.prop(p).books))
             .sum()
+    }
+
+    /// True if any tilled flowerbed tiles exist on the map.
+    pub fn has_flowerbed(&self) -> bool {
+        self.cells.iter().any(|c| c.ground == GroundTile::Flowerbed)
+    }
+
+    /// Lay out Isako's tilled flowerbed on the southwest side of the river (once the
+    /// bridge is finished), beside her bench without blocking the bench, its seat, or
+    /// the bridge path. Idempotent across resizes and existing saves.
+    pub fn ensure_flowerbed(&mut self) {
+        if self.has_flowerbed() {
+            return;
+        }
+        let Some((_, far)) = self.bridge_ends() else {
+            return;
+        };
+        let far_bank = self.out_of_reach(false);
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
+
+        // Locate existing bench (or reserve the first candidate spot so we never block it).
+        let existing_bench = (1..bottom.min(self.height)).find_map(|y| {
+            (0..eff_w.min(self.width)).find_map(|x| {
+                let p = Pos::new(x, y);
+                matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Bench { part: 0, .. })
+                )
+                .then_some(p)
+            })
+        });
+        let reserved_bench = existing_bench.or_else(|| self.bench_spots().first().copied());
+        let anchor = reserved_bench
+            .map(|b| Pos::new(b.x.saturating_add(BENCH_WIDTH / 2), b.y))
+            .unwrap_or(far);
+
+        let is_reserved_bench = |p: Pos| {
+            reserved_bench.is_some_and(|b| {
+                (b.x..b.x.saturating_add(BENCH_WIDTH)).contains(&p.x)
+                    && (b.y.saturating_sub(1)..=b.y).contains(&p.y)
+            })
+        };
+        let tile_ok = |p: Pos| -> bool {
+            far_bank.contains(p)
+                && p != far
+                && self.may_landscape(p)
+                && !is_reserved_bench(p)
+                && !matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Path | SurfaceTile::Bench { .. })
+                )
+        };
+
+        // Try tidy rectangular plots nearest the bench first: 4×3 (12), 5×2 (10), 4×2 (8), 3×2 (6).
+        let mut chosen: Vec<Pos> = Vec::new();
+        for (bw, bh) in [(4u16, 3u16), (5, 2), (4, 2), (3, 2)] {
+            let mut best: Option<(u16, Pos)> = None;
+            for y in 1..bottom.saturating_sub(bh).saturating_add(1) {
+                for x in 0..eff_w.saturating_sub(bw).saturating_add(1) {
+                    let all_ok =
+                        (0..bh).all(|dy| (0..bw).all(|dx| tile_ok(Pos::new(x + dx, y + dy))));
+                    if !all_ok {
+                        continue;
+                    }
+                    let center = Pos::new(x + bw / 2, y + bh / 2);
+                    let dist = center.manhattan(anchor);
+                    let origin = Pos::new(x, y);
+                    if best.is_none_or(|(bd, bp)| (dist, origin) < (bd, bp)) {
+                        best = Some((dist, origin));
+                    }
+                }
+            }
+            if let Some((_, origin)) = best {
+                for dy in 0..bh {
+                    for dx in 0..bw {
+                        chosen.push(Pos::new(origin.x + dx, origin.y + dy));
+                    }
+                }
+                break;
+            }
+        }
+
+        // Compact-terminal fallback: grow a contiguous 4..=8-tile patch on the far bank.
+        if chosen.is_empty() {
+            let start = (1..bottom.min(self.height))
+                .flat_map(|y| (0..eff_w.min(self.width)).map(move |x| Pos::new(x, y)))
+                .filter(|&p| tile_ok(p))
+                .min_by_key(|&p| (p.manhattan(anchor), p));
+            if let Some(seed) = start {
+                let mut queue = VecDeque::from([seed]);
+                let mut seen = BTreeSet::from([seed]);
+                while let Some(cur) = queue.pop_front() {
+                    chosen.push(cur);
+                    if chosen.len() >= 8 {
+                        break;
+                    }
+                    for dir in Dir::ALL {
+                        if let Some(nxt) = cur.step(dir, self.width, self.height)
+                            && !seen.contains(&nxt)
+                            && tile_ok(nxt)
+                        {
+                            seen.insert(nxt);
+                            queue.push_back(nxt);
+                        }
+                    }
+                }
+                if chosen.len() < 4 {
+                    return;
+                }
+            }
+        }
+
+        for p in chosen {
+            if let Some(c) = self.cell_mut(p) {
+                c.ground = GroundTile::Flowerbed;
+                c.surface = SurfaceTile::Empty;
+            }
+        }
+    }
+
+    /// Summarize the riverside flowerbed's coverage, species diversity, stray escapes,
+    /// overcrowding, and overall environmental beauty (`0..=100`).
+    pub fn flowerbed_summary(&self) -> FlowerbedSummary {
+        let mut summary = FlowerbedSummary::default();
+        let mut growth_sum: u32 = 0;
+        for c in &self.cells {
+            if c.ground == GroundTile::Flowerbed {
+                summary.bed_tiles = summary.bed_tiles.saturating_add(1);
+                if let SurfaceTile::Flower { species, stage, .. } = c.surface {
+                    summary.planted = summary.planted.saturating_add(1);
+                    if stage >= 2 {
+                        summary.blooming = summary.blooming.saturating_add(1);
+                    }
+                    growth_sum += u32::from(stage) + 1;
+                    summary.by_species[species.index()] =
+                        summary.by_species[species.index()].saturating_add(1);
+                }
+            } else if matches!(c.surface, SurfaceTile::Flower { .. }) {
+                summary.strays = summary.strays.saturating_add(1);
+            }
+        }
+        if summary.bed_tiles == 0 {
+            return summary;
+        }
+        summary.species_count = summary.by_species.iter().filter(|&&n| n > 0).count() as u8;
+        let max_sp = summary.by_species.iter().copied().max().unwrap_or(0);
+        summary.overcrowded = summary.bed_tiles >= 4
+            && u32::from(max_sp) * 100 > u32::from(summary.bed_tiles) * 55
+            && max_sp >= 3;
+
+        let growth_pts = (growth_sum * 50) / (u32::from(summary.bed_tiles) * 3);
+        let diversity_pts = u32::from(summary.species_count) * 10;
+        let neat_pts = if summary.strays == 0 && !summary.overcrowded && summary.planted > 0 {
+            10
+        } else {
+            0
+        };
+        let penalty =
+            u32::from(summary.strays).saturating_mul(4) + if summary.overcrowded { 12 } else { 0 };
+        summary.beauty = (growth_pts + diversity_pts + neat_pts)
+            .saturating_sub(penalty)
+            .min(100);
+        summary
+    }
+
+    /// Environmental beauty score (`0..=100`) of the riverside flowerbed.
+    pub fn flowerbed_beauty(&self) -> u32 {
+        self.flowerbed_summary().beauty
+    }
+
+    /// Environmental beauty score (`0..=100`) of Isako's Living Space based on
+    /// installed props, wooden flooring coverage, and tidy arrangement.
+    pub fn living_beauty(&self, catalog: &Catalog) -> u32 {
+        let comfort: u32 = self
+            .living_props
+            .values()
+            .map(|&p| u32::from(catalog.prop(p).comfort_pts))
+            .sum();
+        let prop_pts = (comfort * 50 / 40).min(50);
+        let planked = self.living_planks.len() as u32;
+        let total_floor = planked + self.unplanked_living_count() as u32;
+        let plank_pts = (planked * 30).checked_div(total_floor).unwrap_or(0);
+        let order_pts = if self.living_props.is_empty() {
+            0
+        } else if self.find_prop_to_rearrange(catalog).is_some() {
+            5
+        } else {
+            20
+        };
+        (prop_pts + plank_pts + order_pts).min(100)
+    }
+
+    /// Whether the straight grid segment between `a` and `b` crosses any river water
+    /// or bridge tile (so standing on the factory bank never counts as beside the
+    /// southwest flowerbed).
+    fn line_hits_water(&self, a: Pos, b: Pos) -> bool {
+        let mut x0 = i32::from(a.x);
+        let mut y0 = i32::from(a.y);
+        let x1 = i32::from(b.x);
+        let y1 = i32::from(b.y);
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            if let Some(c) = self.cell(Pos::new(x0 as u16, y0 as u16))
+                && matches!(c.surface, SurfaceTile::Water | SurfaceTile::Bridge { .. })
+            {
+                return true;
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+        false
+    }
+
+    /// True if `pos` is in or right beside the riverside flowerbed on the same bank
+    /// (covering the bed itself and the riverside bench next to it).
+    pub fn is_near_flowerbed(&self, pos: Pos) -> bool {
+        if self.cell(pos).map(|c| c.ground) == Some(GroundTile::Flowerbed) {
+            return true;
+        }
+        let x_lo = pos.x.saturating_sub(7);
+        let x_hi = pos.x.saturating_add(7).min(self.width.saturating_sub(1));
+        let y_lo = pos.y.saturating_sub(7).max(1);
+        let y_hi = pos.y.saturating_add(7).min(self.height.saturating_sub(1));
+        for y in y_lo..=y_hi {
+            for x in x_lo..=x_hi {
+                let b = Pos::new(x, y);
+                if b.manhattan(pos) <= 7
+                    && self.cell(b).map(|c| c.ground) == Some(GroundTile::Flowerbed)
+                    && !self.line_hits_water(pos, b)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Environmental beauty (`0..=100`) experienced by standing or sitting at `pos`.
+    pub fn beauty_at(&self, catalog: &Catalog, pos: Pos) -> u32 {
+        if self.zones.living.contains(pos) {
+            self.living_beauty(catalog)
+        } else if self.is_near_flowerbed(pos) {
+            self.flowerbed_beauty()
+        } else {
+            0
+        }
+    }
+
+    /// Next maintenance task needed in the reachable flowerbed, or `None` when the bed
+    /// is in order (no escaped strays, no bare soil, and balanced variety).
+    pub fn flowerbed_work(&self) -> Option<FlowerbedAction> {
+        let cut_off = self.cut_off();
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
+
+        let mut strays: Vec<Pos> = Vec::new();
+        let mut bed_empty: Vec<Pos> = Vec::new();
+        let mut bed_flowers: Vec<(Pos, FlowerSpecies)> = Vec::new();
+        let mut by_species = [0u16; 4];
+
+        for y in 1..bottom.min(self.height) {
+            for x in 0..eff_w.min(self.width) {
+                let p = Pos::new(x, y);
+                if cut_off.contains(p) {
+                    continue;
+                }
+                let Some(c) = self.cell(p) else {
+                    continue;
+                };
+                if c.ground == GroundTile::Flowerbed {
+                    match c.surface {
+                        SurfaceTile::Empty => bed_empty.push(p),
+                        SurfaceTile::Flower { species, .. } => {
+                            bed_flowers.push((p, species));
+                            by_species[species.index()] += 1;
+                        }
+                        _ => {}
+                    }
+                } else if matches!(c.surface, SurfaceTile::Flower { .. }) {
+                    strays.push(p);
+                }
+            }
+        }
+
+        let bed_total = bed_empty.len() + bed_flowers.len();
+        if bed_total == 0 {
+            return None;
+        }
+
+        // 1. Pull stray escaped flowers off the surrounding grass first.
+        if let Some(&pos) = strays.first() {
+            return Some(FlowerbedAction::Weed(pos));
+        }
+
+        // 2. Sow bare soil inside the bed, preferring the rarest/missing variety.
+        if let Some(&pos) = bed_empty.first() {
+            let offset = usize::from(pos.x.wrapping_add(pos.y)) % FlowerSpecies::ALL.len();
+            let chosen = FlowerSpecies::ALL
+                .into_iter()
+                .enumerate()
+                .min_by_key(|&(idx, sp)| {
+                    (
+                        by_species[sp.index()],
+                        (idx + FlowerSpecies::ALL.len() - offset) % FlowerSpecies::ALL.len(),
+                    )
+                })
+                .map_or(FlowerSpecies::Cosmos, |(_, sp)| sp);
+            return Some(FlowerbedAction::Plant(pos, chosen));
+        }
+
+        // 3. Thin an overcrowded or dominant species when a variety has been crowded out.
+        if bed_total >= 4 {
+            let min_count = by_species.iter().copied().min().unwrap_or(0);
+            let (max_idx, max_count) = by_species
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by_key(|&(_, n)| n)
+                .unwrap_or((0, 0));
+            let missing_variety = min_count == 0 && max_count >= 2;
+            let overcrowded = usize::from(max_count) * 100 > bed_total * 55 && max_count >= 3;
+            if missing_variety || overcrowded {
+                let dom = FlowerSpecies::ALL[max_idx];
+                // Prefer thinning a bloom surrounded by same-species neighbours.
+                let target = bed_flowers
+                    .iter()
+                    .filter(|&&(_, sp)| sp == dom)
+                    .max_by_key(|&&(p, _)| {
+                        let same_adj = Dir::ALL
+                            .into_iter()
+                            .filter(|&d| {
+                                p.step(d, self.width, self.height).is_some_and(|q| {
+                                    matches!(
+                                        self.cell(q).map(|c| c.surface),
+                                        Some(SurfaceTile::Flower { species, .. }) if species == dom
+                                    )
+                                })
+                            })
+                            .count();
+                        (same_adj, p)
+                    })
+                    .map(|&(p, _)| p);
+                if let Some(pos) = target {
+                    return Some(FlowerbedAction::Thin(pos));
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Sow 1 `flower_seed` at `pos` as `species` (caller deducts 1 `flower_seed` from
+    /// worker inventory; consumed into `ledger.consumed_provisions` for exact conservation).
+    pub fn plant_flower(&mut self, catalog: &Catalog, pos: Pos, species: FlowerSpecies) -> bool {
+        let Some(c) = self.cell_mut(pos) else {
+            return false;
+        };
+        if c.ground != GroundTile::Flowerbed || !matches!(c.surface, SurfaceTile::Empty) {
+            return false;
+        }
+        c.surface = SurfaceTile::Flower {
+            species,
+            stage: 0,
+            grow_ticks: 0,
+        };
+        *self
+            .ledger
+            .consumed_provisions
+            .entry(catalog.flower_seed_item)
+            .or_insert(0) += 1;
+        true
+    }
+
+    /// Weed or thin a [`SurfaceTile::Flower`] at `pos`.
+    pub fn weed_flower(&mut self, pos: Pos) -> bool {
+        let Some(c) = self.cell_mut(pos) else {
+            return false;
+        };
+        if !matches!(c.surface, SurfaceTile::Flower { .. }) {
+            return false;
+        }
+        c.surface = if c.ground == GroundTile::Flowerbed {
+            SurfaceTile::Empty
+        } else {
+            SurfaceTile::Grass
+        };
+        true
+    }
+
+    /// Advance flower growth (`0 -> 1 -> 2`) and slow deterministic spreading /
+    /// outcompeting when unmaintained.
+    pub fn step_flowers(&mut self) {
+        // 1. Grow sprouts and buds smoothly toward full bloom.
+        for c in &mut self.cells {
+            if let SurfaceTile::Flower {
+                stage, grow_ticks, ..
+            } = &mut c.surface
+                && *stage < 2
+            {
+                *grow_ticks = grow_ticks.saturating_add(1);
+                if *grow_ticks >= FLOWER_STAGE_TICKS {
+                    *grow_ticks = 0;
+                    *stage += 1;
+                }
+            }
+        }
+
+        // 2. Periodically let mature flowers slowly spread and outcompete weaker neighbours.
+        if !self.tick.is_multiple_of(FLOWER_ECOLOGY_INTERVAL) {
+            return;
+        }
+        let (eff_w, eff_h) = self.active_bounds();
+        let bottom = eff_h.saturating_sub(DEFAULT_BUILD_LOG_FOOTER_H);
+        let mut bed_tiles: Vec<Pos> = Vec::new();
+        let mut mature: Vec<(Pos, FlowerSpecies)> = Vec::new();
+        for y in 1..bottom.min(self.height) {
+            for x in 0..eff_w.min(self.width) {
+                let p = Pos::new(x, y);
+                let Some(c) = self.cell(p) else {
+                    continue;
+                };
+                if c.ground == GroundTile::Flowerbed {
+                    bed_tiles.push(p);
+                }
+                if let SurfaceTile::Flower {
+                    species, stage: 2, ..
+                } = c.surface
+                {
+                    mature.push((p, species));
+                }
+            }
+        }
+        if bed_tiles.is_empty() || mature.is_empty() {
+            return;
+        }
+
+        let near_bed = |q: Pos| bed_tiles.iter().any(|&b| b.manhattan(q) <= 2);
+
+        for (p, sp) in mature {
+            let h = flower_ecology_hash(p, self.tick, sp.index() as u64);
+            if !h.is_multiple_of(sp.spread_period()) {
+                continue;
+            }
+            let dir = Dir::ALL[((h / 97) % 4) as usize];
+            let Some(q) = p.step(dir, self.width, self.height) else {
+                continue;
+            };
+            if q.y < 1
+                || q.y >= bottom
+                || q.x >= eff_w
+                || self.zones.living.contains(q)
+                || self.zones.hud.is_some_and(|hud| hud.contains(q))
+                || self.ghosts.contains_key(&q)
+                || self.seat_at(q).is_some()
+            {
+                continue;
+            }
+            let Some(cell) = self.cell(q).copied() else {
+                continue;
+            };
+            if cell.ground == GroundTile::Flowerbed && matches!(cell.surface, SurfaceTile::Empty) {
+                if let Some(dst) = self.cell_mut(q) {
+                    dst.surface = SurfaceTile::Flower {
+                        species: sp,
+                        stage: 0,
+                        grow_ticks: 0,
+                    };
+                }
+            } else if cell.ground != GroundTile::Flowerbed
+                && matches!(
+                    cell.surface,
+                    SurfaceTile::Empty | SurfaceTile::Grass | SurfaceTile::Bush
+                )
+                && near_bed(q)
+                && !self.line_hits_water(p, q)
+            {
+                let spill_ok = match sp {
+                    FlowerSpecies::Daisy | FlowerSpecies::Cosmos => true,
+                    FlowerSpecies::Marigold => (h / 13).is_multiple_of(2),
+                    FlowerSpecies::Bellflower => (h / 13).is_multiple_of(4),
+                };
+                if spill_ok && let Some(dst) = self.cell_mut(q) {
+                    dst.surface = SurfaceTile::Flower {
+                        species: sp,
+                        stage: 0,
+                        grow_ticks: 0,
+                    };
+                }
+            } else if let SurfaceTile::Flower { species: other, .. } = cell.surface
+                && sp.vigor() > other.vigor()
+                && (h / 29).is_multiple_of(3)
+                && let Some(dst) = self.cell_mut(q)
+            {
+                dst.surface = SurfaceTile::Flower {
+                    species: sp,
+                    stage: 0,
+                    grow_ticks: 0,
+                };
+            }
+        }
     }
 
     /// Index into dense `cells` array.
@@ -1868,6 +2492,11 @@ impl World {
         let is_legal_base = |p: Pos| -> bool {
             !cut_off.contains(p)
                 && !for_bench(p)
+                && self.cell(p).map(|c| c.ground) != Some(GroundTile::Flowerbed)
+                && !matches!(
+                    self.cell(p).map(|c| c.surface),
+                    Some(SurfaceTile::Flower { .. })
+                )
                 && p.y >= min_y
                 && p.y < bottom
                 && p.x >= min_x
@@ -2462,7 +3091,10 @@ impl World {
                     }
                 }
             }
-            SurfaceTile::Grass | SurfaceTile::Path | SurfaceTile::Bush => {
+            SurfaceTile::Grass
+            | SurfaceTile::Path
+            | SurfaceTile::Bush
+            | SurfaceTile::Flower { .. } => {
                 c.surface = SurfaceTile::Empty;
             }
             SurfaceTile::Empty
@@ -2501,7 +3133,8 @@ impl World {
             | SurfaceTile::Grass
             | SurfaceTile::Path
             | SurfaceTile::Bench { .. }
-            | SurfaceTile::Bridge { .. } => false,
+            | SurfaceTile::Bridge { .. }
+            | SurfaceTile::Flower { .. } => false,
         }
     }
 
@@ -2616,6 +3249,9 @@ impl World {
                 }
             }
         }
+
+        // 0a. Advance flowerbed growth and slow spreading / outcompeting ecology.
+        self.step_flowers();
 
         // 0b. Powered Mechanical Saws passively harvest & replant mature grove trees,
         //     feeding harvested logs straight into their own input hopper so they saw planks!
@@ -3156,7 +3792,8 @@ impl World {
                 | SurfaceTile::Bush
                 | SurfaceTile::Path
                 | SurfaceTile::Bench { .. }
-                | SurfaceTile::Grass => {}
+                | SurfaceTile::Grass
+                | SurfaceTile::Flower { .. } => {}
             }
             if let KineticTile::Shaft { backing_item, .. } = c.kinetic {
                 *actual.entry(backing_item).or_insert(0) += 1;
@@ -3337,7 +3974,8 @@ impl World {
                         | SurfaceTile::Bench { .. }
                         | SurfaceTile::Path
                         | SurfaceTile::Bush
-                        | SurfaceTile::Grass,
+                        | SurfaceTile::Grass
+                        | SurfaceTile::Flower { .. },
                     ) => {
                         refunds.extend(self.remove_surface_tile_raw(catalog, p));
                     }
@@ -3877,7 +4515,8 @@ fn clear_tile_item(surface: &mut SurfaceTile) {
         | SurfaceTile::Grass
         | SurfaceTile::Path
         | SurfaceTile::Bench { .. }
-        | SurfaceTile::Bridge { .. } => {}
+        | SurfaceTile::Bridge { .. }
+        | SurfaceTile::Flower { .. } => {}
     }
 }
 
@@ -3897,7 +4536,8 @@ fn set_tile_item(surface: &mut SurfaceTile, val: (ItemId, u8)) {
         | SurfaceTile::Grass
         | SurfaceTile::Path
         | SurfaceTile::Bench { .. }
-        | SurfaceTile::Bridge { .. } => {}
+        | SurfaceTile::Bridge { .. }
+        | SurfaceTile::Flower { .. } => {}
     }
 }
 
@@ -3932,4 +4572,16 @@ const fn rotate_cw(dir: Dir) -> Dir {
 /// Helper: check if `PlaceableKind` matches a living prop.
 pub const fn is_living_prop(kind: PlaceableKind) -> bool {
     matches!(kind, PlaceableKind::LivingProp(_))
+}
+
+fn flower_ecology_hash(pos: Pos, tick: u64, salt: u64) -> u64 {
+    let mut h = tick
+        ^ (u64::from(pos.x).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ (u64::from(pos.y).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        ^ salt.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }

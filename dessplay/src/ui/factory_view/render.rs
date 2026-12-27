@@ -9,7 +9,8 @@ use crate::factory::brain::{Pastime, WorkerKind};
 use crate::factory::catalog::{Dir, GridScale, LivingSlot, MachineBehavior};
 use crate::factory::depot::CommsEntry;
 use crate::factory::world::{
-    BENCH_WIDTH, FxKind, GhostOp, GroundTile, KineticTile, Pos, SurfaceTile, TunnelRole,
+    BENCH_WIDTH, FlowerSpecies, FxKind, GhostOp, GroundTile, KineticTile, Pos, SurfaceTile,
+    TunnelRole,
 };
 use crate::factory::{FactorySim, SimOutput};
 use crate::ui::cells::{Ink, put, untouchable};
@@ -53,6 +54,12 @@ struct Palette {
     ground_moss_fg: Color,
     wildflower_a: Color,
     wildflower_b: Color,
+    flowerbed_bg: Color,
+    flowerbed_soil_fg: Color,
+    flower_cosmos: Color,
+    flower_marigold: Color,
+    flower_bellflower: Color,
+    flower_daisy: Color,
     reed_fg: Color,
     bush_fg: Color,
     bridge_fg: Color,
@@ -112,6 +119,12 @@ impl Palette {
                 ground_moss_fg: Color::Rgb(58, 108, 72),
                 wildflower_a: Color::Rgb(196, 168, 88),
                 wildflower_b: Color::Rgb(186, 134, 168),
+                flowerbed_bg: Color::Rgb(34, 24, 18),
+                flowerbed_soil_fg: Color::Rgb(92, 68, 50),
+                flower_cosmos: Color::Rgb(238, 130, 182),
+                flower_marigold: Color::Rgb(244, 182, 56),
+                flower_bellflower: Color::Rgb(128, 168, 248),
+                flower_daisy: Color::Rgb(235, 236, 224),
                 reed_fg: Color::Rgb(88, 146, 82),
                 bush_fg: Color::Rgb(74, 168, 92),
                 bridge_fg: Color::Rgb(198, 144, 38),
@@ -168,6 +181,12 @@ impl Palette {
                 ground_moss_fg: Color::Green,
                 wildflower_a: Color::Yellow,
                 wildflower_b: Color::Magenta,
+                flowerbed_bg: Color::Reset,
+                flowerbed_soil_fg: Color::DarkGray,
+                flower_cosmos: Color::LightMagenta,
+                flower_marigold: Color::LightYellow,
+                flower_bellflower: Color::LightBlue,
+                flower_daisy: Color::White,
                 reed_fg: Color::Green,
                 bush_fg: Color::LightGreen,
                 bridge_fg: Color::Yellow,
@@ -403,6 +422,14 @@ pub(crate) fn paint_workshop(
                     GroundTile::Reed => {
                         let reed = if h % 2 == 0 { '╎' } else { '│' };
                         (reed, pal.reed_fg, base_bg)
+                    }
+                    GroundTile::Flowerbed => {
+                        let furrow = match h % 3 {
+                            0 => '~',
+                            1 => '·',
+                            _ => '.',
+                        };
+                        (furrow, pal.flowerbed_soil_fg, pal.flowerbed_bg)
                     }
                 }
             };
@@ -1121,6 +1148,33 @@ fn paint_logistics(
                         Modifier::BOLD,
                         focus_punch,
                     );
+                }
+                SurfaceTile::Flower { species, stage, .. } => {
+                    let bg = if cell.ground == GroundTile::Flowerbed {
+                        pal.flowerbed_bg
+                    } else {
+                        pal.ground_meadow_bg
+                    };
+                    let species_fg = match species {
+                        FlowerSpecies::Cosmos => pal.flower_cosmos,
+                        FlowerSpecies::Marigold => pal.flower_marigold,
+                        FlowerSpecies::Bellflower => pal.flower_bellflower,
+                        FlowerSpecies::Daisy => pal.flower_daisy,
+                    };
+                    let (ch, fg, modifier) = match stage {
+                        0 => (',', pal.tree_sapling, Modifier::empty()),
+                        1 => (':', species_fg, Modifier::empty()),
+                        _ => {
+                            let bloom = match species {
+                                FlowerSpecies::Cosmos => '*',
+                                FlowerSpecies::Marigold => '◊',
+                                FlowerSpecies::Bellflower => '▾',
+                                FlowerSpecies::Daisy => '+',
+                            };
+                            (bloom, species_fg, Modifier::BOLD)
+                        }
+                    };
+                    paint_cell(buf, sx, sy, ch, fg, bg, modifier, focus_punch);
                 }
                 SurfaceTile::Empty | SurfaceTile::MachinePart { .. } => {}
             }

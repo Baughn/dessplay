@@ -799,6 +799,7 @@ impl FactorySim {
                                     | crate::factory::brain::Task::PlaceGhost { .. }
                                     | crate::factory::brain::Task::RemoveEntity { .. }
                                     | crate::factory::brain::Task::TendTree { .. }
+                                    | crate::factory::brain::Task::TendFlower { .. }
                                     | crate::factory::brain::Task::Trade { .. }
                                     | crate::factory::brain::Task::LayFloor { .. }
                                     | crate::factory::brain::Task::MoveProp { .. }

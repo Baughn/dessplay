@@ -19,8 +19,8 @@ use crate::factory::layout::{
 };
 use crate::factory::persist::DepotBridge;
 use crate::factory::world::{
-    ActiveCraft, FxKind, GhostOp, GroundTile, KineticTile, Pos, ProjectEscrow, Rect, Seat,
-    SurfaceTile, WorkerId, World,
+    ActiveCraft, FlowerSpecies, FlowerbedAction, FxKind, GhostOp, GroundTile, KineticTile, Pos,
+    ProjectEscrow, Rect, Seat, SurfaceTile, WorkerId, World,
 };
 
 /// Current high-level strategic mode of the Dual-Track `Director`.
@@ -151,6 +151,15 @@ pub enum Task {
         water: Pos,
         /// Remaining leisure fishing ticks.
         ticks_left: u16,
+    },
+    /// Plant a flower seed or weed/thin an overgrown bloom in the riverside flowerbed.
+    TendFlower {
+        /// Target tile in or beside the flowerbed.
+        pos: Pos,
+        /// `Some(species)` to sow 1 `flower_seed`, or `None` to weed/thin an existing flower.
+        plant: Option<FlowerSpecies>,
+        /// Remaining work ticks.
+        ticks_left: u8,
     },
     /// Lay `1× wood_plank` onto bare dirt tile `pos` inside her alcove.
     LayFloor {
@@ -675,7 +684,11 @@ impl Brain {
             self.last_director_tick = world.tick;
         }
 
-        self.whims.tick(world.tick);
+        let env_beauty = self
+            .workers
+            .first()
+            .map_or(0, |isako| world.beauty_at(catalog, isako.pos));
+        self.whims.tick(world.tick, env_beauty);
         self.cold_since
             .retain(|uid, _| world.machines.get(uid).is_some_and(|m| is_cold(catalog, m)));
         for m in world.machines.values().filter(|m| is_cold(catalog, m)) {
@@ -1504,6 +1517,7 @@ impl Brain {
         self.chalk_out_bridge(catalog, world);
         world.wear_paths();
         self.chalk_out_bench(catalog, world);
+        world.ensure_flowerbed();
         let mut options: Vec<(u64, Chore)> = self
             .chores(catalog, world)
             .into_iter()
@@ -1548,11 +1562,18 @@ impl Brain {
             };
             chores.push((Chore::Build, if new { worth * 3 / 2 } else { worth }));
         }
+        let beauty = u64::from(self.whims.beauty_need);
+        let living_beauty = u64::from(world.living_beauty(catalog));
+        let bed_beauty = u64::from(world.flowerbed_beauty());
+        let bed_work = world.flowerbed_work();
+        let bed_in_order = world.has_flowerbed() && bed_work.is_none() && bed_beauty >= 30;
+        let has_market = has("trade_post") || has("slipstream_depot");
+
         if has("mechanical_press") && next_living_prop(catalog, world, &self.workers).is_some() {
-            chores.push((Chore::Furnish, 700));
+            chores.push((Chore::Furnish, 700 + beauty / 2));
         }
         if world.find_prop_to_rearrange(catalog).is_some() {
-            chores.push((Chore::Rearrange, 620));
+            chores.push((Chore::Rearrange, 620 + beauty / 2));
         }
         let unplanked = world.unplanked_living_count();
         if has("mechanical_press") && has("deployer_assembler") && unplanked > 0 {
@@ -1561,7 +1582,22 @@ impl Brain {
             let logs = total_available_stock(catalog, world, &self.workers, catalog.wood_log_item);
             if planks >= 4 || (has("sawmill") && logs >= 4) || logs >= 8 {
                 let laid = world.living_planks.len() as u64;
-                chores.push((Chore::Flooring, diminishing(640, 32, laid).max(240)));
+                chores.push((
+                    Chore::Flooring,
+                    diminishing(640, 32, laid).max(240) + beauty / 2,
+                ));
+            }
+        }
+        if let Some(work) = bed_work {
+            let can_do = match work {
+                FlowerbedAction::Weed(_) | FlowerbedAction::Thin(_) => true,
+                FlowerbedAction::Plant(_, _) => {
+                    has_market || self.at_bench(catalog, world, catalog.flower_seed_item) > 0
+                }
+            };
+            if can_do {
+                let messiness = 100u64.saturating_sub(bed_beauty) * 2;
+                chores.push((Chore::Garden, 220 + messiness + (beauty * 3) / 4));
             }
         }
         let trees = world.tree_count() as u64;
@@ -1622,14 +1658,41 @@ impl Brain {
             let shelved = u64::from(world.shelved_books);
             chores.push((Chore::BuyBook, diminishing(240, 2, shelved)));
         }
-        if world.seats().next().is_some() {
+        let here = self.workers[0].pos;
+        let best_seat_beauty = world
+            .seats()
+            .filter(|&(p, _)| can_walk(here, p, world))
+            .map(|(p, _)| u64::from(world.beauty_at(catalog, p)))
+            .max();
+        if let Some(seat_beauty) = best_seat_beauty {
             if space > 0 && (unread || full) {
-                // A new one is more fun than one she knows.
-                chores.push((Chore::Read, if unread { 420 } else { 280 }));
+                // A new one is more fun than one she knows; reading beside a tidy
+                // blooming flowerbed also fulfills her beauty drive.
+                let base = if unread { 420 } else { 280 };
+                let beauty_bonus = if seat_beauty >= 30 {
+                    if bed_in_order {
+                        (beauty * seat_beauty) / 90
+                    } else {
+                        (beauty * seat_beauty) / 250
+                    }
+                } else {
+                    0
+                };
+                chores.push((Chore::Read, base + beauty_bonus));
             }
-            chores.push((Chore::Daydream, 270));
+            let daydream_bonus = if seat_beauty >= 30 && bed_in_order {
+                (beauty * seat_beauty) / 220
+            } else {
+                0
+            };
+            chores.push((Chore::Daydream, 270 + daydream_bonus));
         }
-        chores.push((Chore::Loaf, 60));
+        let loaf_bonus = if living_beauty >= 30 && world.find_prop_to_rearrange(catalog).is_none() {
+            (beauty * living_beauty) / 200
+        } else {
+            0
+        };
+        chores.push((Chore::Loaf, 60 + loaf_bonus));
         chores.retain(|&(_, worth)| worth > 0);
         chores
     }
@@ -1656,6 +1719,7 @@ impl Brain {
             Chore::Furnish => self.start_furnishing(catalog, world),
             Chore::Flooring => self.start_flooring(catalog, world),
             Chore::Rearrange => self.start_rearranging(catalog, world),
+            Chore::Garden => self.start_gardening(catalog, world),
             Chore::Grove => self.start_grove_work(catalog, world),
             Chore::Snack => self.start_snack(catalog, world),
             Chore::Trade => self.start_selling(catalog, world),
@@ -1667,8 +1731,51 @@ impl Brain {
             Chore::Fish => self.start_fishing(catalog, world),
             Chore::BuyBook => self.resolve(catalog, world, catalog.book_item, 1, Need::AtBench),
             Chore::Read => self.start_reading(catalog, world),
-            Chore::Daydream => self.start_daydreaming(world),
+            Chore::Daydream => self.start_daydreaming(catalog, world),
             Chore::Loaf => self.start_loafing(catalog, world),
+        }
+    }
+
+    /// Tend the riverside flowerbed: weed strays, thin overcrowded blooms, or sow cheap seeds.
+    fn start_gardening(&mut self, catalog: &Catalog, world: &mut World) -> bool {
+        let Some(work) = world.flowerbed_work() else {
+            return false;
+        };
+        match work {
+            FlowerbedAction::Weed(pos) | FlowerbedAction::Thin(pos) => {
+                if !can_walk(self.workers[0].pos, pos, world) {
+                    return false;
+                }
+                let w = &mut self.workers[0];
+                w.stack.push(Task::TendFlower {
+                    pos,
+                    plant: None,
+                    ticks_left: 4,
+                });
+                w.stack.push(Task::MoveTo(pos));
+                true
+            }
+            FlowerbedAction::Plant(pos, species) => {
+                if !can_walk(self.workers[0].pos, pos, world) {
+                    return false;
+                }
+                let seed = catalog.flower_seed_item;
+                if self.workers[0].count(seed) >= 1 {
+                    let w = &mut self.workers[0];
+                    w.stack.push(Task::TendFlower {
+                        pos,
+                        plant: Some(species),
+                        ticks_left: 3,
+                    });
+                    w.stack.push(Task::MoveTo(pos));
+                    return true;
+                }
+                let alcove = world.alcove_stock(catalog, seed);
+                if alcove >= 1 {
+                    return self.push_fetch_from_alcove(catalog, world, seed, alcove.min(4));
+                }
+                self.resolve(catalog, world, seed, 4, Need::InHand)
+            }
         }
     }
 
@@ -1813,6 +1920,7 @@ impl Brain {
                 world.store_in_alcove(catalog, old_item, 1);
             }
             world.record_build(catalog.item(prop_item).name.clone(), false);
+            self.whims.satisfy_beauty(140);
             let w = &mut self.workers[0];
             w.stack.push(Task::Rest {
                 pos: target,
@@ -2137,28 +2245,41 @@ impl Brain {
         true
     }
 
-    /// Pick somewhere outdoors to sit: her bench as often as not, else the nearest tree.
-    fn pick_seat(&self, world: &World) -> Option<Pos> {
+    /// Pick somewhere outdoors to sit: when craving beauty, prefer the prettiest seat
+    /// (the bench beside her blooming flowerbed); otherwise her bench as often as not,
+    /// else the nearest tree.
+    fn pick_seat(&self, catalog: &Catalog, world: &World) -> Option<Pos> {
         let here = self.workers[0].pos;
+        let wants_beauty = self.whims.beauty_need >= 200;
         let fancies_bench = scatter(world.tick, here).is_multiple_of(2);
-        let mut seats: Vec<(bool, u16, Pos)> = world
+        let mut seats: Vec<(std::cmp::Reverse<u32>, bool, u16, Pos)> = world
             .seats()
             .map(|(p, seat)| {
                 let bench = seat == Seat::Bench;
-                (bench != fancies_bench, p.manhattan(here), p)
+                let beauty_key = if wants_beauty {
+                    world.beauty_at(catalog, p)
+                } else {
+                    0
+                };
+                (
+                    std::cmp::Reverse(beauty_key),
+                    bench != fancies_bench,
+                    p.manhattan(here),
+                    p,
+                )
             })
             .collect();
         seats.sort_unstable();
         seats
             .into_iter()
-            .map(|(_, _, p)| p)
+            .map(|(_, _, _, p)| p)
             .find(|&p| can_walk(here, p, world))
     }
 
     /// Take a book outdoors: a new one if she has it, else one off a full shelf.
     fn start_reading(&mut self, catalog: &Catalog, world: &mut World) -> bool {
         let book = catalog.book_item;
-        let Some(seat) = self.pick_seat(world) else {
+        let Some(seat) = self.pick_seat(catalog, world) else {
             return false;
         };
         let new = self.at_bench(catalog, world, book) > 0;
@@ -2190,8 +2311,8 @@ impl Brain {
     }
 
     /// Sit outdoors and do nothing at all.
-    fn start_daydreaming(&mut self, world: &World) -> bool {
-        let Some(seat) = self.pick_seat(world) else {
+    fn start_daydreaming(&mut self, catalog: &Catalog, world: &World) -> bool {
+        let Some(seat) = self.pick_seat(catalog, world) else {
             return false;
         };
         let w = &mut self.workers[0];
@@ -4091,6 +4212,51 @@ impl Brain {
                 ticks_left,
             } => self.step_fishing(wid, catalog, world, bank, water, ticks_left),
 
+            Task::TendFlower {
+                pos,
+                plant,
+                ticks_left,
+            } => {
+                let w = &mut self.workers[wid];
+                if w.pos.manhattan(pos) > 1 {
+                    self.approach(wid, world, pos);
+                    return;
+                }
+                if ticks_left > 1 {
+                    if let Some(Task::TendFlower { ticks_left: t, .. }) =
+                        self.workers[wid].stack.last_mut()
+                    {
+                        *t -= 1;
+                    }
+                    return;
+                }
+                self.workers[wid].stack.pop();
+                let acted = match plant {
+                    Some(species) => {
+                        let seed = catalog.flower_seed_item;
+                        if self.workers[wid].count(seed) >= 1
+                            && world.plant_flower(catalog, pos, species)
+                        {
+                            self.workers[wid].take_item(seed, 1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => world.weed_flower(pos),
+                };
+                if acted {
+                    world.push_fx(pos, FxKind::CompileFlash, 2);
+                    if wid == 0 {
+                        self.whims.satisfy_beauty(140);
+                    }
+                    if self.bark_cooldown == 0 {
+                        world.emit_bark(catalog, pos, BarkEvent::Gardening);
+                        self.bark_cooldown = 160;
+                    }
+                }
+            }
+
             Task::LayFloor { pos, ticks_left } => {
                 let w = &mut self.workers[wid];
                 if w.pos.manhattan(pos) > 1 {
@@ -4111,6 +4277,9 @@ impl Brain {
                     self.workers[wid].take_item(plank, 1);
                     world.push_fx(pos, FxKind::CompileFlash, 2);
                     world.record_build("Wood Floor", true);
+                    if wid == 0 {
+                        self.whims.satisfy_beauty(140);
+                    }
                     if self.bark_cooldown == 0 {
                         world.emit_bark(catalog, pos, BarkEvent::Flooring);
                         self.bark_cooldown = 160;
@@ -4161,6 +4330,9 @@ impl Brain {
                 {
                     world.living_prop_pos.insert(slot, to);
                     world.push_fx(to, FxKind::CompileFlash, 3);
+                    if wid == 0 {
+                        self.whims.satisfy_beauty(140);
+                    }
                     if self.bark_cooldown == 0 {
                         world.emit_bark(catalog, to, BarkEvent::Rearrange);
                         self.bark_cooldown = 120;
@@ -5573,6 +5745,8 @@ fn describe_task(task: &Task, catalog: &Catalog, world: &World) -> String {
         }
         Task::TendTree { plant: true, .. } => "Plant Tree".to_string(),
         Task::TendTree { plant: false, .. } => "Chop Tree".to_string(),
+        Task::TendFlower { plant: Some(_), .. } => "Plant Flowers".to_string(),
+        Task::TendFlower { plant: None, .. } => "Weed Flowerbed".to_string(),
         Task::Trade {
             sell_item,
             buy_recipe,

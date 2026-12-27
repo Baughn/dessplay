@@ -38,6 +38,8 @@ pub enum GroundTile {
     Reed,
     /// Soft mossy ground near water and timber groves.
     Moss,
+    /// Tilled dark soil for Isako's riverside flowerbed on the southwest bank.
+    Flowerbed,
 }
 
 /// Spatial region and exclusion masks for stamping a reusable terrain feature.

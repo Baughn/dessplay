@@ -263,6 +263,8 @@ pub enum BarkEvent {
     Flooring,
     /// Isako rearranging furniture in her alcove.
     Rearrange,
+    /// Isako planting, weeding, or thinning her riverside flowerbed.
+    Gardening,
 }
 
 /// What completing a multi-night `ProjectEscrow` milestone unlocks.
@@ -617,6 +619,8 @@ pub struct Catalog {
     pub bench_item: ItemId,
     /// Interned `"book"` item ID.
     pub book_item: ItemId,
+    /// Interned `"flower_seed"` item ID.
+    pub flower_seed_item: ItemId,
     /// Interned `"fishing_rod"` item ID.
     pub fishing_rod_item: ItemId,
     /// Ore rules in priority order.
@@ -1104,6 +1108,7 @@ impl Catalog {
             bridge_item: lookup_item("wood_bridge")?,
             bench_item: lookup_item("park_bench")?,
             book_item: lookup_item("book")?,
+            flower_seed_item: lookup_item("flower_seed")?,
             fishing_rod_item: lookup_item("fishing_rod")?,
             ores,
             items,

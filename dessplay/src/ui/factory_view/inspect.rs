@@ -240,6 +240,45 @@ pub(crate) fn inspect_at(
                     in_living: false,
                 });
             }
+            SurfaceTile::Flower { species, stage, .. } => {
+                let stage_badge = match stage {
+                    0 => "SPROUT",
+                    1 => "BUD",
+                    _ => "BLOOMING",
+                };
+                let summary = sim.world.flowerbed_summary();
+                let mut lines = Vec::new();
+                if cell.ground == GroundTile::Flowerbed {
+                    lines.push(format!(
+                        "Tended flowerbed · beauty {}% ({} varieties).",
+                        summary.beauty, summary.species_count
+                    ));
+                } else {
+                    lines.push("Stray bloom -- escaped outside the flowerbed.".to_string());
+                }
+                if summary.overcrowded {
+                    lines.push("Needs thinning: one variety is crowding the others.".to_string());
+                } else if summary.strays > 0 {
+                    lines.push(format!(
+                        "{} stray {} creeping into the grass.",
+                        summary.strays,
+                        if summary.strays == 1 {
+                            "bloom"
+                        } else {
+                            "blooms"
+                        }
+                    ));
+                } else {
+                    lines.push("Being beside a tidy bed soothes Isako's beauty drive.".to_string());
+                }
+                return Some(InspectCard {
+                    title: species.name().to_string(),
+                    badge: Some(stage_badge.to_string()),
+                    lines,
+                    anchor: screen_pos,
+                    in_living: false,
+                });
+            }
             SurfaceTile::Path => {
                 return Some(InspectCard {
                     title: "Trodden Path".to_string(),
@@ -335,6 +374,30 @@ pub(crate) fn inspect_at(
         }
 
         // 9. Background ground cover everywhere on the outdoor pane.
+        if cell.ground == GroundTile::Flowerbed {
+            let summary = sim.world.flowerbed_summary();
+            let badge = if summary.planted == 0 {
+                "BARE".to_string()
+            } else if sim.world.flowerbed_work().is_some() {
+                format!("{}% · NEEDS CARE", summary.beauty)
+            } else {
+                format!("{}% · IN ORDER", summary.beauty)
+            };
+            return Some(InspectCard {
+                title: "Flowerbed".to_string(),
+                badge: Some(badge),
+                lines: vec![
+                    format!(
+                        "Tilled soil on the southwest bank ({}/{} planted, {} varieties).",
+                        summary.planted, summary.bed_tiles, summary.species_count
+                    ),
+                    "Sown with cheap flower seeds; blooms slowly spread if left untended."
+                        .to_string(),
+                ],
+                anchor: screen_pos,
+                in_living: false,
+            });
+        }
         let (title, desc) = match cell.ground {
             GroundTile::Wildflower => (
                 "Wildflowers",
@@ -356,7 +419,7 @@ pub(crate) fn inspect_at(
                 "Gravelly Earth",
                 "Loose pebbles along the workshop floor. Open ground.",
             ),
-            GroundTile::Dirt => (
+            GroundTile::Dirt | GroundTile::Flowerbed => (
                 "Workshop Earth",
                 "Open ground ready for machines, belts, or trees.",
             ),
@@ -558,6 +621,23 @@ fn inspect_isako(
         if scrip > 0 {
             lines.push(format!("Wallet: {scrip} Slipstream Scrip"));
         }
+    }
+
+    let beauty_pct = sim.brain.whims.beauty_satisfaction_pct();
+    let spot_beauty = sim.world.beauty_at(&sim.catalog, wv.pos);
+    let beauty_mood = if beauty_pct >= 75 {
+        "content"
+    } else if beauty_pct >= 40 {
+        "restless"
+    } else {
+        "craving beauty"
+    };
+    if spot_beauty >= 20 {
+        lines.push(format!(
+            "Beauty: {beauty_mood} ({beauty_pct}% · spot {spot_beauty}%)"
+        ));
+    } else {
+        lines.push(format!("Beauty: {beauty_mood} ({beauty_pct}%)"));
     }
 
     let quip = if wv.fishing.is_some() {
@@ -1517,6 +1597,89 @@ mod tests {
         )
         .expect("wildflower card");
         assert_eq!(flower_card.title, "Wildflowers");
+
+        // Flowerbed soil, cultivated bloom, stray bloom, and Isako's beauty readout.
+        let bed_soil = Pos::new(14, 15);
+        let bed_bloom = Pos::new(15, 15);
+        let stray_bloom = Pos::new(16, 15);
+        if let Some(c) = sim.world.cell_mut(bed_soil) {
+            c.ground = GroundTile::Flowerbed;
+            c.surface = SurfaceTile::Empty;
+        }
+        if let Some(c) = sim.world.cell_mut(bed_bloom) {
+            c.ground = GroundTile::Flowerbed;
+            c.surface = SurfaceTile::Flower {
+                species: crate::factory::world::FlowerSpecies::Bellflower,
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+        if let Some(c) = sim.world.cell_mut(stray_bloom) {
+            c.ground = GroundTile::Meadow;
+            c.surface = SurfaceTile::Flower {
+                species: crate::factory::world::FlowerSpecies::Cosmos,
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+        let out_flowers = sim.snapshot_view();
+        let soil_card = inspect_at(
+            &sim,
+            &out_flowers,
+            screen(canvas, bed_soil),
+            canvas,
+            None,
+            2,
+            false,
+        )
+        .expect("flowerbed soil card");
+        assert_eq!(soil_card.title, "Flowerbed");
+
+        let bloom_card = inspect_at(
+            &sim,
+            &out_flowers,
+            screen(canvas, bed_bloom),
+            canvas,
+            None,
+            2,
+            false,
+        )
+        .expect("bellflower card");
+        assert_eq!(bloom_card.title, "Bellflower");
+        assert_eq!(bloom_card.badge.as_deref(), Some("BLOOMING"));
+
+        let stray_card = inspect_at(
+            &sim,
+            &out_flowers,
+            screen(canvas, stray_bloom),
+            canvas,
+            None,
+            2,
+            false,
+        )
+        .expect("stray cosmos card");
+        assert_eq!(stray_card.title, "Cosmos");
+        assert!(
+            stray_card.lines.iter().any(|l| l.contains("Stray bloom")),
+            "expected stray note in {:?}",
+            stray_card.lines
+        );
+
+        let isako_card = inspect_at(
+            &sim,
+            &out_flowers,
+            screen(canvas, sim.brain.workers[0].pos),
+            canvas,
+            None,
+            2,
+            false,
+        )
+        .expect("isako card");
+        assert!(
+            isako_card.lines.iter().any(|l| l.starts_with("Beauty:")),
+            "expected Beauty readout on Isako card: {:?}",
+            isako_card.lines
+        );
 
         // Header bar (row 0) inspects macro project overview.
         let header_card = inspect_at(

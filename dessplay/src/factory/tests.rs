@@ -6424,3 +6424,441 @@ fn isako_feeds_assembler_and_laxes_while_mojos_haul_to_nearby_crate() -> Result<
     );
     Ok(())
 }
+
+/// The flowerbed sits on the southwest side of the river (across the bridge), and
+/// Isako buys cheap flower seeds at the Trade Post to plant and maintain it while
+/// conserving mass on every tick.
+#[test]
+fn flowerbed_sits_on_southwest_bank_and_is_planted_with_cheap_traded_seeds() -> Result<(), String> {
+    use crate::factory::terrain::GroundTile;
+    use crate::factory::world::{Pos, SurfaceTile};
+
+    let mut sim = riverside(78, 34)?;
+    let bench = sim.catalog.bench_item;
+    *sim.world.ledger.recipe_out.entry(bench).or_insert(0) += 1;
+    let spot = *sim
+        .world
+        .bench_spots()
+        .first()
+        .ok_or("no room for a bench")?;
+    assert!(sim.world.place_bench(spot, bench));
+
+    // Place a Trade Post and give her a little scrip (seeds are 4c for 4).
+    let tp_id = sim.catalog.machine_id("trade_post").ok_or("trade_post")?;
+    let tp_item = sim.catalog.machine(tp_id).item;
+    *sim.world.ledger.recipe_out.entry(tp_item).or_insert(0) += 1;
+    let tp_pos = Pos::new(
+        sim.world.zones.production.x + 2,
+        sim.world.zones.production.y + 1,
+    );
+    sim.world
+        .place_machine_raw(&sim.catalog, tp_id, tp_pos, None, None)
+        .ok_or("place trade_post")?;
+    let credit = sim.catalog.credit_item;
+    hand(&mut sim, credit, 40);
+
+    // Ensure flowerbed appears on the southwest bank, never overlapping water/bench/path.
+    sim.world.ensure_flowerbed();
+    assert!(
+        sim.world.has_flowerbed(),
+        "flowerbed should be stamped on SW bank"
+    );
+
+    // Verify every flowerbed cell sits strictly west of the river on its row (SW bank).
+    let mut bed_cells = Vec::new();
+    for y in 1..sim.world.height {
+        let river_left = (0..sim.world.width).find(|&x| {
+            matches!(
+                sim.world.cell(Pos::new(x, y)).map(|c| c.surface),
+                Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
+            )
+        });
+        for x in 0..sim.world.width {
+            let p = Pos::new(x, y);
+            if sim.world.cell(p).map(|c| c.ground) == Some(GroundTile::Flowerbed) {
+                bed_cells.push(p);
+                let rl = river_left.ok_or_else(|| format!("flowerbed row {y} has no river"))?;
+                assert!(
+                    x < rl,
+                    "flowerbed tile {p:?} must be on the southwest side of the river (river starts at x={rl})"
+                );
+            }
+        }
+    }
+    assert!(
+        bed_cells.len() >= 6,
+        "expected a real flowerbed, got {} tiles",
+        bed_cells.len()
+    );
+
+    // Craving beauty nudges her to buy cheap seeds and plant the whole bed.
+    sim.brain.whims.beauty_need = 900;
+    let mut bought_seeds = false;
+    for _ in 0..8_000 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim
+            .world
+            .ledger
+            .recipe_out
+            .get(&sim.catalog.flower_seed_item)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            bought_seeds = true;
+        }
+        let summary = sim.world.flowerbed_summary();
+        if summary.planted == summary.bed_tiles
+            && summary.blooming == summary.bed_tiles
+            && summary.species_count >= 3
+            && sim.world.flowerbed_work().is_none()
+        {
+            break;
+        }
+    }
+
+    let summary = sim.world.flowerbed_summary();
+    assert!(
+        bought_seeds,
+        "Isako should buy cheap flower seeds at the Trade Post"
+    );
+    assert_eq!(
+        summary.planted, summary.bed_tiles,
+        "Isako should plant the entire flowerbed ({summary:?})"
+    );
+    assert!(
+        summary.species_count >= 3,
+        "flowerbed should have multiple varieties ({summary:?})"
+    );
+    assert!(
+        summary.beauty >= 75,
+        "planted blooming flowerbed should have high beauty ({summary:?})"
+    );
+    // Seeds are kept off the export market so she never sells them back.
+    assert!(
+        !sim.catalog.item(sim.catalog.flower_seed_item).tradeable,
+        "flower_seed must not be sold back as tradeable surplus"
+    );
+    Ok(())
+}
+
+/// Flowers being flowers: when left unmaintained, they slowly spread into empty soil,
+/// spill onto adjacent grass on the southwest bank (never crossing the river), and
+/// vigorous species (Daisy) slowly outcompete delicate ones (Bellflower).
+#[test]
+fn unmaintained_flowers_slowly_spread_and_outcompete_each_other() -> Result<(), String> {
+    use crate::factory::terrain::GroundTile;
+    use crate::factory::world::{FlowerSpecies, Pos, SurfaceTile};
+
+    let mut sim = riverside(78, 34)?;
+    sim.world.ensure_flowerbed();
+    let bed: Vec<Pos> = (1..sim.world.height)
+        .flat_map(|y| (0..sim.world.width).map(move |x| Pos::new(x, y)))
+        .filter(|&p| sim.world.cell(p).map(|c| c.ground) == Some(GroundTile::Flowerbed))
+        .collect();
+    assert!(bed.len() >= 6);
+
+    // Seed half the bed with vigorous Daisies, a few delicate Bellflowers beside them,
+    // and leave the rest bare soil so we can watch both spreading and competition.
+    let split = bed.len() / 2;
+    for (idx, &p) in bed.iter().enumerate() {
+        if let Some(c) = sim.world.cell_mut(p) {
+            if idx < 2 {
+                c.surface = SurfaceTile::Flower {
+                    species: FlowerSpecies::Daisy,
+                    stage: 2,
+                    grow_ticks: 0,
+                };
+            } else if idx < split {
+                c.surface = SurfaceTile::Flower {
+                    species: FlowerSpecies::Bellflower,
+                    stage: 2,
+                    grow_ticks: 0,
+                };
+            }
+        }
+    }
+    let initial_planted = sim.world.flowerbed_summary().planted;
+
+    // Slowly: after just 15 seconds (60 ticks), the bed hasn't instantly exploded.
+    for _ in 0..60 {
+        sim.world.tick += 1;
+        sim.world.step_flowers();
+    }
+    assert!(
+        sim.world.flowerbed_summary().planted < bed.len() as u16,
+        "flowers should spread slowly, not instantaneously"
+    );
+
+    // Over ~3 hours of neglect, daisies slowly spread across bare soil, spill strays
+    // onto adjacent grass, and crowd out the delicate bellflowers.
+    for _ in 0..48_000 {
+        sim.world.tick += 1;
+        sim.world.step_flowers();
+    }
+    let after = sim.world.flowerbed_summary();
+    assert!(
+        after.planted > initial_planted,
+        "unmaintained flowers should spread into bare bed soil ({after:?})"
+    );
+    assert!(
+        after.strays > 0,
+        "unmaintained flowers should eventually spill stray blooms outside the bed ({after:?})"
+    );
+    assert!(
+        after.by_species[FlowerSpecies::Daisy.index()] > 2,
+        "vigorous daisies should multiply and outcompete neighbours ({after:?})"
+    );
+    assert!(
+        sim.world.flowerbed_work().is_some(),
+        "an overgrown bed with strays should need maintenance"
+    );
+
+    // Verify no stray flower ever jumped across the river onto the northeast bank!
+    for y in 1..sim.world.height {
+        let river_left = (0..sim.world.width).find(|&x| {
+            matches!(
+                sim.world.cell(Pos::new(x, y)).map(|c| c.surface),
+                Some(SurfaceTile::Water | SurfaceTile::Bridge { .. })
+            )
+        });
+        for x in 0..sim.world.width {
+            let p = Pos::new(x, y);
+            if matches!(
+                sim.world.cell(p).map(|c| c.surface),
+                Some(SurfaceTile::Flower { .. })
+            ) {
+                let rl = river_left.ok_or_else(|| format!("stray flower on non-river row {y}"))?;
+                assert!(
+                    x < rl,
+                    "flower at {p:?} must never cross the river (river starts at x={rl})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Environmental beauty drive:
+/// - Being in an organised living space or beside a blooming flowerbed fulfills beauty,
+///   while the factory floor across the river does not.
+/// - When the flowerbed is already in order and beauty need is high, Isako knows that
+///   reading a book on her bench beside the flowerbed will fulfill it!
+#[test]
+fn beauty_drive_prefers_reading_by_flowerbed_when_already_in_order() -> Result<(), String> {
+    use crate::factory::brain::{Pastime, Task};
+    use crate::factory::chores::Chore;
+    use crate::factory::terrain::GroundTile;
+    use crate::factory::world::{FlowerSpecies, Pos, Seat, SurfaceTile};
+
+    let mut sim = riverside(78, 34)?;
+    // Give her a running T1 workshop (which a bridged riverside always has) plus an
+    // active project so factory work genuinely competes with her beauty drive.
+    for (idx, slug) in [
+        "trade_post",
+        "burner_smelter",
+        "storage_crate",
+        "windmill",
+        "mechanical_press",
+        "deployer_assembler",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = sim.catalog.machine_id(slug).ok_or(slug)?;
+        let item = sim.catalog.machine(mid).item;
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += 1;
+        let pos = Pos::new(
+            sim.world.zones.production.x + 1 + (idx as u16 % 3) * 7,
+            sim.world.zones.production.y + 1 + (idx as u16 / 3) * 5,
+        );
+        sim.world
+            .place_machine_raw(&sim.catalog, mid, pos, None, None)
+            .ok_or_else(|| format!("place {slug}"))?;
+    }
+    // Keep the workshop's belts/ghosts quiet so she's weighing steady-state factory work
+    // (projects, tending, coal, leisure) against her beauty drive.
+    sim.world.ghosts.clear();
+    sim.world.kinetic_ghosts.clear();
+
+    // Properly install living props in their preferred spots so her alcove is already organised.
+    for slug in [
+        "plank_bookshelf",
+        "coal_oil_lamp",
+        "bedroll_pallet",
+        "crate_planning_table",
+    ] {
+        let id = sim.catalog.prop_id(slug).ok_or("prop")?;
+        let item = sim.catalog.prop(id).item;
+        *sim.world.ledger.recipe_out.entry(item).or_insert(0) += 1;
+        let pref = sim
+            .world
+            .preferred_prop_pos(&sim.catalog, sim.catalog.prop(id).slot, None)
+            .map(|(p, _)| p);
+        assert!(
+            sim.world
+                .install_living_prop(&sim.catalog, id, pref)
+                .is_none()
+        );
+    }
+    assert!(
+        sim.world.find_prop_to_rearrange(&sim.catalog).is_none(),
+        "living space props should already be in order"
+    );
+
+    // Plank the alcove so living_beauty is high and no flooring/rearrange chores compete.
+    let plank = sim.catalog.wood_plank_item;
+    while let Some(tile) = sim.world.next_unplanked_living_tile() {
+        *sim.world.ledger.recipe_out.entry(plank).or_insert(0) += 1;
+        assert!(sim.world.lay_living_plank(tile, plank));
+    }
+    let living_center = Pos::new(
+        sim.world.zones.living.x + sim.world.zones.living.w / 2,
+        sim.world.zones.living.y + sim.world.zones.living.h / 2,
+    );
+    assert!(
+        sim.world.beauty_at(&sim.catalog, living_center) >= 50,
+        "organised living space should have environmental beauty"
+    );
+
+    // Place riverside bench and a neat, fully blooming, 4-species flowerbed beside it.
+    let bench = sim.catalog.bench_item;
+    *sim.world.ledger.recipe_out.entry(bench).or_insert(0) += 1;
+    let spot = *sim
+        .world
+        .bench_spots()
+        .first()
+        .ok_or("no room for a bench")?;
+    assert!(sim.world.place_bench(spot, bench));
+    sim.world.ensure_flowerbed();
+
+    let bed: Vec<Pos> = (1..sim.world.height)
+        .flat_map(|y| (0..sim.world.width).map(move |x| Pos::new(x, y)))
+        .filter(|&p| sim.world.cell(p).map(|c| c.ground) == Some(GroundTile::Flowerbed))
+        .collect();
+    assert!(bed.len() >= 4);
+    for (idx, &p) in bed.iter().enumerate() {
+        if let Some(c) = sim.world.cell_mut(p) {
+            c.surface = SurfaceTile::Flower {
+                species: FlowerSpecies::ALL[idx % FlowerSpecies::ALL.len()],
+                stage: 2,
+                grow_ticks: 0,
+            };
+        }
+    }
+    assert!(
+        sim.world.flowerbed_work().is_none(),
+        "flowerbed should already be in order"
+    );
+    assert!(
+        sim.world.flowerbed_beauty() >= 90,
+        "neat blooming 4-species bed should score >= 90 beauty (got {})",
+        sim.world.flowerbed_beauty()
+    );
+
+    // Sitting on the bench beside the bed receives the flowerbed's environmental beauty,
+    // while standing on the factory floor does not.
+    let bench_seat = Pos::new(spot.x + 1, spot.y - 1);
+    assert_eq!(sim.world.seat_at(bench_seat), Some(Seat::Bench));
+    assert_eq!(
+        sim.world.beauty_at(&sim.catalog, bench_seat),
+        sim.world.flowerbed_beauty(),
+        "bench beside the flowerbed must share its environmental beauty"
+    );
+    let factory_pos = Pos::new(
+        sim.world.zones.production.x + sim.world.zones.production.w / 2,
+        sim.world.zones.production.y + 1,
+    );
+    assert_eq!(
+        sim.world.beauty_at(&sim.catalog, factory_pos),
+        0,
+        "factory floor must not soak up flowerbed beauty across the river"
+    );
+
+    // Give her an unread book and high beauty need while on the factory floor.
+    let book = sim.catalog.book_item;
+    hand(&mut sim, book, 1);
+    sim.brain.workers[0].pos = factory_pos;
+    sim.brain.whims.beauty_need = 950;
+
+    let mut read_on_bench = false;
+    let mut picked_read = false;
+    for _ in 0..1_200 {
+        sim.step_one_tick(&[]);
+        sim.assert_conservation().map_err(|e| e.to_string())?;
+        if sim.brain.whims.doing == Some(Chore::Read) {
+            picked_read = true;
+        }
+        let isako = &sim.brain.workers[0];
+        if matches!(
+            isako.stack.last(),
+            Some(Task::Laze { pos, pastime: Pastime::Read, .. })
+                if *pos == isako.pos && *pos == bench_seat
+        ) {
+            read_on_bench = true;
+        }
+        if read_on_bench && sim.brain.whims.beauty_need < 350 {
+            break;
+        }
+    }
+
+    assert!(
+        picked_read,
+        "when flowerbed is already in order and beauty need is high, Isako should choose to read (doing={:?}, beauty_need={}, ghosts={})",
+        sim.brain.whims.doing,
+        sim.brain.whims.beauty_need,
+        sim.world.total_ghosts()
+    );
+    assert!(
+        read_on_bench,
+        "Isako should pick the bench beside her blooming flowerbed to read"
+    );
+    assert!(
+        sim.brain.whims.beauty_need < 350,
+        "reading beside her blooming flowerbed should fulfill her beauty drive (left={})",
+        sim.brain.whims.beauty_need
+    );
+    Ok(())
+}
+
+/// Flowerbed tiles, flower species/stages, and beauty_need survive save/load round-trips.
+#[test]
+fn flowerbed_and_beauty_drive_persist_across_save_roundtrip() -> Result<(), String> {
+    use crate::factory::terrain::GroundTile;
+    use crate::factory::world::{FlowerSpecies, Pos, SurfaceTile};
+
+    let mut sim = riverside(78, 34)?;
+    sim.world.ensure_flowerbed();
+    let bed_pos = (1..sim.world.height)
+        .flat_map(|y| (0..sim.world.width).map(move |x| Pos::new(x, y)))
+        .find(|&p| sim.world.cell(p).map(|c| c.ground) == Some(GroundTile::Flowerbed))
+        .ok_or("no flowerbed")?;
+    if let Some(c) = sim.world.cell_mut(bed_pos) {
+        c.surface = SurfaceTile::Flower {
+            species: FlowerSpecies::Bellflower,
+            stage: 2,
+            grow_ticks: 17,
+        };
+    }
+    sim.brain.whims.beauty_need = 642;
+
+    let blob = sim.save_base64().map_err(|e| e.to_string())?;
+    let restored =
+        FactorySim::restore_base64(&blob, Catalog::load_default().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    restored.assert_conservation().map_err(|e| e.to_string())?;
+
+    let cell = restored.world.cell(bed_pos).ok_or("missing cell")?;
+    assert_eq!(cell.ground, GroundTile::Flowerbed);
+    assert_eq!(
+        cell.surface,
+        SurfaceTile::Flower {
+            species: FlowerSpecies::Bellflower,
+            stage: 2,
+            grow_ticks: 17,
+        }
+    );
+    assert_eq!(restored.brain.whims.beauty_need, 642);
+    Ok(())
+}
