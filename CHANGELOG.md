@@ -9,6 +9,12 @@ append-only; you cannot reword or remove existing entries.
 
 Add new days at the top. Add new entries at the bottom of existing days.
 
+## 2027-01-01
+
+- Added: Pressing `End` in scrolled-back chat jumps back to the newest message
+  once the input cursor is at the end of the line (including an empty input),
+  so you no longer have to page back down after searching old messages.
+
 ## 2026-12-27
 
 - Added: Isako now tends a flowerbed on the southwest side of the river across

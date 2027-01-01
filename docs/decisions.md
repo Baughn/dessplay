@@ -2573,7 +2573,9 @@ poke), because the poke is the point; the ordinary rules take over the
 moment it's done. The shake is painted by the guest over the frame, not
 by the chat pane, so nothing flows back from the overlay into the UI.
 Clicking the accordion follows the newest line (there was no key for it:
-`End` belongs to the input). Rejected: shaking on a timer from the
+`End` belongs to the input; *2027-01-01: plain `End` now also follows the
+newest line once the input cursor is already at line end — see
+[End jumps scrolled-back chat to the newest line once the cursor is at line end](#end-jumps-scrolled-back-chat-to-the-newest-line-once-the-cursor-is-at-line-end-2027-01-01)*). Rejected: shaking on a timer from the
 scroll itself; a separate "N new" row in the log; a sound or OSD
 message.
 
@@ -6969,3 +6971,27 @@ Rule: the v2 proposal, §4 ("The flowerbed & beauty drive").
   urgency and direct relief; once her alcove and flowerbed are in order, `Chore::Read`
   (and `pick_seat`) knows that sitting on the bench beside the blooming bed with a book
   will fulfill her beauty drive.
+
+## End jumps scrolled-back chat to the newest line once the cursor is at line end (2027-01-01)
+
+**Rule:** In the chat pane (outside search mode), plain `End` moves the input
+cursor to the end of the line whenever it is mid-line; when the cursor is
+already at the end of the line (including an empty input) and the chat log is
+scrolled back, `End` jumps back to following the newest line while leaving any
+unsent draft intact. See [design.md](design.md#chat).
+
+**Why:** Chat search can jump thousands of messages up history, leaving
+keyboard-only users holding `PageDown` (or sending a message) to return to the
+live tail — unlike the separate subtitle pane and diagnostic log viewer, which
+already use `End` to resume live following. Putting a guarded `Key::End`
+binding in `CHAT_KEYMAP` before `LineBuffer::edit` resolves the conflict with
+input editing: empty inputs and drafts whose cursor is already at the end jump
+on the first press, mid-line edits still move the cursor to the end on the
+first press (and jump on a second press), and `Ctrl-E` stays pure line editing.
+`ChatPane::follow` and `is_scrolled_back` also cover a pending `center_on`
+search jump so an immediate `End` or send before the next draw cancels it
+cleanly. Rejected: binding `End` only on an empty input (silently dead when a
+draft's cursor is already at the end); jumping even from mid-line (yanks the
+log away while editing a reply to an old message); adding a symmetric `Home`
+jump to the oldest retained message (an easy accidental teleport across 10,000
+lines).

@@ -1002,6 +1002,15 @@ mod tests {
             ui.factory_view(&[]).chat_mining_paused,
             "scrolling back in chat must pause mining and hide chat holes"
         );
+        // Pressing End returns to live tail -> chat mining resumes.
+        let _ = ui.handle(Event::Keyboard(KeyEvent {
+            code: Key::End,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            !ui.factory_view(&[]).chat_mining_paused,
+            "End while scrolled back must return to live tail and unpause chat mining"
+        );
     }
 
     #[test]

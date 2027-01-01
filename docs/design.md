@@ -1,6 +1,6 @@
 # DessPlay Design Document
 
-Last updated: 2026-12-22
+Last updated: 2027-01-01
 
 A synchronized video player for watch parties. Terminal-first, built for
 reliability over flaky connections. Server-coordinated, including relayed
@@ -931,7 +931,10 @@ different encodes/versions. See [Content Hash](#content-hash).
   `└╱╲╱╲╱╲┘`, in the border's style. Chat and IRC messages that arrived
   below since the log stopped following (not system, subtitle or
   separator lines) are counted, bold, in its middle: `↓ 3 new`. Clicking
-  it follows the newest line again, as does sending a message. A layout
+  it follows the newest line again, as does sending a message or pressing
+  `End` once the input cursor is already at the end of the line (including
+  an empty input; from mid-line, `End` moves the cursor to the end of the
+  draft first). A layout
   whose `chat-log-frame` has no bottom border shows none. A minute after
   the first unseen message arrives, the accordion is **poked** and shakes
   (its cells slide a column to and fro for 1.5 s), then again at most
@@ -4092,7 +4095,7 @@ send only changed cells.
 | `Ctrl-T` | Chat | Transpose the two characters around the cursor (readline-style) |
 | `Left` / `Right` | Chat | Move cursor |
 | `Ctrl-Left` / `Ctrl-Right` (or `Alt-`) | Chat | Move cursor by word |
-| `Home` / `End` (or `Ctrl-A` / `Ctrl-E`) | Chat | Move cursor to start/end of line |
+| `Home` / `End` (or `Ctrl-A` / `Ctrl-E`) | Chat | Move cursor to start/end of line; plain `End` while scrolled back (cursor already at line end, or empty input) jumps to the newest message |
 | `m` | Series | Cycle mode: Recent Series -> All Series -> The List |
 | `s` | Series (All mode) | Toggle sort: by title <-> by year |
 | `s` | Series (List mode) | Toggle sort: recency <-> alphabetical |

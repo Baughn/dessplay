@@ -1295,6 +1295,23 @@ impl ChatPane {
         Some(Msg::None)
     }
 
+    /// End: when scrolled back and the input cursor is already at the end of
+    /// the line (including an empty input), jump back to following the newest
+    /// line. Declines otherwise so `LineBuffer::edit` keeps mid-line cursor
+    /// motion intact.
+    fn act_scroll_end(&mut self) -> Option<Msg> {
+        if !self.is_scrolled_back() {
+            return None;
+        }
+        let buf = self.input.buffer();
+        if buf.cursor() < buf.len() {
+            return None;
+        }
+        tracing::debug!("chat: End pressed while scrolled back, following the newest line");
+        self.follow();
+        Some(Msg::None)
+    }
+
     /// Up: recall an older message I sent. Declines with no history.
     fn act_history_prev(&mut self) -> Option<Msg> {
         if self.sent_history.is_empty() {
@@ -1568,17 +1585,21 @@ impl ChatPane {
     }
 
     /// True whenever the user has scrolled away from the live tail (by wheel,
-    /// page key, or anchor) so Houseguest v2 hides its upper-third chat holes
-    /// and lets the underlying chat log read intact.
+    /// page key, anchor, or pending search jump) so Houseguest v2 hides its
+    /// upper-third chat holes and lets the underlying chat log read intact.
     pub(crate) fn is_scrolled_back(&self) -> bool {
-        self.left_tail.is_some() || self.scroll_anchor.is_some() || self.scroll_delta < 0
+        self.left_tail.is_some()
+            || self.scroll_anchor.is_some()
+            || self.scroll_delta < 0
+            || self.center_on.is_some()
     }
 
-    /// Back to following the newest line (a click on the accordion).
+    /// Back to following the newest line (accordion click, `End`, or send).
     fn follow(&mut self) {
         self.scroll_anchor = None;
         self.scroll_delta = 0;
         self.left_tail = None;
+        self.center_on = None;
     }
 
     fn render_search_results(
@@ -2667,6 +2688,11 @@ static CHAT_KEYMAP: Keymap<ChatPane, Msg> = Keymap(&[
         pattern: KeyPattern::Plain(Key::PageDown),
         bar: None,
         action: ChatPane::act_scroll_down,
+    },
+    Binding {
+        pattern: KeyPattern::Plain(Key::End),
+        bar: None,
+        action: ChatPane::act_scroll_end,
     },
     Binding {
         pattern: KeyPattern::Plain(Key::Up),
@@ -7301,6 +7327,145 @@ mod chat_layout_tests {
             "the click follows the newest line"
         );
         assert_eq!(pane.rendered.rows.last().unwrap().line, 302);
+    }
+
+    proptest::proptest! {
+        /// Pressing `End` while scrolled back moves the input cursor to the end
+        /// of any draft first; once the cursor is at the end (including an empty
+        /// input), `End` jumps the chat log back to following the newest line
+        /// across every scrollback path (PageUp, wheel, or accepted search,
+        /// whether drawn yet or still pending).
+        #[test]
+        fn end_key_follows_newest_once_cursor_is_at_end_of_input(
+            origin in 0u8..6,
+            draft in "[a-z ]{0,12}",
+            cursor_back in 0usize..13,
+        ) {
+            use tuirealm::event::{KeyEvent, KeyModifiers};
+            let plain_key = |code| Event::Keyboard(KeyEvent {
+                code,
+                modifiers: KeyModifiers::NONE,
+            });
+            let mut pane = ChatPane::default();
+            let count = 200usize;
+            pane.set_lines(
+                (0..count)
+                    .map(|id| {
+                        let text = if id == 10 { "needle target" } else { "one line" };
+                        message(id as u64, text)
+                    })
+                    .collect(),
+            );
+            let mut renderer = Renderer::new(LayoutBundle::builtin().unwrap());
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut draw = |pane: &mut ChatPane| {
+                terminal
+                    .draw(|f| pane.render_layout(f, f.area(), &mut renderer))
+                    .unwrap();
+            };
+            // Start from a painted live tail with the chosen draft and cursor.
+            draw(&mut pane);
+            pane.insert_text(&draft);
+            let draft_len = draft.chars().count();
+            let back = cursor_back.min(draft_len);
+            for _ in 0..back {
+                pane.on(&plain_key(Key::Left));
+            }
+            proptest::prop_assert_eq!(pane.input.buffer().cursor(), draft_len - back);
+
+            match origin {
+                0 | 1 => {
+                    pane.on(&plain_key(Key::PageUp));
+                    if origin == 0 {
+                        draw(&mut pane);
+                    }
+                }
+                2 | 3 => {
+                    pane.scroll_wheel(true);
+                    if origin == 2 {
+                        draw(&mut pane);
+                    }
+                }
+                _ => {
+                    pane.start_search();
+                    pane.on(&Event::Paste("needle target".into()));
+                    pane.on(&plain_key(Key::Enter));
+                    proptest::prop_assert!(!pane.searching());
+                    if origin == 4 {
+                        draw(&mut pane);
+                    }
+                }
+            }
+            proptest::prop_assert!(pane.is_scrolled_back(), "origin={origin} must be scrolled back");
+
+            if back > 0 {
+                // Mid-line cursor: first End moves cursor to end of draft without
+                // losing the scrollback position.
+                pane.on(&plain_key(Key::End));
+                proptest::prop_assert_eq!(pane.input.buffer().cursor(), draft_len);
+                proptest::prop_assert!(
+                    pane.is_scrolled_back(),
+                    "first End from mid-line must keep chat scrolled back"
+                );
+                draw(&mut pane);
+                proptest::prop_assert!(pane.scrollback().is_some());
+                proptest::prop_assert!(pane.rendered.rows.last().unwrap().line < count - 1);
+            }
+
+            // Cursor is now at the end of the draft (or input is empty): End jumps
+            // back to following the newest line, preserving any unsent draft.
+            pane.on(&plain_key(Key::End));
+            proptest::prop_assert!(!pane.is_scrolled_back());
+            draw(&mut pane);
+            proptest::prop_assert!(pane.scrollback().is_none());
+            proptest::prop_assert_eq!(pane.rendered.rows.last().unwrap().line, count - 1);
+            proptest::prop_assert_eq!(pane.text(), draft);
+            proptest::prop_assert_eq!(pane.input.buffer().cursor(), draft_len);
+        }
+    }
+
+    #[test]
+    fn sending_a_message_cancels_a_pending_search_jump() {
+        use tuirealm::event::{KeyEvent, KeyModifiers};
+        let plain_key = |code| {
+            Event::Keyboard(KeyEvent {
+                code,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let mut pane = ChatPane::default();
+        pane.set_lines(
+            (0..200)
+                .map(|id| {
+                    message(
+                        id,
+                        if id == 10 {
+                            "needle target"
+                        } else {
+                            "one line"
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let mut renderer = Renderer::new(LayoutBundle::builtin().unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| pane.render_layout(f, f.area(), &mut renderer))
+            .unwrap();
+        pane.start_search();
+        pane.on(&Event::Paste("needle target".into()));
+        pane.on(&plain_key(Key::Enter));
+        pane.insert_text("back to live");
+        assert_eq!(
+            pane.on(&plain_key(Key::Enter)),
+            Some(Msg::SendChat("back to live".into()))
+        );
+        terminal
+            .draw(|f| pane.render_layout(f, f.area(), &mut renderer))
+            .unwrap();
+        assert!(pane.scrollback().is_none());
+        assert_eq!(pane.rendered.rows.last().unwrap().line, 199);
     }
 
     proptest::proptest! {
